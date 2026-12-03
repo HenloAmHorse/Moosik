@@ -288,7 +288,7 @@ The proposal:
 
 ## Internal batch numbers
 
-Working folders and branches such as `moosik-155-*` or `claude/155-*` carry
+Working folders and branches such as `moosik-155-*` carry
 an internal **batch** number (the 155th work batch), not a product version.
 "Batch 155" produced work for 1.5.4; it is not version 1.5.5. Folders for
 1.5.4 work from here on are named `moosik-v154-*`.
