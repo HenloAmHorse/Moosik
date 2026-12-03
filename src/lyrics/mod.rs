@@ -15,6 +15,7 @@ pub mod http;
 pub mod local_ai;
 pub mod lrclib;
 pub mod matching;
+pub mod miss;
 pub mod netease;
 pub mod qq;
 pub mod korean;
@@ -44,21 +45,28 @@ type SourceFind =
 /// A source that errors does not stop the ladder. One service being down or
 /// unreachable is not a reason to report "no lyrics" when another might have
 /// them; the error is only surfaced if *every* source failed and none matched.
+///
+/// `stop` is checked before each source: a lookup for a track the player has
+/// moved on from asks no further. The request already under way runs out.
 pub fn find_anywhere(
     artist: &str, title: &str, album: &str, duration: Option<std::time::Duration>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<Hit>, String> {
     find_in(&[(lrclib::NAME, lrclib::find), (netease::NAME, netease::find), (qq::NAME, qq::find)],
-            artist, title, album, duration)
+            artist, title, album, duration, stop)
 }
 
 fn find_in(
     sources: &[(&str, SourceFind)],
     artist: &str, title: &str, album: &str, duration: Option<std::time::Duration>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<Hit>, String> {
     let timed = |h: &Hit| h.synced.as_deref().is_some_and(|t| parse(t, LyricSource::Online).is_synced());
     let mut untimed = None;
     let mut errors: Vec<String> = Vec::new();
     for (name, f) in sources {
+        // Stopped is never "not found": that would be recorded as a miss.
+        if stop.load(std::sync::atomic::Ordering::Relaxed) { return Err("stopped".into()); }
         match f(artist, title, album, duration) {
             Ok(Some(h)) if timed(&h) => return Ok(Some(h)),
             Ok(Some(h)) => { untimed.get_or_insert(h); }
@@ -879,12 +887,38 @@ mod tests {
         }
         fn none(_: &str, _: &str, _: &str, _: Option<Duration>) -> R { Ok(None) }
         fn down(_: &str, _: &str, _: &str, _: Option<Duration>) -> R { Err("down".into()) }
-        let run = |s: &[(&str, SourceFind)]| find_in(s, "a", "t", "", None).map(|h| h.map(|h| h.source));
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let run = |s: &[(&str, SourceFind)]| find_in(s, "a", "t", "", None, &go).map(|h| h.map(|h| h.source));
         assert_eq!(run(&[("A", untimed), ("B", tags_only), ("C", timed)]), Ok(Some("C")));
         assert_eq!(run(&[("A", untimed), ("B", tags_only), ("D", none)]), Ok(Some("A")));
         assert_eq!(run(&[("E", down), ("A", untimed)]), Ok(Some("A")));
         assert_eq!(run(&[("D", none), ("E", down)]), Err("E: down".into()));
         assert_eq!(run(&[("D", none)]), Ok(None));
+    }
+
+    /// A stopped lookup asks no source; one stopped partway asks no further.
+    #[test]
+    fn a_stopped_lookup_asks_no_further() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        type R = Result<Option<Hit>, String>;
+        static STOP: AtomicBool = AtomicBool::new(false);
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn first(_: &str, _: &str, _: &str, _: Option<Duration>) -> R {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            STOP.store(true, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn second(_: &str, _: &str, _: &str, _: Option<Duration>) -> R {
+            ASKED.fetch_add(100, Ordering::SeqCst);
+            Ok(None)
+        }
+        let sources: [(&str, SourceFind); 2] = [("A", first), ("B", second)];
+        let stopped = AtomicBool::new(true);
+        assert!(find_in(&sources, "a", "t", "", None, &stopped).is_err());
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "a source was asked after stop");
+        // The first source sets the stop flag the ladder was given.
+        assert!(find_in(&sources, "a", "t", "", None, &STOP).is_err(), "stopped must not read as not found");
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "the second source was asked after stop");
     }
 
     #[test]

@@ -116,10 +116,23 @@ as planned:
 - **Musical tools**, once recognition is solid: tempo and beats, sections, and
   speed or pitch change for practice.
 
-## 1.6.3 — A real library (proposed; the owner has not chosen yet)
+## 1.6.3 — A real library, and everyday comforts (released 2026-12-03)
 
-A draft for the owner to cut or reorder. Moosik's Library is still built
-around playlists; this release would make it a music library.
+Released together with what was first planned as 1.6.4's polish: proven
+upsampling (to a file and straight to the DAC, see
+[UPSAMPLING.md](UPSAMPLING.md)), settings in tabs, a livelier and lighter
+player, and audio Labs prototypes. The piano roll, YourMT3 and score export
+were taken out of the product; minimum phase is offered only where its
+proof holds.
+
+The library below, and everything in the parts after it (performance,
+playlists in and out, the mini player, Shuffle, Your year, shortcuts,
+menus, Undo, songs like this, picking up where you stopped, the sleep fade
+and three more smart lists) are one update: they were first numbered
+1.6.4 to 1.6.14, which is finer than Moosik's versions go.
+
+Moosik's Library was built around playlists; this release makes it a
+music library.
 
 - **Watched folders:** choose music folders once; Moosik scans them in the
   background (reusing the analysis cache's file identity, so a moved or
@@ -141,6 +154,137 @@ around playlists; this release would make it a music library.
 
 Not planned for 1.6.3: chord charts, MIDI, MusicXML or tabs (score
 transcription stays deferred), and any web interface.
+
+### Lighter and faster
+
+Measured; see [PERFORMANCE.md](PERFORMANCE.md). Steady playback costs 1–2 %
+of one core in every mode, so partial redraw and a background library load
+were not needed.
+
+The proposal:
+
+The roadmap's long-standing rule: a player must stay light. Measure first,
+then change only what the numbers show.
+
+- **A frame budget per mode:** CPU and GPU per frame for Listen, Library and
+  Analyze, idle and playing, recorded with the offscreen renderer so every
+  release can be compared; the idle window must still draw nothing.
+- **Partial redraw, if the numbers ask for it:** cached layers for parts of
+  the window that did not change (the research item kept from 1.6.0).
+- **Start-up:** time to the first frame and to a playing track, with the
+  library, chord and beat files read lazily.
+- **Memory:** a ceiling for long sessions (thumbnails, covers, caches) and a
+  report of where it goes.
+
+### Together
+
+Done: M3U/M3U8 export and import (Add Files, or drop a playlist on the
+window; files and folders can be dropped too), and ListenBrainz scrobbling
+(Settings → Scrobbling: off by default, the user's own token, the exact JSON
+shown before anything is sent). Waiting on the owner: Last.fm and the
+Discord status both need an application registered under the owner's
+account.
+
+The proposal:
+
+- **Scrobbling:** ListenBrainz and Last.fm, opt-in, with what is sent shown
+  first.
+- **Playlists out and in:** M3U/M3U8 export and import, so playlists move
+  between Moosik and other players.
+- **Now playing elsewhere:** an optional Discord status, and the existing
+  system media controls kept in step with the YouTube and library sources.
+- **Silly extras, together:** a few that react to what friends' scrobbles
+  share, if the owner wants them.
+
+### Flow
+
+- **Mini player:** the header's button shrinks the window to the cover, the
+  title and the transport, kept above other windows; its own button puts the
+  window back as it was.
+- **Shuffle:** Moosik had none. The player bar's Shuffle reorders the queue
+  once: the playing song first, the rest at random, with one artist's songs
+  kept apart where the queue allows.
+- **Not done: crossfade.** Overlapping two tracks means a second stream
+  inside the engine's gapless and bit-perfect bookkeeping; left until the
+  owner asks for it.
+
+### Your year
+
+- **A listen log:** every song that counts (half played, or four minutes, as
+  ListenBrainz counts) is written to `listens.jsonl` in Moosik's folder,
+  whether scrobbling is on or not. It stays on the computer.
+- **Library → Your year:** songs, hours, days with music, the longest run of
+  days, top artists, songs and albums, and the hours you listen at, for any
+  year or all time.
+- **Silly extras:** the page arrives as a present that unwraps; a night owl
+  gets an owl.
+
+### Keys
+
+- **More shortcuts:** 1, 2 and 3 for Listen, Library and Analyze; S for
+  Shuffle; L for the loop mode; Ctrl+M for the mini player; F11 for full
+  screen. None of them while typing in a box.
+- **`?` lists them all** (also Settings → Track → Shortcuts), as keycaps
+  that light while their key is held.
+
+### Menus
+
+- **Right-click a song in the queue:** Play next, Remove (several at once
+  when several are selected; never the one playing), Go to album, Go to
+  artist, Show in folder.
+- **Right-click a song in the library:** Play next, Add to the queue, Go to
+  album, Go to artist, Show in folder.
+- **Fixed:** moving a song in the queue by dragging left the gapless
+  successor armed by its old position, so the display could roll over to
+  the wrong song. Any change to the order now re-arms it.
+- Queue rows now carry their title for screen readers.
+
+### Undo
+
+- **Undo for the queue:** after Clear All, Delete selected or Remove, an
+  Undo button sits in the queue's header, and Ctrl+Z does the same. One
+  step; what is playing keeps playing.
+- **Fixed:** Delete selected left the gapless successor armed by its old
+  position (the same fault fixed above for dragging).
+
+### Songs like this
+
+- **Play songs like this** (right-click a song in the queue or the library):
+  the song, then up to thirty from the library with the same genre, the same
+  artist, a near year and, where Moosik has worked out the beats before, a
+  near tempo (half and double time count). No artist fills more than a
+  quarter of the list, and the song's own album is passed over. Started
+  from the song playing, it plays on; Undo brings the old queue back.
+- A radio tower broadcasts for a moment (a silly extra).
+
+### Pick up
+
+- **Where you stopped:** closing Moosik mid-song remembers the song and the
+  moment (not the first five seconds or the last ten). Next time that song
+  is selected, the player bar says *Play picks up at 2:31*, and the first
+  Play of it (button, Space or media key) goes on from there. Choosing
+  another song forgets it.
+- *Welcome back* floats up when it picks up (a silly extra).
+
+### Fade to sleep
+
+- **The sleep timer fades out** over its last half minute (over the last ten
+  seconds of the track for *end of track*) before it pauses, instead of
+  stopping mid-note. The volume setting itself never moves, so the next Play
+  is at full volume. A bit-perfect route, whose volume is locked, pauses as
+  before.
+- The room dims and the stars come out while it fades (a silly extra).
+
+### Rediscover
+
+- **Three more smart lists:** *Recently played*; *Forgotten favourites*
+  (played five times or more, but not in the last three months); *On this
+  day* (songs heard on today's date in an earlier year, from the listen log
+  above).
+- Smart lists are worked out once when opened rather than every frame (they
+  sorted the whole library each frame before), and the Songs search once per
+  query (6 ms a frame on a 20 000-song library before).
+- A page off the calendar sits beside *On this day* (a silly extra).
 
 ## Internal batch numbers
 

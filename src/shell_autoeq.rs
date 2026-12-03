@@ -107,6 +107,7 @@ impl MoosikApp {
             Done::Used(Ok((name, preamp, bands, note))) => {
                 let preset = format!("{name} · AutoEq");
                 self.spectrum_window.apply_correction(preset.clone(), preamp, bands);
+                self.cans_on();
                 let bp = if self.engine.as_ref().is_some_and(|e| e.on_bp_stream()) {
                     " Bit-perfect output is on, so the EQ is bypassed: turn it off under Output to hear it."
                 } else {
@@ -141,6 +142,7 @@ impl MoosikApp {
             egui::Window::new("Headphone EQ (AutoEq)")
                 .open(&mut open)
                 .default_width(460.0)
+                .min_width(320.0)
                 .resizable(true)
                 .collapsible(false)
                 .show(ctx, |ui| self.heq_ui(ui));
@@ -186,7 +188,12 @@ impl MoosikApp {
             h.hits = cat.search(&h.query, 40);
             h.searched = Some(h.query.clone());
         }
-        egui::ScrollArea::vertical().id_salt("heq_hits").max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+        // The hit list takes whatever height the window has left over, measured
+        // against how tall everything below it was last frame; 170 at least.
+        let below_id = ui.id().with("heq_below");
+        let below = ui.data(|d| d.get_temp::<f32>(below_id)).unwrap_or(0.0);
+        let list_h = (ui.available_height() - below).max(170.0);
+        egui::ScrollArea::vertical().id_salt("heq_hits").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
             for &i in &h.hits {
                 let ms = &cat.measurements[i];
                 let by = if ms.len() > 1 { format!("{} measurements", ms.len()) } else { ms[0].source.clone() };
@@ -198,6 +205,7 @@ impl MoosikApp {
                 }
             }
         });
+        let below_top = ui.cursor().top();
         if h.query.trim().is_empty() {
             ui.label(small(format!("{} headphones and earphones from AutoEq. Spelling and spaces need not be exact.", cat.names.len())));
         } else if h.hits.is_empty() {
@@ -218,7 +226,7 @@ impl MoosikApp {
             let mut s = h.settings.clone().expect("set above");
             egui::Grid::new("heq_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Measured by");
-                egui::ComboBox::from_id_salt("heq_meas").selected_text(m.label()).width(270.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("heq_meas").selected_text(m.label()).width(ui.available_width().max(200.0)).show_ui(ui, |ui| {
                     for (k, mm) in ms.iter().enumerate() {
                         if ui.selectable_label(h.meas == k, mm.label()).clicked() {
                             h.meas = k;
@@ -228,7 +236,7 @@ impl MoosikApp {
                 });
                 ui.end_row();
                 ui.label("Target");
-                egui::ComboBox::from_id_salt("heq_target").selected_text(cat.targets[h.target].label.clone()).width(270.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("heq_target").selected_text(cat.targets[h.target].label.clone()).width(ui.available_width().max(200.0)).show_ui(ui, |ui| {
                     for (n, &t) in fits.iter().enumerate() {
                         let rec = n == 0 && cat.targets[t].recommended.iter().any(|f| f.fits(m));
                         let label = if rec { format!("{} (recommended)", cat.targets[t].label) } else { cat.targets[t].label.clone() };
@@ -294,6 +302,8 @@ impl MoosikApp {
         if ui.checkbox(&mut self.appearance.autoeq_check, "Check AutoEq's headphone list when Moosik starts").changed() {
             save_appearance(&moosik_dir(), &self.appearance);
         }
+        let below_h = ui.min_rect().bottom() - below_top;
+        ui.data_mut(|d| d.insert_temp(below_id, below_h));
         if let Some((moosik, name, m, s)) = act {
             let dir = autoeq::dir();
             self.shell.heq.status = format!("Asking autoeq.app for {name}…");
@@ -330,6 +340,186 @@ impl MoosikApp {
         });
         ui.label(RichText::new("Crossfeed and room correction are under Headphones below, tempo and key under Practice. \
             The full EQ is in Analyze → Controls.").size(11.0).color(tok.faint));
+        self.test_signals_ui(ui, tok);
+        self.library_check_ui(ui, tok);
+        self.eq_blind_test_ui(ui, tok);
+    }
+
+    /// Settings → Pro tools → EQ blind test (1.6.3): the song playing through
+    /// two EQs, levels matched, A, B and an unknown X.
+    fn eq_blind_test_ui(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
+        egui::CollapsingHeader::new("EQ blind test").id_salt("eq_blind_test").show(ui, |ui| {
+            ui.label(RichText::new("Can you hear the difference between two EQs? The first minutes of this song through each, \
+                loudness matched (a louder EQ would win for being louder), then which one an unknown X is.").size(11.0).color(tok.dim));
+            let choices = self.spectrum_window.eq_choices();
+            let (mut a, mut b) = self.shell.eq_abx_pick;
+            if a == b && choices.len() > 1 {
+                b = (a + 1) % choices.len();
+            }
+            a = a.min(choices.len() - 1);
+            b = b.min(choices.len() - 1);
+            ui.horizontal(|ui| {
+                for (label, pick) in [("A", &mut a), ("B", &mut b)] {
+                    egui::ComboBox::from_id_salt(("eq_abx", label)).selected_text(format!("{label}: {}", choices[*pick].0)).show_ui(ui, |ui| {
+                        for (i, c) in choices.iter().enumerate() {
+                            ui.selectable_value(pick, i, c.0.as_str());
+                        }
+                    });
+                }
+            });
+            self.shell.eq_abx_pick = (a, b);
+            let Some(song) = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone()) else {
+                ui.label(RichText::new("Play a song first.").size(11.0).color(tok.dim));
+                return;
+            };
+            // What A and B are, as ids: a different pair ends a test under way.
+            let ids = (song.clone(), std::path::PathBuf::from(format!("eq:{a}:{b}")));
+            let (ca, cb) = (choices[a].clone(), choices[b].clone());
+            let names = [format!("A ({})", ca.0), format!("B ({})", cb.0)];
+            let started = crate::abx_run(ui, &mut self.shell.eq_abx, (&ids.0, &ids.1), [names[0].as_str(), names[1].as_str()],
+                "Start the blind test", "Load this song through both EQs and start",
+                move || crate::measure::Job::eq_abx(song, (ca.1, ca.2), (cb.1, cb.2)));
+            if started && self.play_state == PlayState::Playing {
+                self.toggle_play_pause();
+            }
+        });
+    }
+
+    /// Settings → Pro tools → Check the whole library (1.6.3).
+    fn library_check_ui(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
+        use std::sync::atomic::Ordering;
+        egui::CollapsingHeader::new("Check the whole library").id_salt("library_check").show(ui, |ui| {
+            ui.label(RichText::new("Measures every song in Settings → Library in the background and lists what stands out: damaged FLAC, \
+                padded bit depth, lossless files cut off like a lossy encoder's, heavy clipping, a squashed DR, an inverted-looking channel, \
+                and the same master twice. Each song is read twice, so a big library takes hours; it can be stopped, and carries on \
+                where it stopped. Nothing is changed.").size(11.0).color(tok.dim));
+            let running = self.shell.audit.as_ref().filter(|j| !j.finished.load(Ordering::Relaxed)).map(|j| (j.done.load(Ordering::Relaxed), j.total));
+            match running {
+                Some((done, total)) => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_width(200.0).text(format!("{done} of {total}")));
+                        if ui.small_button("Stop").clicked()
+                            && let Some(j) = &self.shell.audit
+                        {
+                            j.cancel.store(true, Ordering::Relaxed);
+                        }
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                }
+                None => {
+                    if let Some(j) = self.shell.audit.take() {
+                        self.shell.audit_rows = None;
+                        drop(j);
+                    }
+                    let any = !self.library_is_empty();
+                    if ui.add_enabled(any, egui::Button::new("Check the library"))
+                        .on_disabled_hover_text("Add music folders in Settings → Library first")
+                        .clicked()
+                    {
+                        let paths = self.library_paths();
+                        self.shell.audit = Some(crate::audit::Job::start(moosik_dir(), paths));
+                    }
+                }
+            }
+            // What has been found: the live job's rows, or the last check's.
+            let rows: Vec<crate::audit::Row> = match &self.shell.audit {
+                Some(j) => j.rows.lock().map(|r| r.clone()).unwrap_or_default(),
+                None => self.shell.audit_rows.get_or_insert_with(|| crate::audit::load(&moosik_dir())).clone(),
+            };
+            if rows.is_empty() {
+                return;
+            }
+            let flagged: Vec<(&crate::audit::Row, Vec<String>)> = rows.iter().map(|r| (r, crate::audit::findings(r))).filter(|(_, f)| !f.is_empty()).collect();
+            let dups = crate::audit::duplicates(&rows);
+            ui.label(RichText::new(format!("{} songs checked: {} with something to note, {} songs that are the same master twice.",
+                rows.len(), flagged.len(), dups.len())).size(12.0));
+            egui::ScrollArea::vertical().id_salt("library_check_rows").max_height(220.0).show(ui, |ui| {
+                for (r, f) in flagged.iter().take(300) {
+                    let name = r.path.file_name().map_or_else(|| r.path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+                    ui.label(RichText::new(format!("{name}: {}", f.join("; "))).size(11.0)).on_hover_text(r.path.to_string_lossy());
+                }
+                for g in dups.iter().take(100) {
+                    let names: Vec<String> = g.iter().map(|&i| rows[i].path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())).collect();
+                    ui.label(RichText::new(format!("Same master: {}", names.join("  =  "))).size(11.0).color(tok.dim));
+                }
+            });
+            if ui.small_button("Save as CSV…").clicked()
+                && let Some(to) = rfd::FileDialog::new().set_title("Save the library check").add_filter("CSV", &["csv"]).set_file_name("library-check.csv").save_file()
+            {
+                self.shell.audit_msg = Some(match std::fs::write(&to, crate::audit::to_csv(&rows)) {
+                    Ok(()) => format!("Saved {}", to.display()),
+                    Err(e) => format!("Not saved: {e}"),
+                });
+            }
+            if let Some(m) = &self.shell.audit_msg {
+                ui.label(RichText::new(m.as_str()).size(11.0).color(tok.dim));
+            }
+        });
+    }
+
+    /// Settings → Pro tools → Test signals (1.6.3).
+    fn test_signals_ui(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
+        use crate::signals::{hearing_at, Signal, DEFAULT_DBFS, MAX_DBFS};
+        egui::CollapsingHeader::new("Test signals").id_salt("test_signals").show(ui, |ui| {
+            ui.label(RichText::new("Turn your volume down before the first one. They start quiet and never go above the cap; \
+                they play on the normal output, never through bit-perfect, and the song pauses for them.").size(11.0).color(tok.dim));
+            let mut db = self.shell.sig_db.unwrap_or(DEFAULT_DBFS);
+            if ui.add(egui::Slider::new(&mut db, -40.0..=MAX_DBFS).suffix(" dBFS").text("level")).changed() {
+                self.shell.sig_db = Some(db);
+            }
+            let playing = self.audition.is_some().then_some(self.shell.sig_playing).flatten();
+            ui.horizontal_wrapped(|ui| {
+                for s in Signal::ALL {
+                    if ui.add_enabled(playing.is_none(), egui::Button::new(s.label())).on_hover_text(s.tip()).clicked() {
+                        if self.play_state == PlayState::Playing {
+                            self.toggle_play_pause();
+                        }
+                        self.audition = Some(crate::audition::Player::of(s.make(db)));
+                        self.shell.sig_playing = Some((s, Instant::now()));
+                        if s == Signal::Hearing {
+                            self.shell.heard_up_to = None;
+                        }
+                    }
+                }
+            });
+            if let Some((s, since)) = playing {
+                ui.horizontal(|ui| {
+                    if s == Signal::Hearing {
+                        let f = hearing_at(since.elapsed().as_secs_f32());
+                        ui.label(RichText::new(format!("{:.1} kHz", f / 1000.0)).size(13.0).strong());
+                        if ui.button("Can't hear it").clicked() {
+                            self.shell.heard_up_to = Some(f);
+                            self.audition = None;
+                        }
+                    }
+                    if ui.small_button("Stop").clicked() {
+                        self.audition = None;
+                    }
+                });
+            }
+            if self.toy("graffiti") {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Spectral graffiti:").size(11.5));
+                    ui.add(egui::TextEdit::singleline(&mut self.shell.graffiti).desired_width(160.0).char_limit(crate::signals::GRAFFITI_MAX)
+                        .hint_text("a word"));
+                    let ok = playing.is_none() && !crate::signals::graffiti_columns(&self.shell.graffiti).iter().all(|c| *c == 0);
+                    if ui.add_enabled(ok, egui::Button::new("Play it")).on_hover_text("Open Analyze with the Spectrogram or Waterfall style and a log axis up to 10 kHz or more: \
+                        the word is written between 2 and 8 kHz").clicked()
+                        && let Some(c) = crate::signals::graffiti(&self.shell.graffiti, db)
+                    {
+                        if self.play_state == PlayState::Playing {
+                            self.toggle_play_pause();
+                        }
+                        self.audition = Some(crate::audition::Player::of(c));
+                        self.found("graffiti");
+                    }
+                });
+            }
+            if let Some(f) = self.shell.heard_up_to {
+                ui.label(RichText::new(format!("You heard up to about {:.1} kHz. Most adults hear to 15–17 kHz, less with the years; \
+                    headphones and the level change this too. For fun, not a hearing test.", f / 1000.0)).size(11.5).color(tok.dim));
+            }
+        });
     }
 
     /// Open Info and measure the playing song, unless it is measured already.

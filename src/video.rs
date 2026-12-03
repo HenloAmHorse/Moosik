@@ -229,6 +229,14 @@ fn content_box(y: &[u8], w: usize, h: usize, stride: usize) -> Option<[f32; 4]> 
     Some([x0 as f32 / w as f32, y0 as f32 / h as f32, x1 as f32 / w as f32, y1 as f32 / h as f32])
 }
 
+/// How long the decode thread naps with nothing to do, after `idle` passes
+/// in a row with the wanted position unchanged: 5 ms while it moves, 15 ms
+/// once it has stood still about 200 ms (a hidden video, a paused song).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn idle_sleep_ms(idle: u32) -> u64 {
+    if idle > 40 { 15 } else { 5 }
+}
+
 #[cfg(not(windows))]
 fn decode(_: &Path, _: &Arc<Shared>) -> Result<(), String> {
     Err("videos play on Windows only".into())
@@ -356,8 +364,12 @@ fn decode(path: &Path, s: &Arc<Shared>) -> Result<(), String> {
         // A seek lands on the keyframe before its target, which may be
         // seconds early; decode forward from there rather than seek again.
         let mut sought = 0u64;
+        // Passes in a row with the wanted position unchanged.
+        let (mut idle, mut last_want) = (0u32, None);
         while !s.stop.load(Ordering::Relaxed) {
             let want = s.want.load(Ordering::Relaxed);
+            idle = if last_want == Some(want) { idle.saturating_add(1) } else { 0 };
+            last_want = Some(want);
             let behind = shown.is_some_and(|t| want + 250 < t);
             let far = ahead.as_ref().is_some_and(|(t, _)| want > t + 3000) && want > sought + 3000;
             if behind || far {
@@ -411,7 +423,7 @@ fn decode(path: &Path, s: &Arc<Shared>) -> Result<(), String> {
                     *s.frame.lock().unwrap_or_else(|p| p.into_inner()) = Some(Frame { image: egui::ColorImage { size: [w, h], pixels }, content: content.unwrap_or([0.0, 0.0, 1.0, 1.0]), at_ms: t });
                     shown = Some(t);
                 }
-                _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+                _ => std::thread::sleep(std::time::Duration::from_millis(idle_sleep_ms(idle))),
             }
         }
         let _ = MFShutdown();
@@ -587,6 +599,14 @@ fn nv12_pixels(buf: &[u8], w: usize, h: usize, stride: usize) -> Vec<egui::Color
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_decode_thread_naps_longer_once_the_position_stands_still() {
+        assert_eq!(idle_sleep_ms(0), 5);
+        assert_eq!(idle_sleep_ms(40), 5);
+        assert_eq!(idle_sleep_ms(41), 15);
+        assert_eq!(idle_sleep_ms(u32::MAX), 15);
+    }
 
     #[test]
     fn a_video_is_found_beside_its_song() {

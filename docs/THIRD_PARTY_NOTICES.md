@@ -4,7 +4,7 @@ The notices themselves are in [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES
 with six companion files in [`third_party/`](../third_party). This page says what
 they cover and how the original open items were settled for 1.5.3, with
 the scope rechecked for 1.5.4, regenerated for 1.5.5 and carried forward,
-checked, for 1.6.0, 1.6.1 and 1.6.2. It records license
+checked, for 1.6.0, 1.6.1, 1.6.2 and 1.6.3. It records license
 information; it is not a legal opinion.
 
 **1.5.5:** the current locked Windows normal/build graph was enumerated
@@ -124,6 +124,18 @@ lines. One item was added by hand, as section 1.6 of the notices.
 | `rustfft` 6.4.1 (vendored, modified) | Faster AVX passes with outputs checked identical to 1.6.1's copy; listed in `vendor/rustfft-6.4.1/PATCH.md`. Still distributed under its MIT option. |
 | `src/spectrum/aslt_hp_sgemm.ptx`, `aslt_hp_dgemm.ptx`, `aslt_hp_sgemm_ranged.ptx` | Moosik's own matrix kernels for the High-accuracy GPU analysis, compiled by NVRTC 12.8 from Moosik's own research CUDA source (see [HIGH_ACCURACY_GPU.md](HIGH_ACCURACY_GPU.md)); no third-party code. They run through the NVIDIA driver already on the machine; no NVIDIA library is bundled. |
 | AutoEq (MIT), autoeq.app | **Not distributed.** The headphone list and the corrections are fetched from autoeq.app when the user asks; no AutoEq code or data is in the release assets. The ToneBoosters preset written for USB Audio Player PRO follows the file layout and value scaling the EqConverter project (Apache-2.0) uses; Moosik writes it with its own code. |
+
+## Items for 1.6.3
+
+No package is added to the executable, so the 1.6.2 notices were carried
+forward: `research/v163/notices163.py` makes the same checks against v1.6.2
+(the locked graph is still the 302 packages listed, `Cargo.lock` gained and
+lost no package, same rustc 1.94.0) and changes only the version lines.
+
+| Item | Disposition |
+|---|---|
+| `rodio` 0.20.1 (vendored, modified) | A format change in a queue ends the mixer's frame, and a stream can run with no device behind it for Moosik's own exclusive output; listed in `vendor/rodio-0.20.1/PATCH.md`. Still distributed under its MIT option. |
+| Upsampling filters, Labs (ISO 226 loudness compensation, BS.1770 meters) | Moosik's own code. ISO 226 and BS.1770 are standards whose published values and formulas are used; no third-party code. |
 
 ## Regenerating
 

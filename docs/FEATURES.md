@@ -102,6 +102,16 @@ See also [BIT_PERFECT.md](BIT_PERFECT.md) and [SPECTRUM.md](SPECTRUM.md).
 - **High-accuracy GPU** (experimental, off) — the whole superlet analysis on an NVIDIA card
 - Details: [PRO_AUDIO.md](PRO_AUDIO.md), [HIGH_ACCURACY_GPU.md](HIGH_ACCURACY_GPU.md), [CACHE.md](CACHE.md)
 
+## Library, upsampling and Labs (1.6.3)
+
+- **Library** — music folders read in the background, an album wall, artists, genres, a searchable song list, smart lists (most played, recently added, never played, recently played, forgotten favourites, on this day), Your year, Play songs like this, each song's Camelot key and tempo, and Mixes with this song
+- **Upsampling** — to a file or straight to the DAC (Upsampled output: ×2, Highest or a fixed rate), through filters proven to ±0.0001 dB and 150 dB; Stopband, Originals or Apodizing, linear or (where proven) minimum phase
+- **Whole track, more to read** — the note under the pointer, a harmonic ruler, key lines, parts and chords, loudness, brightness and width lanes, the song's tuning, listening to a box of time and frequency, notes on the picture, Save picture…, and Compare with another version
+- **Pro tools, more** — Match EQ, an EQ blind test, test signals, a hearing-range game, and a whole-library check
+- **Everyday** — right-click menus, Undo (Ctrl+Z), dragging playlist rows, settings in tabs with a search box, messages as cards above the player bar
+- **Labs** (Settings → Sound, prototypes, off) — safety limiter, Mono and balance, stereo width, bass mono, loudness compensation at low volume, live loudness and correlation meters; off is bit for bit untouched, never in bit-perfect output
+- Details: [LIBRARY.md](LIBRARY.md), [UPSAMPLING.md](UPSAMPLING.md)
+
 ## Theme & Appearance
 
 - **Cohesive theme, light or dark** — built from the app's own identity colors (the **Eigengrau** #16161d base and **Kugelblitz** #94b1ff accent): a tinted surface ramp, rounded corners, and accent-coloured selection and hover, applied across both the egui widgets and the custom-painted surfaces (seek bar, playlist rows, status text). A light variant is a click away
@@ -115,9 +125,15 @@ See also [BIT_PERFECT.md](BIT_PERFECT.md) and [SPECTRUM.md](SPECTRUM.md).
 ## Player
 
 - **Gapless playback** — consecutive tracks play with no silence between them, in both normal and bit-perfect mode. An exact stream stays gapless only while the next track still fits it exactly — same endpoint, rate, channel count, channel layout and sample family, and a container wide enough for its precision. Anything else re-opens the device at the boundary rather than narrowing the next track to fit
+- **Shuffle** — reorders the queue once: the playing song first, the rest at random, with one artist's songs kept apart where the queue allows
+- **Mini player** — the header's button (or Ctrl+M) shrinks the window to the cover, title and transport, kept above other windows; its own button puts it back
+- **Pick up where you stopped** — closing Moosik mid-song remembers the moment; the next Play of that song goes on from there
+- **Playlists in and out** — Add Files takes `.m3u`/`.m3u8`; files, folders and playlists can be dropped on the window; **Export…** saves the queue as M3U8
+- **Keyboard shortcuts** — Space, arrows, Ctrl+arrows, 1/2/3 for the modes, S for Shuffle, L for the loop, Ctrl+M, F11, Ctrl+Z, Ctrl+F; **?** lists them all
+- **ListenBrainz** — Settings → Scrobbling: off by default, your own token, the exact JSON shown before anything is sent
 - **Playlist search** — a 🔍 box filters the playlist by title, artist, or album as you type (`Ctrl+F` to focus, `Esc` to clear)
 - **Column sorting** — sort by Title / Artist / Album / Time, plus **Plays** and **Recent** from play history; click a column to sort, click again to reverse
-- **Sleep timer** — stop after 15–90 minutes or at the end of the current track
+- **Sleep timer** — stop after 15–90 minutes or at the end of the current track, fading out over the last half minute (the last ten seconds of the track) rather than stopping mid-note; a bit-perfect route, whose volume is locked, pauses without the fade
 - **A-B repeat** — loop a section of the current track, with markers on the seek bar
 - **Bookmarks** — save and jump back to positions per track
 - **Play statistics** — per-track play count and last-played, shown in the Info window and (optionally) as a column in the playlist

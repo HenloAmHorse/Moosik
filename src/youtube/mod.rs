@@ -152,9 +152,17 @@ fn reason(stderr: &str) -> String {
 pub fn cached_ids(dir: &Path) -> std::collections::HashSet<String> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Default::default() };
     rd.flatten()
-        .map(|e| e.path())
-        .filter(|p| crate::audio_formats::is_importable(p))
-        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).filter(|s| is_id(s)).map(str::to_string))
+        .filter_map(|e| {
+            let name = e.file_name();
+            let p = Path::new(&name);
+            if !crate::audio_formats::is_importable(p) {
+                return None;
+            }
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| is_id(s))
+                .map(str::to_string)
+        })
         .collect()
 }
 
@@ -196,6 +204,32 @@ pub fn search(tools: &Path, query: &str, music: bool) -> Result<Vec<Hit>, String
         return Err(reason(&String::from_utf8_lossy(&out.stderr)));
     }
     parse_search(&String::from_utf8_lossy(&out.stdout), music, max)
+}
+
+/// The flat entries of a list page (a playlist, a mix), at most `max`.
+fn list_of(tools: &Path, url: &str, music: bool, max: usize) -> Result<Vec<Hit>, String> {
+    let out = ytdlp(tools)
+        .args(["--flat-playlist", "-J", "--no-warnings", "--yes-playlist", "--playlist-end", &max.to_string()])
+        .arg(url)
+        .output()
+        .map_err(|e| format!("could not run yt-dlp: {e}"))?;
+    if !out.status.success() {
+        return Err(reason(&String::from_utf8_lossy(&out.stderr)));
+    }
+    parse_search(&String::from_utf8_lossy(&out.stdout), music, max)
+}
+
+/// "More like this": YouTube's own mix started from a video.
+pub fn radio(tools: &Path, id: &str, music: bool) -> Result<Vec<Hit>, String> {
+    if !is_id(id) {
+        return Err("not a YouTube video id".into());
+    }
+    let url = if music { format!("https://music.youtube.com/watch?v={id}&list=RDAMVM{id}") } else { format!("https://www.youtube.com/watch?v={id}&list=RD{id}") };
+    let hits = list_of(tools, &url, music, 50)?;
+    if hits.is_empty() {
+        return Err("YouTube has no mix for this one".into());
+    }
+    Ok(hits)
 }
 
 fn parse_search(json: &str, music: bool, max: usize) -> Result<Vec<Hit>, String> {
@@ -583,14 +617,38 @@ pub fn cache_dir(moosik: &Path) -> PathBuf {
 }
 pub const CACHE_BYTES: u64 = 1 << 30;
 
+#[cfg(test)]
+static V163R2_PIECE8_YT_LEGACY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn set_v163r2_piece8_yt_legacy(v: bool) {
+    V163R2_PIECE8_YT_LEGACY.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A result fetched before and still in the cache: its audio file (not
 /// its video, cover, lyrics or a download in progress).
 pub fn cached(dir: &Path, id: &str) -> Option<PathBuf> {
     if !is_id(id) {
         return None;
     }
-    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.file_stem().and_then(|s| s.to_str()) == Some(id) && crate::audio_formats::is_importable(p)
+    #[cfg(test)]
+    if V163R2_PIECE8_YT_LEGACY.load(std::sync::atomic::Ordering::Relaxed) {
+        return std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.file_stem().and_then(|s| s.to_str()) == Some(id) && crate::audio_formats::is_importable(p)
+        });
+    }
+    // Fast-path O(1) stat for the containers yt-dlp delivers for YouTube audio:
+    for ext in ["webm", "m4a", "opus", "mp4"] {
+        let cand = dir.join(format!("{id}.{ext}"));
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let name = e.file_name();
+        let p = Path::new(&name);
+        (p.file_stem().and_then(|s| s.to_str()) == Some(id) && crate::audio_formats::is_importable(p))
+            .then(|| dir.join(name))
     })
 }
 
@@ -738,6 +796,9 @@ mod tests {
         let one = search(&tools, "https://youtu.be/jNQXAC9IVRw", false).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].title, "Me at the zoo");
+        let mix = radio(&tools, "m9SMT5ipbxk", false).unwrap();
+        eprintln!("radio: {} hits, first {:?}", mix.len(), mix.first().map(|h| &h.title));
+        assert!(mix.len() > 5 && mix.len() <= 50);
         let jpeg = thumbnail("jNQXAC9IVRw").unwrap();
         assert_eq!(&jpeg[..2], &[0xff, 0xd8], "a JPEG");
         let c = image::load_from_memory(&cover("dQw4w9WgXcQ").unwrap()).unwrap();

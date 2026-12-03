@@ -50,6 +50,7 @@ impl TagWindow {
         let vp = egui::ViewportBuilder::default()
             .with_title(format!("Tags — {title}"))
             .with_inner_size([480.0, 560.0])
+            .with_min_inner_size([320.0, 300.0])
             .with_resizable(true);
 
         ctx.show_viewport_immediate(vp_id, vp, |vctx, _class| {
@@ -154,8 +155,8 @@ impl TagWindow {
                                 let shown = if v.chars().count() > 300 {
                                     format!("{}…", v.chars().take(300).collect::<String>())
                                 } else { v.clone() };
-                                ui.label(RichText::new(shown).size(11.0)
-                                         .color(pal::text(dark)));
+                                ui.add(egui::Label::new(RichText::new(shown).size(11.0)
+                                         .color(pal::text(dark))).wrap());
                                 ui.end_row();
                             }
                         });

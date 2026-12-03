@@ -64,6 +64,7 @@ pub(super) struct Yt {
     installed: Option<bool>,
     versions: Option<Chan<Option<String>>>,
     version_line: Option<String>,
+    want_versions: bool,
     fetches: Vec<Fetch>,
     /// Queue all: the songs still to add, fetched one at a time so they
     /// arrive in order.
@@ -72,8 +73,10 @@ pub(super) struct Yt {
     /// bringing the current search's in.
     thumbs: HashMap<String, Option<egui::TextureHandle>>,
     thumbs_rx: Option<Chan<(String, Option<egui::ColorImage>)>>,
-    /// The cache's size, and when it was measured.
+    /// The cache's size, and when it was measured; the thread measuring it
+    /// again (a big cache's listing is not done on the UI thread).
     cache_size: Option<(u64, Instant)>,
+    cache_size_job: Option<Chan<u64>>,
     /// When a lo-fi search started the rain.
     rain_at: Option<Instant>,
     /// The current song's video and its latest picture, and the song it
@@ -95,6 +98,7 @@ pub(super) struct Yt {
     /// Results whose audio is cached (they play at once), as of when.
     cached: Option<(std::collections::HashSet<String>, Instant)>,
 }
+
 
 /// A lo-fi search, however it is spelt.
 fn is_lofi(q: &str) -> bool {
@@ -161,21 +165,36 @@ impl MoosikApp {
         });
         ui.add_space(6.0);
         let cache = youtube::cache_dir(&moosik_dir());
-        let size = match self.shell.yt.cache_size {
-            Some((n, at)) if at.elapsed().as_secs_f32() < 5.0 => n,
-            _ => {
-                let n = std::fs::read_dir(&cache).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0);
-                self.shell.yt.cache_size = Some((n, Instant::now()));
-                n
-            }
-        };
+        let yt = &mut self.shell.yt;
+        if let Some(rx) = &yt.cache_size_job
+            && let Ok(n) = rx.try_recv()
+        {
+            yt.cache_size = Some((n, Instant::now()));
+            yt.cache_size_job = None;
+        }
+        // Measured again every 5 s while shown; the last size stays up meanwhile.
+        if yt.cache_size_job.is_none() && yt.cache_size.is_none_or(|(_, at)| at.elapsed().as_secs_f32() >= 5.0) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (dir, ctx) = (cache.clone(), ui.ctx().clone());
+            let _ = std::thread::Builder::new().name("yt-cache-size".into()).spawn(move || {
+                let n = std::fs::read_dir(&dir).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0);
+                if tx.send(n).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+            yt.cache_size_job = Some(rx);
+        }
+        let size = yt.cache_size.map(|(n, _)| n);
         ui.horizontal_wrapped(|ui| {
-            ui.label(small(format!("Played from YouTube: {:.0} MB kept (up to {} MB)", size as f64 / 1e6, youtube::CACHE_BYTES / 1_000_000)));
-            if size > 0 && !self.youtube_fetching()
+            let mb = size.map_or_else(|| "…".to_string(), |n| format!("{:.0}", n as f64 / 1e6));
+            ui.label(small(format!("Played from YouTube: {mb} MB kept (up to {} MB)", youtube::CACHE_BYTES / 1_000_000)));
+            if size.is_some_and(|n| n > 0) && !self.youtube_fetching()
                 && ui.small_button("Clear").on_hover_text("Delete played audio not on the playlist").clicked()
             {
                 youtube::prune(&cache, &self.youtube_keep(), 0);
+                // A measure begun before the clearing would bring the old size back.
                 self.shell.yt.cache_size = None;
+                self.shell.yt.cache_size_job = None;
             }
         });
         ui.add_space(6.0);
@@ -243,6 +262,7 @@ impl MoosikApp {
         });
         ui.add_space(6.0);
         let tools = self.yt_tools();
+        self.shell.yt.want_versions = true;
         if youtube::install::installed(&tools) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(small(self.shell.yt.version_line.clone().unwrap_or_else(|| "yt-dlp and Deno installed".into())));
@@ -258,6 +278,11 @@ impl MoosikApp {
     }
 
     /// Moves YouTube work along; called every frame from the shell.
+    #[cfg(test)]
+    pub(crate) fn yt_probe_state(&self) -> (Option<bool>, bool) {
+        (self.shell.yt.installed, self.shell.yt.versions.is_some())
+    }
+
     pub(super) fn tick_youtube(&mut self, ctx: &egui::Context) {
         let tools = self.yt_tools();
         let yt = &mut self.shell.yt;
@@ -266,10 +291,15 @@ impl MoosikApp {
         if yt.searching.is_some() || yt.install.is_some() || yt.versions.is_some() || !yt.fetches.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
-        if yt.installed.is_none() {
+        #[cfg(test)]
+        let eager_versions = crate::v163r2_piece3_legacy();
+        #[cfg(not(test))]
+        let eager_versions = false;
+        let check_tools = eager_versions || yt.want_versions || yt.open || yt.install.is_some();
+        if check_tools && yt.installed.is_none() {
             yt.installed = Some(youtube::install::installed(&tools));
         }
-        if yt.installed == Some(true) && yt.version_line.is_none() && yt.versions.is_none() {
+        if check_tools && yt.installed == Some(true) && yt.version_line.is_none() && yt.versions.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
             let t = tools.clone();
             let _ = std::thread::Builder::new().name("yt-versions".into()).spawn(move || {
@@ -685,6 +715,22 @@ impl MoosikApp {
         Some(path)
     }
 
+    /// "More like this": YouTube's mix from a result, as the new results.
+    fn youtube_radio(&mut self, hit: &Hit) {
+        if self.shell.yt.searching.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (tools, h) = (self.yt_tools(), hit.clone());
+        let _ = std::thread::Builder::new().name("yt-radio".into()).spawn(move || {
+            let _ = tx.send(youtube::radio(&tools, &h.id, h.music));
+        });
+        let yt = &mut self.shell.yt;
+        yt.searching = Some(rx);
+        yt.searched = Some(format!("Radio: {}", hit.title));
+        yt.error = None;
+    }
+
     fn youtube_search(&mut self) {
         let yt = &mut self.shell.yt;
         let q = yt.query.trim().to_string();
@@ -933,6 +979,11 @@ impl MoosikApp {
             }
             ui.add_space(8.0);
         }
+        self.shell.yt.want_versions = true;
+        if self.shell.yt.installed.is_none() {
+            let tools = self.yt_tools();
+            self.shell.yt.installed = Some(youtube::install::installed(&tools));
+        }
         if self.shell.yt.installed != Some(true) {
             self.youtube_setup(ui, tok, accent);
             return;
@@ -994,10 +1045,14 @@ impl MoosikApp {
             }
             ui.add_space(4.0);
         }
-        // A playlist or album: all of it at once.
-        let list = self.shell.yt.searched.as_deref().is_some_and(|q| youtube::parse_list(q).is_some());
-        if list && self.shell.yt.hits.len() > 1 {
+        // A playlist, an album or a radio: all of it at once.
+        let radio = self.shell.yt.searched.as_deref().and_then(|s| s.strip_prefix("Radio: ")).map(str::to_string);
+        let list = radio.is_some() || self.shell.yt.searched.as_deref().is_some_and(|q| youtube::parse_list(q).is_some());
+        if list && self.shell.yt.hits.len() > 1 && self.shell.yt.searching.is_none() {
             ui.horizontal(|ui| {
+                if let Some(title) = &radio {
+                    ui.label(RichText::new(format!("Radio: {title}")).size(12.0).color(tok.ink));
+                }
                 let left = self.shell.yt.waiting.len();
                 if left > 0 {
                     ui.label(RichText::new(format!("Adding the rest: {left} to go")).size(small).color(tok.dim));
@@ -1011,24 +1066,24 @@ impl MoosikApp {
             ui.add_space(4.0);
         }
         let footer = 26.0;
-        let hits = self.shell.yt.hits.clone();
         // What is cached, looked at again every few seconds (a fetch adds
         // to it, the cache trim takes away).
         if self.shell.yt.cached.as_ref().is_none_or(|(_, at)| at.elapsed().as_secs_f32() > 3.0) {
             self.shell.yt.cached = Some((youtube::cached_ids(&youtube::cache_dir(&moosik_dir())), Instant::now()));
         }
-        let ready = self.shell.yt.cached.as_ref().map(|(c, _)| c.clone()).unwrap_or_default();
+        let ready = self.shell.yt.cached.as_ref().map(|(c, _)| c);
         let mut act: Option<(Hit, Option<Then>)> = None;
+        let mut radio: Option<Hit> = None;
         egui::ScrollArea::vertical().id_salt("yt_hits").auto_shrink([false, false])
             .max_height((ui.available_height() - footer).max(40.0)).show(ui, |ui| {
-                for hit in &hits {
+                for hit in &self.shell.yt.hits {
                     let fetch = self.shell.yt.fetches.iter().find(|f| f.hit.id == hit.id);
                     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
                     let hovered = ui.rect_contains_pointer(r);
                     if hovered {
                         ui.painter().rect_filled(r, 8, tok.chip);
                     }
-                    let buttons = 3.0 * 64.0;
+                    let buttons = 4.0 * 62.0;
                     let thumb = Rect::from_min_size(r.left_top() + Vec2::new(6.0, 4.0), Vec2::new(64.0, 36.0));
                     match self.shell.yt.thumbs.get(&hit.id) {
                         Some(Some(t)) => {
@@ -1044,13 +1099,23 @@ impl MoosikApp {
                     job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
                     let g = ui.fonts(|f| f.layout_job(job));
                     ui.painter().galley(r.left_top() + Vec2::new(tx, 6.0), g, tok.ink);
-                    let sub = [hit.channel.clone(), hit.duration.map(fmt_secs)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    let sub = match (&hit.channel, hit.duration) {
+                        (Some(ch), Some(d)) => format!("{ch} · {}", fmt_secs(d)),
+                        (Some(ch), None) => ch.clone(),
+                        (None, Some(d)) => fmt_secs(d),
+                        (None, None) => String::new(),
+                    };
                     let sr = ui.painter().text(r.left_top() + Vec2::new(tx, 26.0), egui::Align2::LEFT_TOP, sub, egui::FontId::proportional(11.0), tok.dim);
-                    if ready.contains(&hit.id) {
+                    if ready.is_some_and(|s| s.contains(&hit.id)) {
                         ui.painter().text(sr.right_top() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_TOP, "ready", egui::FontId::proportional(11.0), accent);
                     }
                     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(r.right() - buttons - 8.0, r.top()), r.max))
                         .layout(egui::Layout::right_to_left(egui::Align::Center)));
+                    let waiting = self.shell.yt.waiting.iter().any(|h| h.id == hit.id);
+                    if waiting && fetch.is_none() {
+                        bui.label(RichText::new("waiting…").size(10.5).color(tok.dim));
+                        continue;
+                    }
                     match fetch {
                         Some(f) => {
                             if bui.small_button("Cancel").clicked() {
@@ -1071,6 +1136,9 @@ impl MoosikApp {
                             bui.add(egui::ProgressBar::new(q).desired_width(110.0).text(RichText::new(what).size(10.5)));
                         }
                         None => {
+                            if bui.small_button("Radio").on_hover_text("More like this: YouTube's mix from this one").clicked() {
+                                radio = Some(hit.clone());
+                            }
                             for (label, tip, then) in [("Download", "Save to your Music folder", Then::Download),
                                 ("Queue", "Add to the end of the queue", Then::Queue), ("Play", "Play now", Then::Play)] {
                                 if bui.small_button(label).on_hover_text(tip).clicked() {
@@ -1081,6 +1149,9 @@ impl MoosikApp {
                     }
                 }
             });
+        if let Some(h) = radio {
+            self.youtube_radio(&h);
+        }
         match act {
             Some((hit, Some(then))) => self.youtube_fetch(&hit, then),
             Some((hit, None)) => {
@@ -1227,6 +1298,7 @@ impl MoosikApp {
         }
         if resp.clicked() {
             self.shell.yt.open = !active;
+            self.shell.lib.view = None;
         }
     }
 }

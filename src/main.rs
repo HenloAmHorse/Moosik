@@ -8,8 +8,20 @@ mod abx;
 mod beats;
 mod sections;
 mod analysis;
+mod library;
+mod wrapped;
+mod scrobble;
+mod m3u;
 mod measure;
+mod audition;
+mod signals;
+mod audit;
+mod versions;
+mod lanes;
 mod practice;
+mod labs;
+mod toast;
+mod upsample;
 mod unzip;
 mod youtube;
 mod autoeq;
@@ -17,6 +29,8 @@ mod video;
 #[cfg(test)]
 mod screens161_tests;
 mod chords;
+#[cfg(test)]
+mod v163_dump;
 mod audio_formats;
 mod audio_probe;
 #[cfg(test)]
@@ -183,7 +197,7 @@ use serde::{Deserialize, Serialize};
 use spectrum::{SampleBuf, SpectralCeiling, StereoBuf, TrackAnalysis, SpectrumSource, SpectrumWindow};
 use spectrum::eq::{EqSource, EqStateHandle};
 use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -275,44 +289,67 @@ fn dim_for_light(c: egui::Color32) -> egui::Color32 {
     egui::Color32::from_rgb(m(c.r()), m(c.g()), m(c.b()))
 }
 
-/// Install the UI font (`chosen`, by family name) plus the CJK fallbacks.
-///
-/// Called again whenever the choice changes, so the whole set is rebuilt from
-/// scratch rather than mutated — egui owns the font atlas and a partial update
-/// would leave stale faces in the family lists.
-fn setup_fonts(ctx: &egui::Context, chosen: Option<&str>) {
-    // Each entry: (font key, candidate paths in priority order).
-    // We try every path for each script; first hit wins.
-    // All loaded fonts are pushed as fallbacks so egui uses them for missing glyphs.
-    let scripts: &[(&str, &[&str])] = &[
-        ("jp", &[
-            r"C:\Windows\Fonts\meiryo.ttc",
-            r"C:\Windows\Fonts\yugothic.ttf",
-            r"C:\Windows\Fonts\msgothic.ttc",
-            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-            "/usr/share/fonts/truetype/takao-gothic/TakaoGothic.ttf",
-        ]),
-        ("zh_tw", &[
-            r"C:\Windows\Fonts\msjh.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
-        ]),
-        ("zh_cn", &[
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\simsun.ttc",
-        ]),
-        ("ko", &[
-            r"C:\Windows\Fonts\malgun.ttf",
-            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-        ]),
-        // Single pan-CJK font covers everything on Linux/fallback
-        ("cjk", &[
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        ]),
-    ];
+const CJK_SCRIPTS: &[(&str, &[&str])] = &[
+    ("jp", &[
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\yugothic.ttf",
+        r"C:\Windows\Fonts\msgothic.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+        "/usr/share/fonts/truetype/takao-gothic/TakaoGothic.ttf",
+    ]),
+    ("zh_tw", &[
+        r"C:\Windows\Fonts\msjh.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ]),
+    ("zh_cn", &[
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simsun.ttc",
+    ]),
+    ("ko", &[
+        r"C:\Windows\Fonts\malgun.ttf",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    ]),
+    // Single pan-CJK font covers everything on Linux/fallback
+    ("cjk", &[
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    ]),
+];
 
+/// The CJK fallback fonts found on this machine. `leak` keeps the bytes for
+/// the life of the process and lends them to egui: epaint copies owned font
+/// data when it builds its font cache, so owned bytes are held twice.
+fn read_cjk_fallbacks_parallel(leak: bool) -> Vec<(&'static str, std::sync::Arc<egui::FontData>)> {
+    use rayon::prelude::*;
+    CJK_SCRIPTS
+        .par_iter()
+        .filter_map(|&(name, paths)| {
+            for path in paths {
+                if let Ok(data) = std::fs::read(path) {
+                    let data = if leak {
+                        egui::FontData::from_static(Box::leak(data.into_boxed_slice()))
+                    } else {
+                        egui::FontData::from_owned(data)
+                    };
+                    return Some((name, std::sync::Arc::from(data)));
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+fn cjk_fallbacks_cached() -> &'static [(&'static str, std::sync::Arc<egui::FontData>)] {
+    static CJK_FALLBACKS: std::sync::OnceLock<Vec<(&'static str, std::sync::Arc<egui::FontData>)>> =
+        std::sync::OnceLock::new();
+    // ponytail: leaked once per process (about 64 MB of fonts), which the
+    // OnceLock guarantees; the uncached path below stays owned so it never leaks.
+    CJK_FALLBACKS.get_or_init(|| read_cjk_fallbacks_parallel(true))
+}
+
+fn build_font_definitions(chosen: Option<&str>, fresh_parallel: bool) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
 
     // The chosen font goes in front of egui's own, so it is what the UI reads
@@ -334,18 +371,17 @@ fn setup_fonts(ctx: &egui::Context, chosen: Option<&str>) {
         }
     }
 
-    for (name, paths) in scripts {
-        for path in *paths {
-            if let Ok(data) = std::fs::read(path) {
-                fonts.font_data.insert(
-                    name.to_string(),
-                    egui::FontData::from_owned(data).into(),
-                );
-                for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                    fonts.families.entry(fam).or_default().push(name.to_string());
-                }
-                break; // found one for this script, skip remaining paths
-            }
+    let fresh;
+    let cjk: &[(&'static str, std::sync::Arc<egui::FontData>)] = if fresh_parallel {
+        fresh = read_cjk_fallbacks_parallel(false);
+        &fresh
+    } else {
+        cjk_fallbacks_cached()
+    };
+    for (name, data) in cjk {
+        fonts.font_data.insert((*name).to_string(), std::sync::Arc::clone(data));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push((*name).to_string());
         }
     }
 
@@ -383,10 +419,470 @@ fn setup_fonts(ctx: &egui::Context, chosen: Option<&str>) {
     static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let rev = REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     fonts.families.insert(egui::FontFamily::Name(format!("{}{rev}", lyrics::ui::FONTS_REV).into()), base);
+    fonts
+}
 
+/// Install the UI font (`chosen`, by family name) plus the CJK fallbacks.
+///
+/// Called again whenever the choice changes, so the whole set is rebuilt from
+/// scratch rather than mutated — egui owns the font atlas and a partial update
+/// would leave stale faces in the family lists.
+fn setup_fonts(ctx: &egui::Context, chosen: Option<&str>) {
     // Always installed, even with no CJK font found: the named families must
     // exist, and without any font of ours they are egui's own.
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(build_font_definitions(chosen, false));
+}
+
+#[cfg(test)]
+mod v163r2_piece8_tests {
+    use super::*;
+
+    /// Verbatim 3a03dc0 `setup_fonts` body returning `FontDefinitions` (without `FONTS_REV` counter diff).
+    fn old_3a03dc0_font_definitions(chosen: Option<&str>) -> egui::FontDefinitions {
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(name) = chosen
+            && let Some(entry) = fonts::find(name)
+            && let Ok(data) = std::fs::read(&entry.path)
+        {
+            let key = "ui_choice".to_string();
+            fonts.font_data.insert(key.clone(), std::sync::Arc::new(egui::FontData {
+                font: std::borrow::Cow::Owned(data),
+                index: entry.index,
+                tweak: Default::default(),
+            }));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().insert(0, key.clone());
+            }
+        }
+        for (name, paths) in CJK_SCRIPTS {
+            for path in *paths {
+                if let Ok(data) = std::fs::read(path) {
+                    fonts.font_data.insert(name.to_string(), egui::FontData::from_owned(data).into());
+                    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                        fonts.families.entry(fam).or_default().push(name.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        let base = egui::FontDefinitions::default().families
+            .get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+        let has = |k: &str| fonts.font_data.contains_key(k);
+        for (family, order) in [
+            (lyrics::ui::ZH_HANT, ["zh_tw", "zh_cn", "jp", "ko", "cjk"]),
+            (lyrics::ui::ZH_HANS, ["zh_cn", "zh_tw", "jp", "ko", "cjk"]),
+        ] {
+            let mut list: Vec<String> = Vec::new();
+            if has("ui_choice") { list.push("ui_choice".into()); }
+            list.extend(order.iter().filter(|k| has(k)).map(|k| k.to_string()));
+            list.extend(base.iter().cloned());
+            fonts.families.insert(egui::FontFamily::Name(family.into()), list);
+        }
+        fonts
+    }
+
+    fn old_3a03dc0_yt_cached_ids(dir: &Path) -> HashSet<String> {
+        let Ok(rd) = std::fs::read_dir(dir) else { return Default::default() };
+        rd.flatten()
+            .map(|e| e.path())
+            .filter(|p| audio_formats::is_importable(p))
+            .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).filter(|s| youtube::is_id(s)).map(str::to_string))
+            .collect()
+    }
+
+    fn write_tiny_wav(path: &Path, sample_val: i16) {
+        let mut data = Vec::with_capacity(44 + 400);
+        let audio = [sample_val.to_le_bytes(); 200].concat();
+        data.extend_from_slice(b"RIFF");
+        data.extend_from_slice(&((36 + audio.len()) as u32).to_le_bytes());
+        data.extend_from_slice(b"WAVEfmt ");
+        data.extend_from_slice(&16u32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&44_100u32.to_le_bytes());
+        data.extend_from_slice(&176_400u32.to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&16u16.to_le_bytes());
+        data.extend_from_slice(b"data");
+        data.extend_from_slice(&(audio.len() as u32).to_le_bytes());
+        data.extend_from_slice(&audio);
+        std::fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn v163r2_piece8_startup_fonts_and_youtube_parity() {
+        // 1. Font definitions byte-for-byte & family-list parity vs verbatim 3a03dc0:
+        let old_f = old_3a03dc0_font_definitions(None);
+        let par_f = build_font_definitions(None, true);
+        let cached_f = build_font_definitions(None, false);
+        for candidate in [&par_f, &cached_f] {
+            assert_eq!(old_f.font_data.len(), candidate.font_data.len());
+            for (k, v_old) in &old_f.font_data {
+                let v_new = candidate.font_data.get(k).expect("missing font key");
+                assert_eq!(v_old.font.as_ref(), v_new.font.as_ref(), "font bytes mismatch on {k}");
+                assert_eq!(v_old.index, v_new.index, "font index mismatch on {k}");
+                assert_eq!(v_old.tweak, v_new.tweak, "font tweak mismatch on {k}");
+            }
+            for fam in [
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Monospace,
+                egui::FontFamily::Name(lyrics::ui::ZH_HANT.into()),
+                egui::FontFamily::Name(lyrics::ui::ZH_HANS.into()),
+            ] {
+                assert_eq!(old_f.families.get(&fam), candidate.families.get(&fam), "family {fam:?} mismatch");
+            }
+        }
+
+        // 2. `youtube::cached` & `youtube::cached_ids` exact parity across diverse containers & non-audio sidecars:
+        youtube::set_v163r2_piece8_yt_legacy(false);
+        let dir = std::env::temp_dir().join(format!("moosik_v163r2_p8_yt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exts = ["webm", "m4a", "opus", "mp4", "flac", "mp3", "ogg", "wav"];
+        let mut query_ids = Vec::new();
+        for i in 0..80usize {
+            let id = format!("vid{:08}", i);
+            assert!(youtube::is_id(&id));
+            std::fs::write(dir.join(format!("{id}.video.webm")), b"v").unwrap();
+            std::fs::write(dir.join(format!("{id}.cover.jpg")), b"c").unwrap();
+            std::fs::write(dir.join(format!("{id}.lrc")), b"l").unwrap();
+            if i < 60 {
+                let ext = exts[i % exts.len()];
+                std::fs::write(dir.join(format!("{id}.{ext}")), b"a").unwrap();
+            } else {
+                std::fs::write(dir.join(format!("{id}.webm.part")), b"p").unwrap();
+            }
+            query_ids.push(id);
+        }
+        query_ids.push("missing0001".to_string());
+        query_ids.push("../../etc".to_string());
+
+        for id in &query_ids {
+            youtube::set_v163r2_piece8_yt_legacy(true);
+            let old_ans = youtube::cached(&dir, id);
+            youtube::set_v163r2_piece8_yt_legacy(false);
+            let new_ans = youtube::cached(&dir, id);
+            assert_eq!(old_ans, new_ans, "youtube::cached mismatch for {id}");
+        }
+        assert_eq!(old_3a03dc0_yt_cached_ids(&dir), youtube::cached_ids(&dir));
+
+        // 3. Parallel startup playlist `Track::load` order & field parity:
+        let wavs: Vec<PathBuf> = (0..20).map(|i| {
+            let p = dir.join(format!("song_{i:02}.wav"));
+            write_tiny_wav(&p, i as i16 * 10);
+            p
+        }).collect();
+        let seq_tracks: Vec<Track> = wavs.clone().into_iter().map(Track::load).collect();
+        let par_tracks: Vec<Track> = {
+            use rayon::prelude::*;
+            wavs.into_par_iter().map(Track::load).collect()
+        };
+        assert_eq!(seq_tracks.len(), par_tracks.len());
+        for (a, b) in seq_tracks.iter().zip(&par_tracks) {
+            assert_eq!(a.path, b.path);
+            assert_eq!(a.title, b.title);
+            assert_eq!(a.artist, b.artist);
+            assert_eq!(a.album, b.album);
+            assert_eq!(a.sample_rate, b.sample_rate);
+            assert_eq!(a.channels, b.channels);
+            assert_eq!(a.duration, b.duration);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_device_scan_waits_until_something_wants_it() {
+        // Startup: only with bit-perfect on.
+        assert!(wants_device_scan(true, false, false));
+        assert!(!wants_device_scan(false, false, false));
+        // The picker: not again while one runs or once devices are known.
+        assert!(!wants_device_scan(true, false, true));
+        assert!(!wants_device_scan(true, true, false));
+    }
+
+    #[test]
+    fn the_cached_cjk_fonts_are_lent_to_egui_not_copied() {
+        let fonts = build_font_definitions(None, false);
+        for (name, _) in CJK_SCRIPTS {
+            if let Some(data) = fonts.font_data.get(*name) {
+                assert!(matches!(data.font, std::borrow::Cow::Borrowed(_)), "{name} is owned");
+            }
+        }
+        // The uncached path builds fonts anew on every call, so it must not leak.
+        let fresh = build_font_definitions(None, true);
+        for (name, _) in CJK_SCRIPTS {
+            if let Some(data) = fresh.font_data.get(*name) {
+                assert!(matches!(data.font, std::borrow::Cow::Owned(_)), "{name} is borrowed");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Piece 8 F5 startup fonts/playlist & F8 YouTube local cache/UI alternating Old/New benchmark"]
+    fn v163r2_piece8_startup_youtube_ab_bench() {
+        use std::hint::black_box;
+
+        struct ResetYt;
+        impl Drop for ResetYt {
+            fn drop(&mut self) {
+                youtube::set_v163r2_piece8_yt_legacy(false);
+            }
+        }
+        let _guard = ResetYt;
+
+        let dir = std::env::temp_dir().join(format!("moosik_v163r2_p8_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let yt_dir = dir.join("yt_cache");
+        let pl_dir = dir.join("playlist");
+        std::fs::create_dir_all(&yt_dir).unwrap();
+        std::fs::create_dir_all(&pl_dir).unwrap();
+
+        // Populate 500 YouTube cache entries (2,000 files total: audio + video + cover + lrc):
+        let yt_exts = ["webm", "m4a", "opus"];
+        for i in 0..500usize {
+            let id = format!("ytb{:08}", i);
+            let ext = yt_exts[i % yt_exts.len()];
+            std::fs::write(yt_dir.join(format!("{id}.{ext}")), b"audio").unwrap();
+            std::fs::write(yt_dir.join(format!("{id}.video.webm")), b"video").unwrap();
+            std::fs::write(yt_dir.join(format!("{id}.cover.jpg")), b"cover").unwrap();
+            std::fs::write(yt_dir.join(format!("{id}.lrc")), b"lrc").unwrap();
+        }
+        let mut lookup_40: Vec<String> = (0..30).map(|i| format!("ytb{:08}", i * 16)).collect();
+        for i in 0..10 {
+            lookup_40.push(format!("mis{:08}", i));
+        }
+
+        // Populate 200 startup playlist WAV files:
+        let pl_paths: Vec<PathBuf> = (0..200).map(|i| {
+            let p = pl_dir.join(format!("pl_track_{i:03}.wav"));
+            write_tiny_wav(&p, (i as i16).wrapping_mul(7));
+            p
+        }).collect();
+
+        // Prime cached fonts once before measuring warm reapply:
+        let _ = build_font_definitions(None, false);
+
+        let mut fonts_fresh_old = Vec::new();
+        let mut fonts_fresh_new = Vec::new();
+        let mut fonts_warm_old = Vec::new();
+        let mut fonts_warm_new = Vec::new();
+        let mut pl200_old = Vec::new();
+        let mut pl200_new = Vec::new();
+        let mut yt_cached40_old = Vec::new();
+        let mut yt_cached40_new = Vec::new();
+        let mut yt_ids_old = Vec::new();
+        let mut yt_ids_new = Vec::new();
+
+        for pair in 0..5 {
+            let order = if pair % 2 == 0 { "old->new" } else { "new->old" };
+
+            // 1. Fresh 61.1 MiB CJK font read (sequential vs parallel):
+            let (fo, fn_) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let do_ = black_box(old_3a03dc0_font_definitions(None));
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let dn = black_box(build_font_definitions(None, true));
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(do_.font_data.len(), dn.font_data.len());
+                drop((do_, dn));
+                (mo, mn)
+            } else {
+                let t1 = Instant::now();
+                let dn = black_box(build_font_definitions(None, true));
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let do_ = black_box(old_3a03dc0_font_definitions(None));
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(do_.font_data.len(), dn.font_data.len());
+                drop((do_, dn));
+                (mo, mn)
+            };
+            fonts_fresh_old.push(fo);
+            fonts_fresh_new.push(fn_);
+
+            // 2. Reapply / subsequent `setup_fonts` (uncached 61.1 MiB read vs OnceLock Arc clone):
+            let (wo, wn) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let do_ = black_box(old_3a03dc0_font_definitions(None));
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let dn = black_box(build_font_definitions(None, false));
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(do_.font_data.len(), dn.font_data.len());
+                drop((do_, dn));
+                (mo, mn)
+            } else {
+                let t1 = Instant::now();
+                let dn = black_box(build_font_definitions(None, false));
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let do_ = black_box(old_3a03dc0_font_definitions(None));
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(do_.font_data.len(), dn.font_data.len());
+                drop((do_, dn));
+                (mo, mn)
+            };
+            fonts_warm_old.push(wo);
+            fonts_warm_new.push(wn);
+
+            // 3. Startup 200-track playlist load (sequential vs parallel):
+            let run_pl_old = || -> (f64, usize) {
+                let v = pl_paths.clone();
+                let t0 = Instant::now();
+                let out: Vec<Track> = v.into_iter().map(Track::load).collect();
+                (t0.elapsed().as_secs_f64() * 1e3, out.len())
+            };
+            let run_pl_new = || -> (f64, usize) {
+                use rayon::prelude::*;
+                let v = pl_paths.clone();
+                let t0 = Instant::now();
+                let out: Vec<Track> = v.into_par_iter().map(Track::load).collect();
+                (t0.elapsed().as_secs_f64() * 1e3, out.len())
+            };
+            let ((po, lo), (pn, ln)) = if pair % 2 == 0 {
+                (run_pl_old(), run_pl_new())
+            } else {
+                let n = run_pl_new();
+                let o = run_pl_old();
+                (o, n)
+            };
+            assert_eq!(lo, 200);
+            assert_eq!(ln, 200);
+            pl200_old.push(po);
+            pl200_new.push(pn);
+
+            // 4. `youtube::cached` x 40 in 2,000-file cache directory (30 hits + 10 misses):
+            let run_yt40 = |leg: bool| -> (f64, usize) {
+                youtube::set_v163r2_piece8_yt_legacy(leg);
+                let t0 = Instant::now();
+                let hits = lookup_40.iter().filter(|id| youtube::cached(&yt_dir, id).is_some()).count();
+                (t0.elapsed().as_secs_f64() * 1e3, hits)
+            };
+            let ((yo, ho), (yn, hn)) = if pair % 2 == 0 {
+                (run_yt40(true), run_yt40(false))
+            } else {
+                let n = run_yt40(false);
+                let o = run_yt40(true);
+                (o, n)
+            };
+            assert_eq!(ho, 30);
+            assert_eq!(hn, 30);
+            yt_cached40_old.push(yo);
+            yt_cached40_new.push(yn);
+
+            // 5. `youtube::cached_ids` in 2,000-file cache directory:
+            let (io, in_) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let so = black_box(old_3a03dc0_yt_cached_ids(&yt_dir));
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let sn = black_box(youtube::cached_ids(&yt_dir));
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(so.len(), 500);
+                assert_eq!(so, sn);
+                (mo, mn)
+            } else {
+                let t1 = Instant::now();
+                let sn = black_box(youtube::cached_ids(&yt_dir));
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let so = black_box(old_3a03dc0_yt_cached_ids(&yt_dir));
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(so.len(), 500);
+                assert_eq!(so, sn);
+                (mo, mn)
+            };
+            yt_ids_old.push(io);
+            yt_ids_new.push(in_);
+
+            println!(
+                "PIECE8_PAIR [pair#{} {order}]: fonts_fresh {fo:5.2}->{fn_:5.2}ms | fonts_warm {wo:5.2}->{wn:5.3}ms | pl200 {po:6.2}->{pn:5.2}ms | yt_cached40 {yo:6.2}->{yn:5.2}ms | yt_ids {io:5.2}->{in_:5.2}ms | diffs=0",
+                pair + 1
+            );
+        }
+
+        // 6. Per-frame UI allocation & time check on 50 YouTube hits + 500 cached IDs (Old clone vs New borrow):
+        fn test_fmt_secs(s: f32) -> String {
+            let s = s.max(0.0).round() as u32;
+            format!("{}:{:02}", s / 60, s % 60)
+        }
+        let fake_hits: Vec<youtube::Hit> = (0..50).map(|i| youtube::Hit {
+            id: format!("ytb{:08}", i),
+            title: format!("Artist {i} - Song Title Number {i}"),
+            channel: Some(format!("Channel {i}")),
+            duration: Some(215.0),
+            music: true,
+        }).collect();
+        let fake_ready: HashSet<String> = (0..500).map(|i| format!("ytb{:08}", i)).collect();
+
+        let arm_ui_old = alloc_probe::arm();
+        let t_ui_old = Instant::now();
+        let mut old_rdy_cnt = 0usize;
+        for _ in 0..200 {
+            let hits = black_box(&fake_hits).clone();
+            let ready = black_box(&fake_ready).clone();
+            for hit in &hits {
+                let sub = [hit.channel.clone(), hit.duration.map(test_fmt_secs)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                black_box(sub);
+                if ready.contains(&hit.id) {
+                    old_rdy_cnt += 1;
+                }
+            }
+        }
+        let ui_old_ms = t_ui_old.elapsed().as_secs_f64() * 1e3;
+        let ui_old_allocs = alloc_probe::disarm(arm_ui_old);
+
+        let arm_ui_new = alloc_probe::arm();
+        let t_ui_new = Instant::now();
+        let mut new_rdy_cnt = 0usize;
+        for _ in 0..200 {
+            let hits = black_box(&fake_hits);
+            let ready = Some(black_box(&fake_ready));
+            for hit in hits {
+                let sub = match (&hit.channel, hit.duration) {
+                    (Some(ch), Some(d)) => format!("{ch} · {}", test_fmt_secs(d)),
+                    (Some(ch), None) => ch.clone(),
+                    (None, Some(d)) => test_fmt_secs(d),
+                    (None, None) => String::new(),
+                };
+                black_box(sub);
+                if ready.is_some_and(|s| s.contains(&hit.id)) {
+                    new_rdy_cnt += 1;
+                }
+            }
+        }
+        let ui_new_ms = t_ui_new.elapsed().as_secs_f64() * 1e3;
+        let ui_new_allocs = alloc_probe::disarm(arm_ui_new);
+        assert_eq!(old_rdy_cnt, new_rdy_cnt);
+        println!(
+            "PIECE8_YT_UI_200FRAMES: {ui_old_ms:.2} -> {ui_new_ms:.2} ms ({:.2}x) | allocs/frame {:.1} -> {:.1}",
+            ui_old_ms / ui_new_ms.max(1e-6),
+            ui_old_allocs as f64 / 200.0,
+            ui_new_allocs as f64 / 200.0,
+        );
+
+        let summarize = |name: &str, o: &mut [f64], n: &mut [f64]| {
+            o.sort_by(f64::total_cmp);
+            n.sort_by(f64::total_cmp);
+            let (om, ow) = (o[o.len() / 2], *o.last().unwrap());
+            let (nm, nw) = (n[n.len() / 2], *n.last().unwrap());
+            println!(
+                "PIECE8_SUMMARY [{name:<26}]: med={om:7.3} worst={ow:7.3} -> med={nm:7.3} worst={nw:7.3} ms ({:.2}x, {:+.3} ms)",
+                om / nm.max(1e-6),
+                nm - om,
+            );
+        };
+        summarize("f5_fonts_fresh_61mb", &mut fonts_fresh_old, &mut fonts_fresh_new);
+        summarize("f5_fonts_warm_reapply", &mut fonts_warm_old, &mut fonts_warm_new);
+        summarize("f5_playlist_200_tracks", &mut pl200_old, &mut pl200_new);
+        summarize("f8_yt_cached_x40_2000files", &mut yt_cached40_old, &mut yt_cached40_new);
+        summarize("f8_yt_cached_ids_2000files", &mut yt_ids_old, &mut yt_ids_new);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The font for a title or name: a Chinese one is drawn in one Chinese face
@@ -583,9 +1079,12 @@ fn monitor_refresh_hz_at(_at: Option<(i32, i32)>) -> Option<f32> { None }
 /// 60 fps drifted between two and four. So: sleep to half a refresh short of
 /// the frame, then let DWM's next composition end the wait.
 #[cfg(windows)]
-fn pace_frame(last: Instant, target_fps: f32, refresh_hz: f32) {
+fn pace_frame(last: Instant, swap_wait: Duration, target_fps: f32, refresh_hz: f32) {
     let period = 1.0 / refresh_hz;
     let k = (refresh_hz / target_fps).round().max(1.0);
+    if vsync_waited(k, swap_wait, last.elapsed(), refresh_hz) {
+        return;
+    }
     let sleep_to = |secs: f32| {
         let (want, dt) = (Duration::from_secs_f32(secs), last.elapsed());
         if dt < want {
@@ -599,12 +1098,133 @@ fn pace_frame(last: Instant, target_fps: f32, refresh_hz: f32) {
         sleep_to(k * period);
     }
 }
+/// At one refresh a frame, whether the last frame's swap already waited for
+/// the display (vsync): then the frame is paced, and a DwmFlush on top of it
+/// waited out a second refresh, so every frame was held for two (half rate,
+/// judder). Divided rates (k ≥ 2) keep pacing.
+///
+/// `swap_wait` is the time between one update() ending and the next one
+/// starting (eframe's paint and swap), `interval` the whole frame. The
+/// whole frame alone cannot tell: at 144–240 Hz a frame's own work can fill
+/// half a refresh, and a swap that does not block (window covered, driver
+/// ignoring the swap interval) then ran unpaced. So the swap must have
+/// waited a quarter refresh and the frame lasted three quarters; or the
+/// frame already took about a whole refresh, when there is nothing to pace.
+/// Either way frames never run faster than 4/3 of the refresh.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn vsync_waited(k: f32, swap_wait: Duration, interval: Duration, refresh_hz: f32) -> bool {
+    let period = 1.0 / refresh_hz;
+    let (swap, frame) = (swap_wait.as_secs_f32(), interval.as_secs_f32());
+    k <= 1.0 && (frame >= 0.9 * period || (swap >= 0.25 * period && frame >= 0.75 * period))
+}
+
+/// ponytail: how far the shown position may run ahead of the device's count;
+/// past the longest device buffer opened (40 ms).
+const POS_CARRY: Duration = Duration::from_millis(50);
+
+/// The playing position as drawn. Bit-perfect and native outputs count frames
+/// a device buffer at a time (5–40 ms), so a seek fill or a beat pulse drawn
+/// at 144–240 Hz moved in steps. Between counts this carries the last count
+/// on by the time since it changed, at most `POS_CARRY`, never backwards while
+/// playing; a count going back (a seek, the next track) or a pause starts it
+/// over. Display only: audio logic reads the raw count.
+#[derive(Clone, Copy, Debug, Default)]
+struct ShownPos {
+    raw: Duration,
+    at: Option<Instant>,
+    shown: Duration,
+}
+
+impl ShownPos {
+    fn show(&mut self, raw: Duration, now: Instant, playing: bool) -> Duration {
+        if !playing {
+            *self = Self { raw, at: None, shown: raw };
+            return raw;
+        }
+        let back = raw < self.raw;
+        if raw != self.raw || self.at.is_none() {
+            self.raw = raw;
+            self.at = Some(now);
+        }
+        let since = self.at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        let carried = raw + since.min(POS_CARRY);
+        self.shown = if back { carried } else { self.shown.max(carried) };
+        self.shown
+    }
+}
+
 #[cfg(not(windows))]
-fn pace_frame(last: Instant, target_fps: f32, _refresh_hz: f32) {
+fn pace_frame(last: Instant, _swap_wait: Duration, target_fps: f32, _refresh_hz: f32) {
     let (want, dt) = (Duration::from_secs_f32(1.0 / target_fps), last.elapsed());
     if dt < want {
         std::thread::sleep(want - dt);
     }
+}
+
+/// How the frame limiter asks for the next frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Plan {
+    /// Every frame, paced to this many a second.
+    Paced(f32),
+    /// One wake-up after this long; input still repaints at once.
+    After(Duration),
+}
+
+/// What the frame limiter looks at, gathered at the top of a frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct RepaintState {
+    playing: bool,
+    /// A seek in flight, or analysis running.
+    busy: bool,
+    spectrum_open: bool,
+    /// A short tween in flight, started by the user.
+    tween: bool,
+    /// Something drawn moves with the music by itself, or may.
+    ambient: bool,
+    max_fps: f32,
+    refresh_hz: f32,
+    /// The song's position and length in seconds, and how fast it plays.
+    pos: f64,
+    total: Option<f64>,
+    rate: f64,
+    /// The seek bar's width in physical pixels; 0 before it is drawn.
+    bar_px: f32,
+    /// How long, in song time, until the shown lyrics change.
+    lyrics_due: Option<Duration>,
+}
+
+/// The pace of the next frame, called while frames are wanted. Playing with
+/// nothing moving but the seek bar and the clock, it wakes only when one of
+/// them would change on screen; everything else keeps today's rates.
+fn repaint_plan(s: &RepaintState) -> Plan {
+    let base = match (s.spectrum_open, s.playing || s.busy) {
+        (true, true) => s.max_fps.max(1.0), // live spectrum
+        (true, false) => 30.0,              // open detached viewport or settling async work
+        (false, _) => 60.0,                 // main-window seek bar / progress
+    };
+    if s.tween {
+        return Plan::Paced(base.max(s.refresh_hz));
+    }
+    if !s.playing || s.busy || s.spectrum_open || s.ambient {
+        return Plan::Paced(base);
+    }
+    let rate = s.rate.max(1.0);
+    // The clock shows whole seconds: wake just past the next one (a frame's
+    // slack, as egui wakes up to a frame early).
+    let mut d = (1.0 - s.pos.fract()) / rate + 1.0 / 60.0;
+    if let Some(total) = s.total.filter(|t| *t > 0.0) {
+        // And when the seek bar's fill reaches the next pixel.
+        if s.bar_px >= 1.0 {
+            d = d.min(total / s.bar_px as f64 / rate);
+        }
+        // And just past the song's end, where the next one's title shows.
+        d = d.min((total - s.pos).max(0.0) / rate + 1.0 / 60.0);
+    }
+    if let Some(due) = s.lyrics_due {
+        d = d.min(due.as_secs_f64() / rate);
+    }
+    // ponytail: half a second at most, a 60th at least, whatever the song.
+    Plan::After(Duration::from_secs_f64(d.clamp(1.0 / 60.0, 0.5)))
 }
 
 /// Leave the audio thread room to run.
@@ -703,6 +1323,44 @@ impl Track {
         }
     }
 
+    fn load_many(paths: Vec<PathBuf>) -> Vec<Self> {
+        if paths.len() < 8 {
+            return paths.into_iter().map(Self::load).collect();
+        }
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 6).min(paths.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut slots: Vec<Option<Self>> = (0..paths.len()).map(|_| None).collect();
+        let slots_mtx = std::sync::Mutex::new(&mut slots[..]);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let paths_ref = &paths;
+                let next_ref = &next;
+                let slots_ref = &slots_mtx;
+                s.spawn(move || {
+                    let mut done = Vec::new();
+                    loop {
+                        let start = next_ref.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+                        if start >= paths_ref.len() {
+                            break;
+                        }
+                        let end = (start + 8).min(paths_ref.len());
+                        for (i, p) in paths_ref[start..end].iter().enumerate() {
+                            done.push((start + i, Self::load(p.clone())));
+                        }
+                    }
+                    if !done.is_empty()
+                        && let Ok(mut g) = slots_ref.lock()
+                    {
+                        for (idx, tr) in done {
+                            g[idx] = Some(tr);
+                        }
+                    }
+                });
+            }
+        });
+        slots.into_iter().map(|t| t.expect("every slot filled")).collect()
+    }
+
     fn display_title(&self) -> &str { &self.title }
 }
 
@@ -746,13 +1404,30 @@ fn probe_tagged(path: &Path) -> Option<lofty::file::TaggedFile> {
     }
 }
 
+/// Tag + property probe that skips decoding/allocating embedded cover art blobs.
+fn probe_tagged_no_art(path: &Path, dsd_info: Option<&dsd::DsdInfo>) -> Option<lofty::file::TaggedFile> {
+    if dsd::is_dsd_path(path) {
+        let info = dsd_info?;
+        let blob = dsd::read_id3_blob(path, info)?;
+        Probe::with_file_type(std::io::Cursor::new(blob), lofty::file::FileType::Mpeg)
+            .options(lofty::config::ParseOptions::new().read_properties(false).read_cover_art(false))
+            .read().ok()
+    } else {
+        Probe::open(path)
+            .ok()?
+            .options(lofty::config::ParseOptions::new().read_cover_art(false))
+            .read()
+            .ok()
+    }
+}
+
 fn read_metadata(path: &PathBuf) -> TrackMeta {
     let fallback_title = path.file_stem()
         .and_then(|s| s.to_str()).unwrap_or("Unknown").to_string();
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
     let dsd_info = dsd::is_dsd_path(path).then(|| dsd::parse_file(path).ok()).flatten();
-    let tagged = probe_tagged(path);
+    let tagged = probe_tagged_no_art(path, dsd_info.as_ref());
     // Lofty remains the tag editor. The decoder probe supplies audio identity
     // and read-only fallback metadata for containers Lofty does not handle.
     let probed = if dsd_info.is_none() { audio_probe::probe(path) } else { None };
@@ -782,9 +1457,13 @@ fn read_metadata(path: &PathBuf) -> TrackMeta {
     };
     // Audio from YouTube carries no tags of its own; Moosik's record of it
     // stands in, for a file whose tags gave nothing.
-    let (title, artist, album) = match youtube::store::lookup(&youtube::store::file(&moosik_dir()), path) {
-        Some(i) if artist == "Unknown Artist" => (i.title, i.artist, i.album),
-        _ => (title, artist, album),
+    let (title, artist, album) = if artist == "Unknown Artist" {
+        match youtube::store::lookup(&youtube::store::file(&moosik_dir()), path) {
+            Some(i) => (i.title, i.artist, i.album),
+            None => (title, artist, album),
+        }
+    } else {
+        (title, artist, album)
     };
 
     let (duration, sample_rate, channels, bit_depth, bitrate) = if let Some(ref i) = dsd_info {
@@ -827,6 +1506,64 @@ fn read_metadata(path: &PathBuf) -> TrackMeta {
     TrackMeta { title, artist, album, year, genre, track_number,
                 duration, sample_rate, channels, bit_depth, bitrate, file_size, codec, lossless,
                 rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak }
+}
+
+/// Fast single-open metadata reader for `library::scan`: skips cover art,
+/// `fs::metadata`, and `audio_probe::probe` whenever `lofty` or DSD already
+/// supplied tags + duration, while preserving exact `Track::load` field values.
+pub(crate) fn read_library_song(
+    path: &Path,
+) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<f32>) {
+    let fallback_title = path.file_stem()
+        .and_then(|s| s.to_str()).unwrap_or("Unknown").to_string();
+    let dsd_info = dsd::is_dsd_path(path).then(|| dsd::parse_file(path).ok()).flatten();
+    let tagged = probe_tagged_no_art(path, dsd_info.as_ref());
+    let probed = if dsd_info.is_none() && tagged.is_none() {
+        audio_probe::probe(path)
+    } else {
+        None
+    };
+
+    let (title, artist, album, year, genre, track_number) = if let Some(ref t) = tagged {
+        if let Some(tag) = t.primary_tag().or_else(|| t.first_tag()) {
+            (
+                tag.title().map(|s| s.to_string()).unwrap_or_else(|| fallback_title.clone()),
+                tag.artist().map(|s| s.to_string()).unwrap_or_else(|| "Unknown Artist".to_string()),
+                tag.album().map(|s| s.to_string()).unwrap_or_else(|| "Unknown Album".to_string()),
+                tag.year(),
+                tag.genre().map(|s| s.to_string()),
+                tag.track(),
+            )
+        } else {
+            (fallback_title, "Unknown Artist".to_string(), "Unknown Album".to_string(), None, None, None)
+        }
+    } else {
+        (
+            probed.as_ref().and_then(|p| p.title.clone()).unwrap_or(fallback_title),
+            probed.as_ref().and_then(|p| p.artist.clone()).unwrap_or_else(|| "Unknown Artist".into()),
+            probed.as_ref().and_then(|p| p.album.clone()).unwrap_or_else(|| "Unknown Album".into()),
+            None,
+            None,
+            None,
+        )
+    };
+    let (title, artist, album) = if artist == "Unknown Artist" {
+        match youtube::store::lookup(&youtube::store::file(&moosik_dir()), path) {
+            Some(i) => (i.title, i.artist, i.album),
+            None => (title, artist, album),
+        }
+    } else {
+        (title, artist, album)
+    };
+    let duration = if let Some(ref i) = dsd_info {
+        Some(i.duration())
+    } else if let Some(ref t) = tagged {
+        let secs = t.properties().duration().as_secs();
+        if secs > 0 { Some(Duration::from_secs(secs)) } else { None }
+    } else {
+        probed.as_ref().and_then(|p| p.duration)
+    };
+    (title, artist, album, None, year, genre, track_number, duration.map(|d| d.as_secs_f32()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,6 +1805,15 @@ struct Engine {
     /// the background device scan probes WASAPI *exclusive* formats, which
     /// invalidates any shared-mode stream that happens to be open.
     rodio_out: Option<(OutputStream, OutputStreamHandle)>,
+    /// Upsampled output (1.6.3): the rate asked for (None = the Windows
+    /// mixer), the rates the device takes in exclusive mode (empty = not
+    /// known), and the exclusive stream `rodio_out` renders to when open.
+    up_out: Option<upsample::play::OutRate>,
+    up_rates: Vec<u32>,
+    #[cfg(windows)]
+    up_stream: Option<bitperfect::upsampled_out::UpsampledOut>,
+    /// Why the last upsampled open fell back to the Windows mixer.
+    up_note: Option<String>,
     sink: Option<Sink>,
     // ── bit-perfect path (direct device stream fed by a symphonia thread) ──
     bp: Option<bitperfect::BpStream>,
@@ -1223,8 +1969,18 @@ struct Engine {
     stereo_buf: StereoBuf,
     pub last_sample_rate: u32,
     eq: Option<EqStateHandle>,
+    /// Upsample on the shared route through a certified filter (1.6.3,
+    /// Settings → Output), when the device runs faster than the file.
+    upsample: Option<(upsample::Keep, upsample::Phase)>,
+    /// The last upsampled track's hand-off, for a gapless successor.
+    up_link: std::sync::Mutex<Option<std::sync::Arc<upsample::play::Link>>>,
     /// Practice tempo and key (1.6.2): the last stage of the shared route.
     practice: crate::practice::Handle,
+    /// Labs prototypes (limiter, mono, balance, loudness comp, meters): after
+    /// Practice on the shared route only, never bit-perfect.
+    labs: labs::LabsHandle,
+    /// A volume rise waiting for Labs loudness comp (see `push_sink_volume`).
+    sink_volume_held: bool,
     /// ReplayGain factor (linear) applied on the rodio path only; 1.0 = off.
     /// Never applied on the bit-perfect path (a gain multiply breaks bit-perfect).
     replay_gain: f32,
@@ -1272,9 +2028,61 @@ struct Engine {
 }
 
 impl Engine {
+    /// The rate the shared stream was opened at, if it is open.
+    fn shared_rate(&self) -> Option<u32> {
+        self.rodio_out.as_ref().and_then(|(_, h)| h.sample_rate())
+    }
+
+    /// A shared-route source into its sink, through the certified
+    /// upsampler when that is on and has a filter ready, to the rate the
+    /// stream really runs at. `gapless`: queued behind the track playing,
+    /// which then hands its filter state on.
+    fn shared_append<S: Source<Item = f32> + Send + 'static>(&self, sink: &Sink, src: S, gapless: bool) {
+        match self.upsample {
+            Some((keep, phase)) => {
+                let Ok(mut link) = self.up_link.lock() else { return sink.append(src) };
+                let prev = if gapless { link.take() } else { None };
+                *link = upsample::play::wrap(src, self.shared_rate(), keep, phase, &moosik_dir().join("cache"), prev, |s| sink.append(s));
+            }
+            None => {
+                self.drop_up_link();
+                sink.append(src)
+            }
+        }
+    }
+
+    /// The processing tail of every shared-route source: EQ, Practice, then
+    /// Labs. One place, so the play/seek/gapless/DSD sites stay in step.
+    /// Labs with everything off hands the samples on bit for bit.
+    fn processed<S: Source<Item = f32>>(&self, src: S, eq: &EqStateHandle) -> labs::LabsSource<crate::practice::Practice<EqSource<S>>> {
+        labs::LabsSource::new(
+            crate::practice::Practice::new(EqSource::new(src, eq.clone()), self.practice.clone()),
+            self.labs.clone(),
+        )
+    }
+
+    /// Tells Labs the Sink volume (user volume × ReplayGain) in dB, for
+    /// loudness compensation. Call wherever the Sink volume changes.
+    fn feed_labs_volume(&self) {
+        self.labs.set_volume_db(20.0 * self.rodio_volume().log10());
+    }
+
+    /// A track queued or a sink dropped without the upsampler: the track
+    /// after it must not take over the state of one before.
+    fn drop_up_link(&self) {
+        if let Ok(mut link) = self.up_link.lock() {
+            *link = None;
+        }
+    }
+
     fn new(sample_buf: SampleBuf, stereo_buf: StereoBuf) -> Option<Self> {
         Some(Engine {
             rodio_out: None,
+            up_out: None,
+            up_rates: Vec::new(),
+            #[cfg(windows)]
+            up_stream: None,
+            up_note: None,
             sink: None,
             bp: None,
             seek_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1328,6 +2136,8 @@ impl Engine {
             bp_played_at_track_start: Duration::ZERO,
             started_at: None,
             practice: Default::default(),
+            labs: Default::default(),
+            sink_volume_held: false,
             paused_elapsed: Duration::ZERO,
             current_duration: None,
             volume: 1.0,
@@ -1335,6 +2145,8 @@ impl Engine {
             stereo_buf,
             last_sample_rate: 44_100,
             eq: None,
+            upsample: None,
+            up_link: Default::default(),
             replay_gain: 1.0,
             pending_seek: None,
             queued_next: None,
@@ -1359,11 +2171,42 @@ impl Engine {
     /// one. 1.4.2 reached this function straight from the DSD-exact path with
     /// the WASAPI-exclusive stream still open and its Exact state still
     /// published.
-    fn rodio_handle(&mut self) -> Result<OutputStreamHandle, String> {
+    /// The shared-route output for a song at `from` Hz (None: keep whatever
+    /// is open, as a seek does). With upsampled output on, that is Moosik's
+    /// own exclusive stream at the rate `upsample::play::output_rate` picks,
+    /// reopened when the song needs another rate; when the device refuses,
+    /// the Windows mixer, with the reason kept in `up_note`.
+    fn rodio_handle_for(&mut self, from: Option<u32>) -> Result<OutputStreamHandle, String> {
         self.release_exclusive_handles();
         if self.rodio_stream_dirty {
             self.rodio_out = None;
+            self.release_upsampled();
             self.rodio_stream_dirty = false;
+        }
+        let open = self.upsampled_rate();
+        let want = match (self.up_out_wanted(), from) {
+            (None, _) => None,
+            (Some(o), Some(f)) => upsample::play::output_rate(f, o, &self.up_rates),
+            (Some(_), None) => open,
+        };
+        if want != open {
+            self.rodio_out = None;
+            self.release_upsampled();
+            #[cfg(windows)]
+            if let Some(rate) = want {
+                let (stream, handle, mixer) = OutputStream::detached(2, rate);
+                match bitperfect::upsampled_out::open(self.bp_device.as_deref(), rate, mixer) {
+                    Ok(up) => {
+                        self.up_stream = Some(up);
+                        self.rodio_out = Some((stream, handle));
+                        self.up_note = None;
+                    }
+                    Err(e) => {
+                        crate::mlog!("upout   {rate} Hz refused, Windows mixer instead: {e}");
+                        self.up_note = Some(e);
+                    }
+                }
+            }
         }
         if self.rodio_out.is_none() {
             let (stream, handle) = OutputStream::try_default()
@@ -1371,6 +2214,29 @@ impl Engine {
             self.rodio_out = Some((stream, handle));
         }
         Ok(self.rodio_out.as_ref().unwrap().1.clone())
+    }
+
+    /// Upsampled output as asked for, unless bit-perfect is (which owns the device).
+    fn up_out_wanted(&self) -> Option<upsample::play::OutRate> {
+        self.up_out.filter(|_| !self.bit_perfect)
+    }
+
+    /// The rate Moosik's own exclusive stream runs at, while one is open and alive.
+    fn upsampled_rate(&self) -> Option<u32> {
+        #[cfg(windows)]
+        return self.up_stream.as_ref().filter(|u| u.alive()).map(|u| u.rate);
+        #[cfg(not(windows))]
+        None
+    }
+
+    /// Frees the device from the upsampled output (before an exclusive route
+    /// of the bit-perfect kind opens it, or a rate change).
+    fn release_upsampled(&mut self) {
+        #[cfg(windows)]
+        if self.up_stream.is_some() {
+            self.rodio_out = None;
+            self.up_stream = None;
+        }
     }
 
     /// Effective rodio sink volume: user volume × ReplayGain.
@@ -1567,6 +2433,7 @@ impl Engine {
             sink.stop();
             released = true;
         }
+        self.drop_up_link();
         #[cfg(test)]
         {
             released |= self.held_sink.take().is_some();
@@ -1773,10 +2640,10 @@ impl Engine {
         opening: Opening,
     ) -> Result<Duration, String> {
         let start = opening.at;
-        let handle = self.rodio_handle()?;
         let file = crate::youtube::stream::open(path).map_err(|e| format!("Open failed: {e}"))?;
         let decoder = Decoder::new(BufReader::new(file))
             .map_err(|e| format!("Decode failed: {e}"))?;
+        let handle = self.rodio_handle_for(Some(decoder.sample_rate()))?;
         let sink = Sink::try_new(&handle)
             .map_err(|e| format!("Sink failed: {e}"))?;
         // Silent until it is where it is meant to be, and — if the listener
@@ -1791,8 +2658,11 @@ impl Engine {
         let sink_channels = decoder.channels();
         let tapped = SpectrumSource::new(decoder, self.sample_buf.clone(), self.stereo_buf.clone());
         if let Some(ref eq) = self.eq {
-            sink.append(crate::practice::Practice::new(EqSource::new(tapped.convert_samples::<f32>(), eq.clone()), self.practice.clone()));
+            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), false);
+        } else if self.upsample.is_some() {
+            self.shared_append(&sink, tapped.convert_samples::<f32>(), false);
         } else {
+            self.drop_up_link();
             sink.append(tapped);
         }
         // And now, with the source in place and nothing audible yet, move it.
@@ -1876,6 +2746,8 @@ fn open_pcm_route(
 ) -> Result<bitperfect::BpStream, bitperfect::OpenError> {
     let policy = self.bp_state.policy;
     let device = self.bp_device.clone();
+    // Moosik's own upsampled output holds the device exclusively too.
+    self.release_upsampled();
     let (sample_buf, stereo_buf) = (self.sample_buf.clone(), self.stereo_buf.clone());
     // The ladder rule lives in `walk_ladder`, which knows nothing about
     // devices — so the routing that decides what an integer-only DAC is
@@ -2157,6 +3029,7 @@ fn open_pcm_route(
         if !reuse {
             self.bp_state.begin_open();
             self.release_bp(); // release the old stream/device first
+            self.release_upsampled();
             self.bp = Some(bitperfect::BpStream::open(
                 self.bp_device.as_deref(),
                 dop_carrier_format,
@@ -2221,6 +3094,7 @@ fn open_pcm_route(
         // the DAC's own ASIO driver can't open hardware someone else owns.
         // (The mirror of asio_close() in start_bp/start_dop.)
         self.release_bp();
+        self.release_upsampled();
         self.rodio_stream_dirty = true; // the ASIO driver may invalidate shared streams too
         let info = dsd::parse_file(path).map_err(|e| format!("DSD: {e}"))?;
         // Before the driver is touched. A container that declares more audio
@@ -2414,6 +3288,7 @@ fn open_pcm_route(
         // card even a shared handle can block direct hw: access. (Other
         // apps' handles we can't drop; the open error says so honestly.)
         self.release_bp();
+        self.release_upsampled();
         self.rodio_out = None;
         self.rodio_stream_dirty = false; // already gone; reopen lazily later
         let info = dsd::parse_file(path).map_err(|e| format!("DSD: {e}"))?;
@@ -2587,12 +3462,12 @@ fn open_pcm_route(
     }
 
     /// A sink on the shared mixer (the test seam's idle sink under test).
-    fn new_shared_sink(&mut self) -> Result<Sink, String> {
+    fn new_shared_sink(&mut self, from: Option<u32>) -> Result<Sink, String> {
         #[cfg(test)]
         if self.idle_output {
             return Ok(Sink::new_idle().0);
         }
-        let handle = self.rodio_handle()?;
+        let handle = self.rodio_handle_for(from)?;
         Sink::try_new(&handle).map_err(|e| format!("Sink failed: {e}"))
     }
 
@@ -2661,7 +3536,7 @@ fn open_pcm_route(
         }
         self.dsd_label = dsd::parse_file(path).ok().map(|i| i.rate_label());
         self.last_sample_rate = src.out_rate();
-        let sink = self.new_shared_sink()?;
+        let sink = self.new_shared_sink(Some(src.out_rate()))?;
         // Before the append, because that is when a `rodio` sink starts.
         if opening.paused {
             sink.pause();
@@ -2670,8 +3545,11 @@ fn open_pcm_route(
         let tapped = SpectrumSource::new(
             DsdRodioSource(src), self.sample_buf.clone(), self.stereo_buf.clone());
         if let Some(ref eq) = self.eq {
-            sink.append(crate::practice::Practice::new(EqSource::new(tapped.convert_samples::<f32>(), eq.clone()), self.practice.clone()));
+            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), false);
+        } else if self.upsample.is_some() {
+            self.shared_append(&sink, tapped.convert_samples::<f32>(), false);
         } else {
+            self.drop_up_link();
             sink.append(tapped);
         }
         self.sink = Some(sink);
@@ -3434,7 +4312,11 @@ fn eq_is_active(&self) -> bool {
         Some(h) => match h.try_lock() {
             // Bands, preamp, crossfeed, room correction or practice tempo
             // and key: anything that changes samples.
-            Ok(eq) => eq.is_active() || !self.practice.lock().map(|p| p.is_normal()).unwrap_or(true),
+            Ok(eq) => eq.is_active() || !self.practice.lock().map(|p| p.is_normal()).unwrap_or(true) || {
+                // Labs: anything switched on that can change samples (meters only read).
+                let l = self.labs.settings();
+                l.limiter || l.mono || l.balance_db != 0.0 || l.loudness_comp || (l.width_on && l.width != 1.0) || l.bass_mono
+            },
             Err(_) => true,
         },
     }
@@ -3688,6 +4570,7 @@ fn bp_refresh_processing(&mut self) {
         // the endpoint.
         self.release_bp();
         self.native_close();
+        self.release_upsampled();
         // A scan outliving the track it was started for is how a verdict for
         // one file reached another.
         self.retire_q31_scan();
@@ -3902,11 +4785,26 @@ fn completion(&self) -> bitperfect::Completion {
             return false;
         }
         self.volume = vol;
-        if let Some(ref sink) = self.sink {
-            sink.set_volume(self.rodio_volume());
-        }
+        self.feed_labs_volume();
+        self.push_sink_volume();
         self.bp_refresh_processing();
         true
+    }
+
+    /// Sends the volume to the Sink, Labs first. With loudness compensation
+    /// on, a rise is held until Labs has taken the bass boost down for it
+    /// (about 30 ms; `MoosikApp::update` retries each frame): raised at once,
+    /// the boost meant for the lower volume would play up to +6 dB over full
+    /// scale for that long.
+    fn push_sink_volume(&mut self) {
+        let want = self.rodio_volume();
+        self.sink_volume_held = false;
+        let Some(ref sink) = self.sink else { return };
+        if want > sink.volume() && !sink.empty() && !self.labs.comp_ready_for(20.0 * want.log10()) {
+            self.sink_volume_held = true;
+            return;
+        }
+        sink.set_volume(want);
     }
 
     /// Whether the volume control has anything to act on right now.
@@ -3923,12 +4821,21 @@ fn completion(&self) -> bitperfect::Completion {
     /// Set the ReplayGain factor (linear) and apply it live to the rodio sink.
     fn set_replay_gain(&mut self, gain: f32) {
         self.replay_gain = gain;
-        if let Some(ref sink) = self.sink {
-            sink.set_volume(self.rodio_volume());
-        }
+        self.feed_labs_volume();
+        self.push_sink_volume();
         // The panel describes the processing chain that is running now, so it
         // changes in the same operation the audio does.
         self.bp_refresh_processing();
+    }
+
+    /// Upsampled output: a song that needs the device at another rate cannot
+    /// follow gaplessly; it starts on its own once this one ends.
+    fn same_output_rate(&self, from: u32) -> Result<(), String> {
+        match self.up_out_wanted() {
+            Some(o) if upsample::play::output_rate(from, o, &self.up_rates) != self.upsampled_rate() =>
+                Err("the next song needs the device at another rate".into()),
+            _ => Ok(()),
+        }
     }
 
     /// Append `path` to the current rodio sink for gapless continuation — rodio
@@ -3950,12 +4857,16 @@ fn completion(&self) -> bitperfect::Completion {
             // The rate the decimator actually produced, not the one that was
             // asked for.
             let pcm_rate = src.out_rate();
+            self.same_output_rate(pcm_rate)?;
             let tapped = SpectrumSource::new(
                 DsdRodioSource(src), self.sample_buf.clone(), self.stereo_buf.clone());
             if let Some(ref eq) = self.eq {
-                sink.append(crate::practice::Practice::new(EqSource::new(tapped.convert_samples::<f32>(), eq.clone()), self.practice.clone()));
+                self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), true);
+            } else if self.upsample.is_some() {
+                self.shared_append(&sink, tapped.convert_samples::<f32>(), true);
             } else {
-                sink.append(tapped);
+                self.drop_up_link();
+            sink.append(tapped);
             }
             self.queued_next = Some(QueuedShared {
                 path: path.to_path_buf(),
@@ -3968,10 +4879,14 @@ fn completion(&self) -> bitperfect::Completion {
         let file = crate::youtube::stream::open(path).map_err(|e| format!("Open failed: {e}"))?;
         let decoder = Decoder::new(BufReader::new(file))
             .map_err(|e| format!("Decode failed: {e}"))?;
+        self.same_output_rate(decoder.sample_rate())?;
         let tapped = SpectrumSource::new(decoder, self.sample_buf.clone(), self.stereo_buf.clone());
         if let Some(ref eq) = self.eq {
-            sink.append(crate::practice::Practice::new(EqSource::new(tapped.convert_samples::<f32>(), eq.clone()), self.practice.clone()));
+            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), true);
+        } else if self.upsample.is_some() {
+            self.shared_append(&sink, tapped.convert_samples::<f32>(), true);
         } else {
+            self.drop_up_link();
             sink.append(tapped);
         }
         // Held until the device crosses into it. The shared route has no
@@ -4626,7 +5541,9 @@ fn completion(&self) -> bitperfect::Completion {
         let sink = match idle {
             Some(s) => s,
             None => {
-                let handle = match self.rodio_handle() {
+                // The song's rate: upsampled output may need the device at another
+                // rate than is open (a restart after the output was switched).
+                let handle = match self.rodio_handle_for(Some(landing.decoder.sample_rate())) {
                     Ok(h) => h,
                     Err(e) => {
                         self.abandon_seek(from, SeekError::Output(e.clone()));
@@ -4684,8 +5601,11 @@ fn completion(&self) -> bitperfect::Completion {
             self.stereo_buf.clone(),
         );
         if let Some(ref eq) = self.eq {
-            sink.append(crate::practice::Practice::new(EqSource::new(tapped.convert_samples::<f32>(), eq.clone()), self.practice.clone()));
+            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), false);
+        } else if self.upsample.is_some() {
+            self.shared_append(&sink, tapped.convert_samples::<f32>(), false);
         } else {
+            self.drop_up_link();
             sink.append(tapped);
         }
         if was_paused {
@@ -5993,6 +6913,12 @@ struct Appearance {
     #[serde(default)] crossfeed: Option<usize>,
     /// Room correction: the impulse response file, or none.
     #[serde(default)] room_fir: Option<PathBuf>,
+    /// Upsampling on the shared route (1.6.3): off, or 1 stopband,
+    /// 2 keep the originals, 3 apodizing; and minimum phase.
+    #[serde(default)] upsample_mode: u8,
+    #[serde(default)] upsample_min_phase: bool,
+    /// Upsampled output (1.6.3): 0 = the Windows mixer, 1 = ×2, 2 = highest, else Hz.
+    #[serde(default)] upsample_out: u32,
     /// YouTube Play, Queue and Download bring the music video too.
     #[serde(default)] youtube_video: bool,
     /// Music videos: the tallest picture fetched, how bright they show
@@ -6011,6 +6937,8 @@ struct Appearance {
     #[serde(default = "default_true")] lyrics_auto: bool,
     /// AutoEq's headphone list is checked for changes when Moosik starts.
     #[serde(default = "default_true")] autoeq_check: bool,
+    /// Labs prototypes on the shared route (all off by default).
+    #[serde(default)] labs: labs::LabsSettings,
 }
 
 fn default_video_height() -> u32 { 720 }
@@ -6032,6 +6960,9 @@ impl Default for Appearance {
             youtube_dir: None,
             crossfeed: None,
             room_fir: None,
+            upsample_mode: 0,
+            upsample_min_phase: false,
+            upsample_out: 0,
             youtube_video: false,
             video_height: default_video_height(),
             video_brightness: default_video_brightness(),
@@ -6042,6 +6973,7 @@ impl Default for Appearance {
             youtube_sign_in: None,
             lyrics_auto: true,
             autoeq_check: true,
+            labs: labs::LabsSettings::default(),
         }
     }
 }
@@ -6163,17 +7095,120 @@ struct DecodedArt {
     ambient: egui::ColorImage,
 }
 
-type ArtJob = (PathBuf, Option<DecodedArt>);
+#[cfg(test)]
+static V163R2_PIECE6_LEGACY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn v163r2_piece6_legacy() -> bool {
+    V163R2_PIECE6_LEGACY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+fn set_v163r2_piece6_legacy(v: bool) {
+    V163R2_PIECE6_LEGACY.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+enum ArtDone {
+    Decoded(PathBuf, Option<DecodedArt>),
+    Skipped(PathBuf),
+}
+
+struct ArtWorkState {
+    queue: std::collections::VecDeque<PathBuf>,
+    seen_pass: HashMap<PathBuf, u64>,
+    current_pass: u64,
+    closed: bool,
+}
+
+struct ArtWorkerPool {
+    state: std::sync::Arc<(std::sync::Mutex<ArtWorkState>, std::sync::Condvar)>,
+    queued_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    rx: std::sync::mpsc::Receiver<ArtDone>,
+    #[cfg(test)]
+    decoded_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    skipped_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
 
 struct ArtCache {
     entries: HashMap<PathBuf, ArtEntry>,
-    /// The decoder thread, started on first use. Decoding on the UI thread
-    /// stalled the first frame of any list full of covers.
-    worker: Option<(std::sync::mpsc::Sender<PathBuf>, std::sync::mpsc::Receiver<ArtJob>)>,
+    /// Background cover decoder pool, started on first use. Decoding on the UI
+    /// thread stalled the first frame of any list full of covers; a 2-worker
+    /// LIFO queue with stale-pass skipping keeps visible tiles responsive after
+    /// fast scrolling without burning CPU on scrolled-past covers.
+    worker: Option<ArtWorkerPool>,
+    /// When each cover was last asked for, so a long browse of the album
+    /// wall does not keep every cover it ever showed (up to 4 MB each).
+    used: HashMap<PathBuf, Instant>,
+    /// Covers uploaded in this pass (`cumulative_pass_nr`, count).
+    uploads: (u64, usize),
 }
 
+/// ponytail: covers uploaded per frame; each is two textures of up to
+/// 1024² RGBA, and a list scrolled into view used to upload them all at once.
+const ART_UPLOADS_PER_FRAME: usize = 2;
+
+/// Whether another cover may still be uploaded in `pass` (the count starts
+/// over with each new pass).
+fn art_upload_room(slot: &mut (u64, usize), pass: u64) -> bool {
+    if slot.0 != pass {
+        *slot = (pass, 0);
+    }
+    slot.1 < ART_UPLOADS_PER_FRAME
+}
+
+impl Drop for ArtCache {
+    fn drop(&mut self) {
+        if let Some(pool) = self.worker.take() {
+            let (lock, cvar) = &*pool.state;
+            if let Ok(mut st) = lock.lock() {
+                st.closed = true;
+                st.queue.clear();
+                st.seen_pass.clear();
+            }
+            pool.queued_len.store(0, std::sync::atomic::Ordering::Relaxed);
+            cvar.notify_all();
+        }
+    }
+}
+
+/// ponytail: at most one appearance.json write per half second while a
+/// Labs slider is held.
+const APPEARANCE_SAVE_EVERY: Duration = Duration::from_millis(500);
+
+/// Whether a pending appearance change is written now: as soon as the pointer
+/// is up, and while it is down no more than every `APPEARANCE_SAVE_EVERY`.
+fn appearance_save_due(dirty: bool, settled: bool, last: Option<Instant>, now: Instant) -> bool {
+    dirty && (settled || last.is_none_or(|t| now.saturating_duration_since(t) >= APPEARANCE_SAVE_EVERY))
+}
+
+/// Library → "Mixes with this song": whether the list built when `built.0`
+/// songs' keys had been read (at `built.1`) is rebuilt now that `done` have.
+/// More keys while reading: at most every 250 ms; reading over: once more.
+pub(crate) fn mix_rebuild_due(built: Option<(usize, Instant)>, done: usize, reading: bool, now: Instant) -> bool {
+    built.is_none_or(|(n, at)| n != done && (!reading || now.saturating_duration_since(at) >= Duration::from_millis(250)))
+}
+
+/// Covers kept before the ones not drawn lately are dropped.
+const ART_CAP: usize = 256;
+
 impl ArtCache {
-    fn new() -> Self { Self { entries: HashMap::new(), worker: None } }
+    fn new() -> Self { Self { entries: HashMap::new(), worker: None, used: HashMap::new(), uploads: (0, 0) } }
+
+    /// Over `ART_CAP`, forget covers not asked for in the last 5 s; a cover
+    /// still on screen is asked for every frame and stays. Pending decodes
+    /// stay so their result has somewhere to land.
+    fn evict(&mut self, now: Instant) {
+        if self.entries.len() <= ART_CAP {
+            return;
+        }
+        let used = &self.used;
+        self.entries.retain(|p, e| matches!(e, ArtEntry::Pending)
+            || used.get(p).is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(5)));
+        let entries = &self.entries;
+        self.used.retain(|p, _| entries.contains_key(p));
+    }
 
     /// Returns `(TextureId, width, height)` if art is available. The first
     /// call queues the file for decoding and returns `None`; a frame after it
@@ -6184,58 +7219,224 @@ impl ArtCache {
         ctx: &egui::Context,
     ) -> Option<(egui::TextureId, u32, u32)> {
         self.poll(ctx);
-        if !self.entries.contains_key(path) {
-            let (tx, _) = self.worker.get_or_insert_with(|| Self::spawn_worker(ctx.clone()));
-            let entry = if tx.send(path.to_path_buf()).is_ok() { ArtEntry::Pending } else { ArtEntry::NoArt };
-            self.entries.insert(path.to_path_buf(), entry);
+        let now = Instant::now();
+        match self.used.get_mut(path) {
+            Some(t) => *t = now,
+            None => { self.used.insert(path.to_path_buf(), now); }
         }
-        match self.entries.get(path)? {
-            ArtEntry::Loaded { texture, width, height, .. } =>
-                Some((texture.id(), *width, *height)),
-            ArtEntry::NoArt | ArtEntry::Pending => None,
+        let pass = ctx.cumulative_pass_nr();
+        #[cfg(test)]
+        let legacy = v163r2_piece6_legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+
+        match self.entries.get(path) {
+            Some(ArtEntry::Loaded { texture, width, height, .. }) => {
+                return Some((texture.id(), *width, *height));
+            }
+            Some(ArtEntry::NoArt) => return None,
+            Some(ArtEntry::Pending) => {
+                if !legacy && let Some(pool) = &self.worker {
+                    let (lock, _) = &*pool.state;
+                    if let Ok(mut st) = lock.lock() {
+                        st.current_pass = st.current_pass.max(pass);
+                        if let Some(prev_pass) = st.seen_pass.get_mut(path)
+                            && *prev_pass != pass
+                        {
+                            *prev_pass = pass;
+                            if st.queue.back().is_some_and(|b| b != path)
+                                && let Some(pos) = st.queue.iter().position(|p| p == path)
+                                && let Some(p) = st.queue.remove(pos)
+                            {
+                                st.queue.push_back(p);
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            None => {}
         }
+
+        let pool = self.worker.get_or_insert_with(|| Self::spawn_worker(ctx.clone()));
+        let queued = {
+            let (lock, cvar) = &*pool.state;
+            if let Ok(mut st) = lock.lock() {
+                if st.closed {
+                    false
+                } else {
+                    st.current_pass = st.current_pass.max(pass);
+                    if !st.seen_pass.contains_key(path) {
+                        st.queue.push_back(path.to_path_buf());
+                        pool.queued_len.store(st.queue.len(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    st.seen_pass.insert(path.to_path_buf(), pass);
+                    cvar.notify_one();
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        let entry = if queued { ArtEntry::Pending } else { ArtEntry::NoArt };
+        self.entries.insert(path.to_path_buf(), entry);
+        None
     }
 
-    // ponytail: one decoder thread, first come first served. Give the playing
-    // track priority if a long list ever delays its cover.
-    fn spawn_worker(ctx: egui::Context) -> (std::sync::mpsc::Sender<PathBuf>, std::sync::mpsc::Receiver<ArtJob>) {
-        let (req_tx, req_rx) = std::sync::mpsc::channel::<PathBuf>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<ArtJob>();
-        let spawned = std::thread::Builder::new().name("art-decode".into()).spawn(move || {
-            for path in req_rx {
-                let art = Self::decode(&path);
-                if done_tx.send((path, art)).is_err() {
-                    break;
+    fn spawn_worker(ctx: egui::Context) -> ArtWorkerPool {
+        #[cfg(test)]
+        let legacy = v163r2_piece6_legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+        let n_workers = if legacy { 1 } else { 2 };
+
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(ArtWorkState {
+                queue: std::collections::VecDeque::new(),
+                seen_pass: HashMap::new(),
+                current_pass: 0,
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let queued_len = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let decoded_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let skipped_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<ArtDone>();
+
+        for idx in 0..n_workers {
+            let st_arc = std::sync::Arc::clone(&state);
+            let qlen = std::sync::Arc::clone(&queued_len);
+            let inflight = std::sync::Arc::clone(&in_flight);
+            #[cfg(test)]
+            let dec_cnt = std::sync::Arc::clone(&decoded_count);
+            #[cfg(test)]
+            let skp_cnt = std::sync::Arc::clone(&skipped_count);
+            let tx = done_tx.clone();
+            let ctx_w = ctx.clone();
+            let name = if n_workers == 1 { "art-decode".to_string() } else { format!("art-decode-{idx}") };
+            let spawned = std::thread::Builder::new().name(name).spawn(move || {
+                loop {
+                    let (path, stale) = {
+                        let (lock, cvar) = &*st_arc;
+                        let mut st = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while st.queue.is_empty() && !st.closed {
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if st.closed {
+                            break;
+                        }
+                        let popped = if legacy {
+                            st.queue.pop_front()
+                        } else {
+                            st.queue.pop_back()
+                        };
+                        let Some(path) = popped else { continue };
+                        qlen.store(st.queue.len(), std::sync::atomic::Ordering::Relaxed);
+                        let seen = st.seen_pass.remove(&path).unwrap_or(st.current_pass);
+                        let stale = !legacy && st.current_pass.saturating_sub(seen) >= 2;
+                        inflight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        (path, stale)
+                    };
+                    if stale {
+                        #[cfg(test)]
+                        skp_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let stop = tx.send(ArtDone::Skipped(path)).is_err();
+                        inflight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        if stop {
+                            break;
+                        }
+                        continue;
+                    }
+                    let art = Self::decode(&path);
+                    #[cfg(test)]
+                    dec_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let stop = tx.send(ArtDone::Decoded(path, art)).is_err();
+                    inflight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    if stop {
+                        break;
+                    }
+                    ctx_w.request_repaint();
                 }
-                ctx.request_repaint();
+            });
+            if let Err(e) = spawned {
+                mlog!("art decoder thread failed to start: {e}");
             }
-        });
-        if let Err(e) = spawned {
-            mlog!("art decoder thread failed to start: {e}");
         }
-        (req_tx, done_rx)
+
+        ArtWorkerPool {
+            state,
+            queued_len,
+            in_flight,
+            rx: done_rx,
+            #[cfg(test)]
+            decoded_count,
+            #[cfg(test)]
+            skipped_count,
+        }
     }
 
     /// Upload whatever the decoder has finished.
     fn poll(&mut self, ctx: &egui::Context) {
-        let Some((_, rx)) = &self.worker else { return };
-        while let Ok((path, art)) = rx.try_recv() {
-            let entry = match art {
-                Some(d) => {
-                    let [w, h] = d.image.size;
-                    let name = path.to_string_lossy().into_owned();
-                    ArtEntry::Loaded {
-                        texture: ctx.load_texture(format!("art:{name}"), d.image, egui::TextureOptions::LINEAR),
-                        width: w as u32,
-                        height: h as u32,
-                        accent: d.accent,
-                        ambient: ctx.load_texture(format!("ambient:{name}"), d.ambient, egui::TextureOptions::LINEAR),
+        let Some(pool) = &self.worker else { return };
+        #[cfg(test)]
+        let legacy = v163r2_piece6_legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+        if !legacy && pool.queued_len.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            let pass = ctx.cumulative_pass_nr();
+            let (lock, _) = &*pool.state;
+            if let Ok(mut st) = lock.lock() {
+                st.current_pass = st.current_pass.max(pass);
+            }
+        }
+        let pass = ctx.cumulative_pass_nr();
+        loop {
+            // The rest wait in the channel for the next frames.
+            if !art_upload_room(&mut self.uploads, pass) {
+                ctx.request_repaint();
+                break;
+            }
+            let Ok(msg) = pool.rx.try_recv() else { break };
+            match msg {
+                ArtDone::Decoded(path, art) => {
+                    let entry = match art {
+                        Some(d) => {
+                            self.uploads.1 += 1;
+                            let [w, h] = d.image.size;
+                            let name = path.to_string_lossy().into_owned();
+                            ArtEntry::Loaded {
+                                texture: ctx.load_texture(format!("art:{name}"), d.image, egui::TextureOptions::LINEAR),
+                                width: w as u32,
+                                height: h as u32,
+                                accent: d.accent,
+                                ambient: ctx.load_texture(format!("ambient:{name}"), d.ambient, egui::TextureOptions::LINEAR),
+                            }
+                        }
+                        None => ArtEntry::NoArt,
+                    };
+                    self.entries.insert(path, entry);
+                }
+                ArtDone::Skipped(path) => {
+                    if matches!(self.entries.get(&path), Some(ArtEntry::Pending)) {
+                        self.entries.remove(&path);
+                        if self.used.get(&path).is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+                            ctx.request_repaint();
+                        }
                     }
                 }
-                None => ArtEntry::NoArt,
-            };
-            self.entries.insert(path, entry);
+            }
         }
+        self.evict(Instant::now());
     }
 
     /// The per-track UI accent derived from the cover art (a tint of the brand
@@ -6331,8 +7532,28 @@ impl ArtCache {
         Color32::from_rgb(mix(rr, k.r()), mix(gg, k.g()), mix(bb, k.b()))
     }
 
+    fn probe_tags_only(path: &Path) -> Option<lofty::file::TaggedFile> {
+        if dsd::is_dsd_path(path) {
+            probe_tagged(path)
+        } else {
+            Probe::open(path)
+                .ok()?
+                .options(lofty::config::ParseOptions::new().read_properties(false))
+                .read()
+                .ok()
+        }
+    }
+
     fn extract_bytes(path: &Path) -> Option<Vec<u8>> {
-        let embedded = probe_tagged(path).and_then(|tagged| {
+        #[cfg(test)]
+        let tagged = if v163r2_piece6_legacy() {
+            probe_tagged(path)
+        } else {
+            Self::probe_tags_only(path)
+        };
+        #[cfg(not(test))]
+        let tagged = Self::probe_tags_only(path);
+        let embedded = tagged.and_then(|tagged| {
             let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
             let pic = tag.pictures().iter()
                 .find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront)
@@ -6347,10 +7568,355 @@ impl ArtCache {
     /// Load `path`'s art again (its cover has just arrived).
     fn forget(&mut self, path: &Path) {
         self.entries.remove(path);
+        if let Some(pool) = &self.worker {
+            let (lock, _) = &*pool.state;
+            if let Ok(mut st) = lock.lock() {
+                if let Some(pos) = st.queue.iter().position(|p| p == path) {
+                    st.queue.remove(pos);
+                }
+                st.seen_pass.remove(path);
+                pool.queued_len.store(st.queue.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod v163r2_piece6_tests {
+    use super::*;
+
+    /// Verbatim 3a03dc0 `ArtCache::decode` + `extract_bytes`.
+    fn old_3a03dc0_decode(path: &Path) -> Option<DecodedArt> {
+        let embedded = probe_tagged(path).and_then(|tagged| {
+            let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+            let pic = tag.pictures().iter()
+                .find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront)
+                .or_else(|| tag.pictures().first())?;
+            Some(pic.data().to_vec())
+        });
+        let bytes = embedded.or_else(|| std::fs::read(youtube::cover_path(path)).ok())?;
+        let mut img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        let accent = ArtCache::vibrant_accent(&img);
+        let (w, h) = img.dimensions();
+        if w.max(h) > 1024 {
+            let k = 1024.0 / w.max(h) as f32;
+            img = image::imageops::resize(&img, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1),
+                image::imageops::FilterType::Triangle);
+        }
+        let (w, h) = img.dimensions();
+        let pixels: Vec<egui::Color32> = img.pixels()
+            .map(|p| egui::Color32::from_rgba_unmultiplied(p.0[0], p.0[1], p.0[2], p.0[3]))
+            .collect();
+        let image = egui::ColorImage { size: [w as usize, h as usize], pixels };
+        let small = image::imageops::resize(&img, 40, 40, image::imageops::FilterType::Triangle);
+        let soft = image::imageops::blur(&small, 4.0);
+        let pixels: Vec<egui::Color32> = soft.pixels()
+            .map(|p| egui::Color32::from_rgb(p.0[0], p.0[1], p.0[2]))
+            .collect();
+        let ambient = egui::ColorImage { size: [40, 40], pixels };
+        Some(DecodedArt { image, accent, ambient })
+    }
+
+    fn write_mp3_with_cover(path: &Path, mpeg_frames: usize, side: u32, seed: u32, as_jpeg: bool) {
+        use lofty::tag::TagExt as _;
+        let mut mp3 = Vec::with_capacity(mpeg_frames * 417);
+        for _ in 0..mpeg_frames {
+            mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+            mp3.resize(mp3.len() + 413, 0u8);
+        }
+        std::fs::write(path, &mp3).unwrap();
+
+        let img = image::RgbaImage::from_fn(side, side, |x, y| {
+            let r = ((x.wrapping_mul(17).wrapping_add(seed * 31)) & 0xFF) as u8;
+            let g = ((y.wrapping_mul(29).wrapping_add(seed * 53)) & 0xFF) as u8;
+            let b = (((x ^ y).wrapping_mul(13).wrapping_add(seed * 71)) & 0xFF) as u8;
+            image::Rgba([r, g, b, 255])
+        });
+        let mut pic_bytes = Vec::new();
+        let (fmt, mime) = if as_jpeg {
+            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+            rgb.write_to(&mut std::io::Cursor::new(&mut pic_bytes), image::ImageFormat::Jpeg).unwrap();
+            (image::ImageFormat::Jpeg, lofty::picture::MimeType::Jpeg)
+        } else {
+            img.write_to(&mut std::io::Cursor::new(&mut pic_bytes), image::ImageFormat::Png).unwrap();
+            (image::ImageFormat::Png, lofty::picture::MimeType::Png)
+        };
+        let _ = fmt;
+        let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::Id3v2);
+        tag.insert_text(lofty::tag::ItemKey::TrackTitle, format!("Track {seed}"));
+        tag.insert_text(lofty::tag::ItemKey::AlbumTitle, format!("Album {seed}"));
+        tag.push_picture(lofty::picture::Picture::new_unchecked(
+            lofty::picture::PictureType::CoverFront,
+            Some(mime),
+            None,
+            pic_bytes,
+        ));
+        tag.save_to_path(path, lofty::config::WriteOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn v163r2_piece6_art_parity_and_stale_requeue() {
+        set_v163r2_piece6_legacy(false);
+        let dir = std::env::temp_dir().join(format!("moosik_v163r2_p6_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Exact pixel-by-pixel (`Color32`), `accent`, and `ambient` parity vs verbatim 3a03dc0:
+        let p_png_big = dir.join("big_png.mp3");
+        write_mp3_with_cover(&p_png_big, 64, 1400, 7, false);
+        let p_jpg = dir.join("med_jpg.mp3");
+        write_mp3_with_cover(&p_jpg, 64, 512, 19, true);
+        let p_sidecar = dir.join("yt_song.mp3");
+        std::fs::write(&p_sidecar, [0xFF, 0xFB, 0x90, 0x64]).unwrap();
+        let sidecar_img = image::RgbImage::from_fn(256, 256, |x, y| image::Rgb([(x & 255) as u8, (y & 255) as u8, 180]));
+        let mut sidecar_bytes = Vec::new();
+        sidecar_img.write_to(&mut std::io::Cursor::new(&mut sidecar_bytes), image::ImageFormat::Jpeg).unwrap();
+        std::fs::write(youtube::cover_path(&p_sidecar), &sidecar_bytes).unwrap();
+
+        for p in [&p_png_big, &p_jpg, &p_sidecar] {
+            let old = old_3a03dc0_decode(p).expect("old decode");
+            let new = ArtCache::decode(p).expect("new decode");
+            assert_eq!(old.image.size, new.image.size);
+            assert_eq!(old.image.pixels, new.image.pixels);
+            assert_eq!(old.accent, new.accent);
+            assert_eq!(old.ambient.size, new.ambient.size);
+            assert_eq!(old.ambient.pixels, new.ambient.pixels);
+        }
+
+        // 2. Scroll past 32 tiles across passes 0..8, stop on tiles 32..40, then scroll back to tile 0:
+        let files: Vec<PathBuf> = (0..40).map(|i| {
+            let p = dir.join(format!("scroll_{i:03}.mp3"));
+            write_mp3_with_cover(&p, 32, 300, i as u32 + 1, false);
+            p
+        }).collect();
+
+        let ctx = egui::Context::default();
+        let mut cache = ArtCache::new();
+        for pass_idx in 0..8 {
+            let slice = &files[pass_idx * 4..(pass_idx + 1) * 4];
+            let _ = ctx.run(egui::RawInput::default(), |_ctx| {
+                for p in slice {
+                    let _ = cache.get_or_load(p, _ctx);
+                }
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut all_visible_loaded = true;
+            let _ = ctx.run(egui::RawInput::default(), |_ctx| {
+                for p in &files[32..40] {
+                    if cache.get_or_load(p, _ctx).is_none() {
+                        all_visible_loaded = false;
+                    }
+                }
+            });
+            if all_visible_loaded {
+                break;
+            }
+            assert!(Instant::now() < deadline, "visible covers timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Drain workers until idle so any skipped `Pending` entries are reaped:
+        loop {
+            let idle = cache.worker.as_ref().is_none_or(|w| {
+                w.queued_len.load(std::sync::atomic::Ordering::Acquire) == 0
+                    && w.in_flight.load(std::sync::atomic::Ordering::Acquire) == 0
+            });
+            let _ = ctx.run(egui::RawInput::default(), |_ctx| cache.poll(_ctx));
+            if idle {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now scroll back to tile 0 (which was skipped earlier if not already decoded) and verify it loads cleanly!
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut got = None;
+            let _ = ctx.run(egui::RawInput::default(), |_ctx| {
+                got = cache.get_or_load(&files[0], _ctx);
+            });
+            if let Some((_, w, h)) = got {
+                assert_eq!((w, h), (300, 300));
+                let ref0 = old_3a03dc0_decode(&files[0]).unwrap();
+                assert_eq!(cache.accent(&files[0]), Some(ref0.accent));
+                break;
+            }
+            assert!(Instant::now() < deadline2, "re-queued tile[0] timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "Piece 6 F6 album-wall cover scroll-stop latency alternating Old/New benchmark"]
+    fn v163r2_piece6_art_scroll_ab_bench() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_v163r2_piece6_legacy(false);
+            }
+        }
+        let _g = ResetGuard;
+
+        let dir = std::env::temp_dir().join(format!("moosik_v163r2_p6_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 160 synthetic albums: 400 MPEG frames (~10.4 s MP3 stream) + 600x600 RGB PNG cover art each.
+        let n_albums = 160usize;
+        let files: Vec<PathBuf> = {
+            use rayon::prelude::*;
+            (0..n_albums).into_par_iter().map(|i| {
+                let p = dir.join(format!("album_{i:03}.mp3"));
+                write_mp3_with_cover(&p, 400, 600, i as u32 + 100, false);
+                p
+            }).collect()
+        };
+        let expected_accents: Vec<Color32> = files[140..160]
+            .iter()
+            .map(|p| old_3a03dc0_decode(p).unwrap().accent)
+            .collect();
+
+        let run_trial = |legacy: bool| -> (f64, f64, usize, usize) {
+            set_v163r2_piece6_legacy(legacy);
+            let ctx = egui::Context::default();
+            let mut cache = ArtCache::new();
+
+            // Simulate rapid scrollbar drag across 140 covers (14 passes x 10 covers, 12 ms/pass):
+            for step in 0..14 {
+                let slice = &files[step * 10..(step + 1) * 10];
+                let _ = ctx.run(egui::RawInput::default(), |_ctx| {
+                    for p in slice {
+                        let _ = cache.get_or_load(p, _ctx);
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(12));
+            }
+
+            // User stops scrolling on the final 20 visible album tiles (`140..160`):
+            let stop_at = Instant::now();
+            loop {
+                let mut loaded = 0usize;
+                let _ = ctx.run(egui::RawInput::default(), |_ctx| {
+                    for p in &files[140..160] {
+                        if cache.get_or_load(p, _ctx).is_some() {
+                            loaded += 1;
+                        }
+                    }
+                });
+                if loaded == 20 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let visible_ms = stop_at.elapsed().as_secs_f64() * 1e3;
+
+            for (p, &want_acc) in files[140..160].iter().zip(&expected_accents) {
+                assert_eq!(cache.accent(p), Some(want_acc));
+            }
+
+            // Wait until background workers settle completely to measure total wasted CPU work too:
+            loop {
+                let idle = cache.worker.as_ref().is_none_or(|w| {
+                    w.queued_len.load(std::sync::atomic::Ordering::Acquire) == 0
+                        && w.in_flight.load(std::sync::atomic::Ordering::Acquire) == 0
+                });
+                let _ = ctx.run(egui::RawInput::default(), |_ctx| cache.poll(_ctx));
+                if idle {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let settle_ms = stop_at.elapsed().as_secs_f64() * 1e3;
+            let (dec, skp) = cache.worker.as_ref().map(|w| {
+                (
+                    w.decoded_count.load(std::sync::atomic::Ordering::Relaxed),
+                    w.skipped_count.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            }).unwrap_or((0, 0));
+            drop(cache);
+            (visible_ms, settle_ms, dec, skp)
+        };
+
+        let mut vis_old = Vec::new();
+        let mut vis_new = Vec::new();
+        let mut set_old = Vec::new();
+        let mut set_new = Vec::new();
+
+        for pair in 0..5 {
+            let order = if pair % 2 == 0 { "old->new" } else { "new->old" };
+            let ((vo, so, do_, ko), (vn, sn, dn, kn)) = if pair % 2 == 0 {
+                (run_trial(true), run_trial(false))
+            } else {
+                let n = run_trial(false);
+                let o = run_trial(true);
+                (o, n)
+            };
+            vis_old.push(vo);
+            vis_new.push(vn);
+            set_old.push(so);
+            set_new.push(sn);
+            println!(
+                "PIECE6_PAIR [pair#{} {order}]: visible20 {vo:7.2}->{vn:6.2}ms | settle {so:7.2}->{sn:6.2}ms | decoded {do_:3}->{dn:3} (skipped {ko}->{kn}) | diffs=0",
+                pair + 1
+            );
+        }
+
+        let summarize = |name: &str, o: &mut [f64], n: &mut [f64]| {
+            o.sort_by(f64::total_cmp);
+            n.sort_by(f64::total_cmp);
+            let (om, ow) = (o[o.len() / 2], *o.last().unwrap());
+            let (nm, nw) = (n[n.len() / 2], *n.last().unwrap());
+            println!(
+                "PIECE6_SUMMARY [{name:<24}]: med={om:7.2} worst={ow:7.2} -> med={nm:7.2} worst={nw:7.2} ms ({:.2}x, {:+.2} ms)",
+                om / nm.max(1e-6),
+                nm - om,
+            );
+        };
+        summarize("f6_scroll_stop_visible20", &mut vis_old, &mut vis_new);
+        summarize("f6_scroll_worker_settle", &mut set_old, &mut set_new);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
 // ---------------------------------------------------------------------------
+
+/// Whether to start a bit-perfect device scan: only the device picker reads
+/// the result, so scan when it is wanted (bit-perfect on at startup, or the
+/// picker open) and neither a result nor a scan is already there.
+fn wants_device_scan(wanted: bool, have_devices: bool, scanning: bool) -> bool {
+    wanted && !have_devices && !scanning
+}
+
+/// A toolbar menu's width: at least `min`, at most 420 points, so a long
+/// label wraps instead of clipping at large text sizes.
+fn menu_width(ui: &mut egui::Ui, min: f32) {
+    ui.set_min_width(min);
+    // ponytail: 420 pt cap; wider text wraps (labels in a vertical layout do by default).
+    ui.set_max_width(min.max(420.0));
+}
+
+/// The toast for a status message: Success when it starts "Saved",
+/// "Exported", "Added"; Warning when it says anywhere (any case) "error",
+/// "could not", "couldn't", "failed", "can't", "cannot", "unavailable" or
+/// carries a ⚠; Info otherwise.
+fn toast_for(msg: &str) -> toast::Toast {
+    let low = msg.trim_start().to_lowercase().replace('\u{2019}', "'");
+    let starts = |p: &[&str]| p.iter().any(|p| low.starts_with(p));
+    let says = |p: &[&str]| p.iter().any(|p| low.contains(p));
+    if starts(&["saved", "exported", "added"]) {
+        toast::Toast::success(msg)
+    } else if says(&["error", "could not", "couldn't", "failed", "can't", "cannot", "unavailable", "\u{26a0}"]) {
+        toast::Toast::warning(msg)
+    } else {
+        toast::Toast::info(msg)
+    }
+}
 
 struct MoosikApp {
     playlist: Vec<Track>,
@@ -6389,6 +7955,12 @@ struct MoosikApp {
     bookmarks: Bookmarks,
     // multi-select
     selected: HashSet<usize>,
+    /// The song the last session stopped in and where: the first Play of it
+    /// goes on from there.
+    pickup: Option<(usize, Duration)>,
+    /// The queue before the last Clear All or removal, what that was, and
+    /// the playing row then (a file queued twice comes back to its own row).
+    undo: Option<(Vec<Track>, String, Option<usize>)>,
     last_clicked: Option<usize>,
     /// Playlist filter query (title / artist / album substring). Empty = no filter.
     filter_query: String,
@@ -6398,6 +7970,10 @@ struct MoosikApp {
     // drag-to-reorder
     drag_src: Option<usize>,
     drag_over_row: Option<usize>,
+    /// The rows a drag carries (sorted), and the grabbed row's rect with how
+    /// far below its top the pointer took hold.
+    drag_rows: Vec<usize>,
+    drag_grab: Option<(egui::Rect, f32)>,
     // named playlist store
     playlist_store: Vec<SavedPlaylist>,
     active_saved_playlist: Option<usize>,
@@ -6405,6 +7981,7 @@ struct MoosikApp {
     playlist_name_buf: String,
     // album art
     art_cache: ArtCache,
+    scrobble: scrobble::Scrobbler,
     art_hover: Option<(usize, Instant)>, // (track index, time hover started)
     // bit-perfect mode
     bit_perfect: bool,
@@ -6413,9 +7990,21 @@ struct MoosikApp {
     bp_scan_rx: Option<std::sync::mpsc::Receiver<Vec<bitperfect::DeviceCaps>>>,
     // Frame limiter: wall-clock time the previous update() frame began.
     last_frame: Option<Instant>,
+    /// When the previous update() returned: from then to the next one is
+    /// eframe painting and the swap, so a long gap means the swap waited.
+    update_end: Option<Instant>,
     /// The monitor's refresh rate: the pace of the 1.6.0 shell's transitions.
     refresh_hz: f32,
     refresh_checked: Option<Instant>,
+    /// The position as last drawn (see `ShownPos`).
+    shown_pos: std::cell::Cell<ShownPos>,
+    /// A slider dragged in Labs: appearance.json is written when the drag
+    /// ends or every half second, not every frame; and when it last was.
+    appearance_dirty: bool,
+    appearance_saved_at: Option<Instant>,
+    /// The seek bar's track as last drawn, in physical pixels: how far the
+    /// fill must move before a frame shows it moving.
+    seek_px: f32,
     // OS media controls (media keys + now-playing) and change-tracking so we
     // only push updates to the OS when something actually changes.
     media: media_controls::MediaOs,
@@ -6424,6 +8013,12 @@ struct MoosikApp {
     media_last_push: Option<Instant>,
     // Appearance (palette, UI scale, accent source) — optional/persisted.
     appearance: Appearance,
+    /// Labs prototypes, shared with the engine's shared-route sources.
+    labs: labs::LabsHandle,
+    /// Status notes as toasts above the player bar, and the UI clock
+    /// (`InputState::time`) as of this frame, for pushing them.
+    toasts: toast::Toasts,
+    last_time: f64,
     /// Pending text-size value edited by the slider; applied to
     /// `appearance.ui_scale` only when the user clicks Apply, so dragging the
     /// slider doesn't live-resize the UI (which fights the cursor).
@@ -6451,14 +8046,17 @@ struct MoosikApp {
     font_filter: String,
     /// The 1.6.0 shell's animation state.
     shell: shell::ShellState,
+    /// A box of the whole-track view being heard (1.6.3).
+    audition: Option<audition::Player>,
 }
 
 impl MoosikApp {
     fn new(cc: &eframe::CreationContext) -> Self {
-        // Read the font choice before anything draws, so the window never
-        // flashes the default face on the way to the chosen one. The full
-        // `Appearance` is loaded again below; this only needs the one field.
-        setup_fonts(&cc.egui_ctx, load_appearance(&moosik_dir()).ui_font.as_deref());
+        let dir = moosik_dir();
+        let appearance = load_appearance(&dir);
+        // Install the chosen UI font before anything draws, so the window never
+        // flashes the default face on the way to the chosen one.
+        setup_fonts(&cc.egui_ctx, appearance.ui_font.as_deref());
         // Give the ASIO host the real main-window handle for driver init —
         // drivers parent hidden notification windows to it.
         #[cfg(all(windows, feature = "asio-dsd"))]
@@ -6469,7 +8067,6 @@ impl MoosikApp {
                 bitperfect::asio_dsd::set_app_hwnd(w.hwnd.get() as *mut std::ffi::c_void);
             }
         }
-        let appearance = load_appearance(&moosik_dir());
         // AutoEq's headphone list, in the background (Settings can turn it off).
         if appearance.autoeq_check && !cfg!(test) {
             autoeq::refresh_in_background();
@@ -6490,13 +8087,25 @@ impl MoosikApp {
             eq.fir = appearance.room_fir.as_deref().and_then(|p| spectrum::fir::load(p).ok()).map(std::sync::Arc::new);
         }
         let mut engine = Engine::new(spectrum_window.sample_buf.clone(), spectrum_window.stereo_buf.clone());
+        let labs = labs::LabsHandle::new(appearance.labs);
         if let Some(ref mut e) = engine {
             e.eq = Some(spectrum_window.eq_state.clone());
+            e.labs = labs.clone();
+            e.upsample = upsample_choice(&appearance);
+            e.up_out = upsample::play::OutRate::from_setting(appearance.upsample_out);
         }
         let saved_paths = load_last_playlist();
-        let playlist: Vec<Track> = saved_paths.into_iter().map(Track::load).collect();
+        let playlist: Vec<Track> = if saved_paths.len() >= 8 {
+            use rayon::prelude::*;
+            saved_paths.into_par_iter().map(Track::load).collect()
+        } else {
+            saved_paths.into_iter().map(Track::load).collect()
+        };
+        // Where the last session stopped, if that song is still in its place.
+        let pickup = load_pickup().filter(|(i, p, _)| playlist.get(*i).is_some_and(|t| &t.path == p))
+            .map(|(i, _, s)| (i, Duration::from_secs_f32(s)));
         let playlist_store = load_playlist_store();
-        let bp_settings = bitperfect::load_settings(&moosik_dir());
+        let bp_settings = bitperfect::load_settings(&dir);
         if let Some(ref mut e) = engine {
             e.bit_perfect = bp_settings.enabled;
             e.bp_device = bp_settings.device.clone();
@@ -6512,16 +8121,18 @@ impl MoosikApp {
         spectrum_window.bit_perfect = bp_settings.enabled;
         // Default the spectrum animation cap to the monitor's refresh rate
         // (clamped to the slider's range), falling back to 60 if unknown.
-        if let Some(hz) = monitor_refresh_hz() {
+        let detected_hz = monitor_refresh_hz();
+        if let Some(hz) = detected_hz {
             spectrum_window.max_fps = hz.clamp(1.0, 240.0);
         }
         let ui_scale_draft = appearance.ui_scale;
-        let player_prefs = load_player_prefs(&moosik_dir());
-        if let Some(ref mut e) = engine { e.set_volume(player_prefs.volume); }
+        let player_prefs = load_player_prefs(&dir);
+        if let Some(ref mut e) = engine { e.set_volume(player_prefs.volume); e.feed_labs_volume(); }
         if let Some(ref mut e) = engine { arm_dsd_fallback(e, playback_fallback_rate(&spectrum_window)); }
         MoosikApp {
             playlist,
-            current_index: None,
+            current_index: pickup.map(|p| p.0),
+            pickup,
             play_state: PlayState::Stopped,
             engine,
             volume: player_prefs.volume,
@@ -6546,36 +8157,50 @@ impl MoosikApp {
             sleep_end_of_track: false,
             ab_a: None,
             ab_b: None,
-            stats: PlayStats::load(&moosik_dir()),
-            bookmarks: Bookmarks::load(&moosik_dir()),
+            stats: PlayStats::load(&dir),
+            bookmarks: Bookmarks::load(&dir),
             selected: HashSet::new(),
+            undo: None,
             last_clicked: None,
             filter_query: String::new(),
             sort_key: None,
             sort_asc: true,
             drag_src: None,
             drag_over_row: None,
+            drag_rows: Vec::new(),
+            drag_grab: None,
             playlist_store,
             active_saved_playlist: None,
             show_save_playlist_input: false,
             playlist_name_buf: String::new(),
             art_cache: ArtCache::new(),
+            scrobble: scrobble::Scrobbler::new(&dir),
             art_hover: None,
             bit_perfect: bp_settings.enabled,
             bp_device: bp_settings.device,
             bp_devices: None,
-            // Kick off the device scan at startup so the picker is ready.
-            bp_scan_rx: Some(bitperfect::spawn_device_scan()),
+            // With bit-perfect on, scan at startup so the picker is ready;
+            // otherwise the picker starts one when it is first opened.
+            bp_scan_rx: wants_device_scan(bp_settings.enabled || appearance.upsample_out != 0, false, false)
+                .then(bitperfect::spawn_device_scan),
             last_frame: None,
-            refresh_hz: monitor_refresh_hz().unwrap_or(60.0).clamp(30.0, 240.0),
+            update_end: None,
+            refresh_hz: detected_hz.unwrap_or(60.0).clamp(30.0, 240.0),
             refresh_checked: None,
+            shown_pos: Default::default(),
+            appearance_dirty: false,
+            appearance_saved_at: None,
+            seek_px: 0.0,
             media: media_controls::MediaOs::new(cc),
             media_last_index: None,
             media_last_state: None,
             media_last_push: None,
             appearance,
+            labs,
+            toasts: toast::Toasts::new(),
+            last_time: 0.0,
             ui_scale_draft,
-            rg: load_rg_settings(&moosik_dir()),
+            rg: load_rg_settings(&dir),
             rg_last_applied: 1.0,
             track_accent: pal::ACCENT,
             gapless_next: None,
@@ -6583,6 +8208,7 @@ impl MoosikApp {
             font_list: Vec::new(),
             font_filter: String::new(),
             shell: shell::ShellState::default(),
+            audition: None,
         }
     }
 
@@ -6633,6 +8259,22 @@ impl MoosikApp {
         self.sort_asc = asc;
     }
 
+    /// Shuffle the queue: the playing song first, the rest at random, with
+    /// one artist's songs kept apart where the queue allows.
+    fn shuffle_playlist(&mut self) {
+        let cur_path = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
+        let artists: Vec<String> = self.playlist.iter().map(|t| t.artist.to_lowercase()).collect();
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+        let order = spread_shuffle(&artists, self.current_index, seed);
+        let mut old: Vec<Option<Track>> = std::mem::take(&mut self.playlist).into_iter().map(Some).collect();
+        self.playlist = order.into_iter().filter_map(|i| old[i].take()).collect();
+        self.current_index = cur_path.and_then(|p| self.playlist.iter().position(|t| t.path == p));
+        self.selected.clear();
+        self.last_clicked = None;
+        self.flush_gapless();
+        self.sort_key = None;
+    }
+
     /// Save volume + loop mode when they change, throttled so a volume-slider
     /// drag doesn't hammer the disk.
     fn persist_player_prefs_if_changed(&mut self) {
@@ -6645,6 +8287,18 @@ impl MoosikApp {
             save_player_prefs(&moosik_dir(), &cur);
             self.saved_player = cur;
             self.player_save_at = Some(Instant::now());
+        }
+    }
+
+    /// Write appearance.json for a Labs change once the pointer is let go,
+    /// or every half second while a slider is still being dragged.
+    fn persist_appearance_if_dirty(&mut self, ctx: &egui::Context) {
+        let settled = !ctx.input(|i| i.pointer.any_down());
+        let now = Instant::now();
+        if appearance_save_due(self.appearance_dirty, settled, self.appearance_saved_at, now) {
+            save_appearance(&moosik_dir(), &self.appearance);
+            self.appearance_dirty = false;
+            self.appearance_saved_at = Some(now);
         }
     }
 
@@ -6665,30 +8319,53 @@ impl MoosikApp {
     fn add_files(&mut self) {
         let paths = rfd::FileDialog::new()
             .add_filter("Audio (containers: audio track only)", &audio_formats::import_extensions())
+            .add_filter("Playlists (M3U)", &["m3u", "m3u8"])
             .set_title("Add audio files")
             .pick_files();
         if let Some(paths) = paths {
-            for p in paths { self.playlist.push(Track::load(p)); }
+            for p in paths { self.enqueue(p); }
+        }
+    }
+
+    /// A file for the queue; a playlist file adds the songs it names, a
+    /// folder the audio under it.
+    fn enqueue(&mut self, p: PathBuf) {
+        if p.is_dir() {
+            for f in audio_files_under(p) { self.playlist.push(Track::load(f)); }
+        } else if m3u::is_playlist(&p) {
+            match m3u::read(&p) {
+                Ok(list) => {
+                    let n = list.len();
+                    let found: Vec<PathBuf> = list.into_iter().filter(|x| x.is_file()).collect();
+                    let missing = n - found.len();
+                    for f in found { self.playlist.push(Track::load(f)); }
+                    if missing > 0 {
+                        self.set_transient(format!("{missing} of {n} songs in the playlist were not found"));
+                    }
+                }
+                Err(e) => self.set_transient(format!("Error: {e}")),
+            }
+        } else if audio_formats::is_importable(&p) {
+            self.playlist.push(Track::load(p));
         }
     }
 
     fn add_folder(&mut self) {
         let Some(root) = rfd::FileDialog::new().set_title("Load folder").pick_folder() else { return };
-        let mut stack = vec![root];
-        let mut found = Vec::new();
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for entry in rd.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if audio_formats::is_importable(&path) {
-                    found.push(path);
-                }
-            }
+        self.enqueue(root);
+    }
+
+    /// Save the queue as an M3U8 file other players can open.
+    fn export_m3u(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Playlist (M3U8)", &["m3u8"])
+            .set_file_name("Moosik queue.m3u8").set_title("Export the queue").save_file() else { return };
+        let entries: Vec<_> = self.playlist.iter()
+            .map(|t| (t.path.clone(), t.duration.map(|d| d.as_secs_f32()), format!("{} - {}", t.artist, t.title)))
+            .collect();
+        match std::fs::write(&path, m3u::write(&entries)) {
+            Ok(()) => self.set_transient(format!("Exported {} songs", entries.len())),
+            Err(e) => self.set_transient(format!("Error: {}: {e}", path.display())),
         }
-        found.sort();
-        for p in found { self.playlist.push(Track::load(p)); }
     }
 
     fn play_index(&mut self, idx: usize) {
@@ -6817,6 +8494,8 @@ impl MoosikApp {
 
     /// Put a message up that is nobody's to regenerate.
     fn set_transient(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.toasts.push(toast_for(&msg), self.last_time);
         self.status.transient(msg);
     }
 
@@ -7103,6 +8782,81 @@ impl MoosikApp {
     /// could not take it. Under Automatic or HQ the track falls back for
     /// itself and the toggle stands; under Strict it stops and the toggle
     /// still stands.
+    /// The rates the picked device takes in exclusive mode (empty = not scanned yet).
+    fn device_rates(&self) -> Vec<u32> {
+        self.bp_devices.as_ref()
+            .and_then(|ds| ds.iter().find(|d| match &self.bp_device { Some(n) => &d.name == n, None => d.is_default }))
+            .map(|d| d.rates.iter().copied().filter(|&r| (44_100..=384_000).contains(&r)).collect())
+            .unwrap_or_default()
+    }
+
+    fn sync_up_rates(&mut self) {
+        let rates = self.device_rates();
+        if let Some(e) = self.engine.as_mut() {
+            e.up_rates = rates;
+        }
+    }
+
+    /// Upsampled output switched (settings value, see `Appearance::upsample_out`):
+    /// saved, the upsampler turned on if it was off (the device would
+    /// otherwise get the mixer's linear interpolation), and the song playing
+    /// moved onto the new output where it is.
+    fn set_upsampled_output(&mut self, v: u32) {
+        self.appearance.upsample_out = v;
+        if v != 0 && self.appearance.upsample_mode == 0 {
+            self.appearance.upsample_mode = 1;
+        }
+        save_appearance(&moosik_dir(), &self.appearance);
+        self.sync_up_rates();
+        let shared = self.engine.as_ref().is_some_and(|e| e.sink.is_some() && !e.on_bp_stream());
+        if let Some(e) = self.engine.as_mut() {
+            e.upsample = upsample_choice(&self.appearance);
+            e.up_out = upsample::play::OutRate::from_setting(v);
+        }
+        if shared && !self.bit_perfect {
+            if let Err(e) = self.restart_current_track() {
+                self.set_transient(format!("Output unavailable: {e}"));
+            }
+        }
+    }
+
+    /// Off / ×2 / Highest / a fixed rate the device takes: one click.
+    pub(crate) fn upsampled_output_ui(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let rates = self.device_rates();
+        let cur = self.appearance.upsample_out;
+        let mut v = cur;
+        ui.label(RichText::new("Upsampled output").strong().size(12.0))
+            .on_hover_text("Moosik opens the device itself, in exclusive mode, at the rate picked here, and converts each song to it with its certified filter. No change to Windows' Sound settings needed. Other apps cannot play while it holds the device, as with bit-perfect.");
+        ui.add_enabled_ui(!self.bit_perfect, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut v, 0, "Off").on_hover_text("The Windows mixer, at the rate in Windows' Sound settings.");
+                ui.selectable_value(&mut v, 1, "×2").on_hover_text("Twice the song's rate: 44.1 → 88.2 kHz, 48 → 96 kHz. Short filters; minimum phase proven at ×2.");
+                ui.selectable_value(&mut v, 2, "Highest").on_hover_text("The highest rate the device takes and the filter reaches, the song's own family first (44.1 → 176.4 or 352.8 kHz).");
+            });
+            if !rates.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Fixed:").size(11.0).color(pal::text_dim(dark)));
+                    for r in rates.iter().copied().filter(|&r| r > 44_100) {
+                        ui.selectable_value(&mut v, r, fmt_hz(r)).on_hover_text("Every song converted to this rate (never down: a song above it plays at its own rate).");
+                    }
+                });
+            }
+        }).response.on_disabled_hover_text("Bit-perfect is on: the device plays each file at its own rate. Turn bit-perfect off to upsample.");
+        let note = self.engine.as_ref().and_then(|e| match (e.upsampled_rate(), &e.up_note) {
+            #[cfg(windows)]
+            (Some(r), _) => e.up_stream.as_ref().map(|u| format!("Now {} exclusive on {} ({})", fmt_hz(r), u.device, u.format)),
+            (None, Some(n)) if e.up_out.is_some() && !self.bit_perfect => Some(format!("On the Windows mixer instead: {n}")),
+            _ => None,
+        });
+        if let Some(n) = note {
+            ui.label(RichText::new(n).size(10.5).color(pal::text_faint(dark)));
+        }
+        if v != cur {
+            self.set_upsampled_output(v);
+        }
+    }
+
     fn toggle_bit_perfect(&mut self) {
         let new_bp = !self.bit_perfect;
         self.apply_bit_perfect(new_bp);
@@ -7148,6 +8902,16 @@ impl MoosikApp {
         self.bp_device = device.clone();
         if let Some(ref mut engine) = self.engine {
             engine.bp_device = device.clone();
+        }
+        self.sync_up_rates();
+        // Upsampled output plays on the picked device too: move it there now.
+        if !self.bit_perfect && self.engine.as_ref().is_some_and(|e| e.upsampled_rate().is_some()) {
+            if let Some(e) = self.engine.as_mut() {
+                e.rodio_stream_dirty = true;
+            }
+            if let Err(e) = self.restart_current_track() {
+                self.set_transient(format!("Device unavailable: {e}"));
+            }
         }
         self.save_bp_settings();
         // DSD plays on the picked device regardless of the bit-perfect toggle,
@@ -7379,6 +9143,10 @@ impl MoosikApp {
     /// Called whenever a track begins playing (explicit, auto-advance, or
     /// gapless roll-over): bump its play count and reset the per-track A-B loop.
     fn on_track_started(&mut self, path: &Path) {
+        if let Some(t) = self.playlist.iter().find(|t| t.path == path) {
+            self.scrobble.start(scrobble::Song { artist: t.artist.clone(), title: t.title.clone(), album: t.album.clone(),
+                seconds: t.duration.map(|d| d.as_secs_f32()) });
+        }
         self.stats.record(path);
         self.stats.save(&moosik_dir());
         self.ab_a = None;
@@ -7639,6 +9407,15 @@ impl MoosikApp {
         self.engine.as_ref().map(|e| e.elapsed()).unwrap_or(Duration::ZERO)
     }
 
+    /// The position to draw with (seek fill, clock, karaoke, beat pulse):
+    /// smooth between device-buffer steps. Never for audio logic.
+    pub(crate) fn elapsed_display(&self) -> Duration {
+        let mut s = self.shown_pos.get();
+        let d = s.show(self.elapsed(), Instant::now(), self.play_state == PlayState::Playing);
+        self.shown_pos.set(s);
+        d
+    }
+
     fn current_duration(&self) -> Option<Duration> {
         self.current_index.and_then(|i| self.playlist[i].duration)
     }
@@ -7655,7 +9432,7 @@ impl MoosikApp {
     /// The seek row: waveform or plain track, time labels, A–B markers.
     fn seek_bar_ui(&mut self, ui: &mut egui::Ui) {
         // --- Seek bar (custom painter — full panel width, reliable click/drag) ---
-        let elapsed = self.elapsed();
+        let elapsed = self.elapsed_display();
         let total = self.current_duration();
         let elapsed_str = Self::format_duration(elapsed);
         let total_str = total
@@ -7675,6 +9452,7 @@ impl MoosikApp {
         let track_x0 = row_rect.left()  + h_pad + lbl_w + 6.0;
         let track_x1 = row_rect.right() - h_pad - lbl_w - 6.0;
         let track_y  = row_rect.center().y;
+        self.seek_px = (track_x1 - track_x0).max(0.0) * ui.ctx().pixels_per_point();
 
         // 1. Sync seek_pos from engine when the user is not interacting.
         if !self.seeking
@@ -7979,7 +9757,7 @@ impl MoosikApp {
 
     /// Add, jump to and remove the current track's bookmarks.
     pub(crate) fn bookmarks_ui(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(200.0);
+        menu_width(ui, 200.0);
         let cur = self.current_index.map(|i| self.playlist[i].path.clone());
         if ui.add_enabled(cur.is_some(),
             egui::Button::new("＋ Bookmark current position")).clicked() {
@@ -8038,7 +9816,7 @@ impl MoosikApp {
 
     /// Off, a number of minutes, or the end of the track.
     pub(crate) fn sleep_ui(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(150.0);
+        menu_width(ui, 150.0);
         let sleep_on = self.sleep_deadline.is_some() || self.sleep_end_of_track;
         if ui.selectable_label(!sleep_on, "Off").clicked() {
             self.sleep_deadline = None;
@@ -8291,7 +10069,9 @@ impl MoosikApp {
     /// The output policy and the bit-perfect device, with native DSD where
     /// built in. Classic shows it as a menu, the shell inside the badge.
     pub(crate) fn bp_route_ui(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(320.0);
+        menu_width(ui, 320.0);
+        self.upsampled_output_ui(ui);
+        ui.separator();
         // What to do when an exact route is impossible. The
         // choice is the user's, it is per-track in effect, and
         // it never changes the bit-perfect request itself.
@@ -8331,7 +10111,12 @@ impl MoosikApp {
             ui.close_menu();
         }
         match self.bp_devices {
-            None => { ui.add_space(2.0); ui.spinner(); ui.label(RichText::new("Scanning devices…").size(11.0)); }
+            None => {
+                if wants_device_scan(true, false, self.bp_scan_rx.is_some()) {
+                    self.bp_scan_rx = Some(bitperfect::spawn_device_scan());
+                }
+                ui.add_space(2.0); ui.spinner(); ui.label(RichText::new("Scanning devices…").size(11.0));
+            }
             Some(ref devs) if devs.is_empty() => {
                 ui.label(RichText::new("No output devices found").size(11.0).color(pal::text_dim(ui.visuals().dark_mode)));
             }
@@ -8537,7 +10322,7 @@ impl MoosikApp {
             "Loudness normalization (off) — plays original levels".to_string()
         };
         ui.menu_button(rg_label, |ui| {
-            ui.set_min_width(250.0);
+            menu_width(ui, 250.0);
             self.rg_ui(ui);
         }).response.on_hover_text(rg_hover);
     }
@@ -8567,6 +10352,29 @@ impl MoosikApp {
         if !s.is_normal() && ui.small_button("Back to normal").clicked() {
             s = crate::practice::Setting::default();
         }
+        // Loop one part of the song (from the sections Harmony finds), with
+        // the A-B repeat.
+        let parts: Vec<(f32, f32, char)> = self.current_sections().map(|p| p.iter().map(|x| (x.start, x.end, x.label)).collect()).unwrap_or_default();
+        if !parts.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Loop a part");
+                for (start, end, label) in parts {
+                    let on = self.ab_a == Some(Duration::from_secs_f32(start)) && self.ab_b == Some(Duration::from_secs_f32(end));
+                    let text = format!("{label} {}:{:02}", start as u32 / 60, start as u32 % 60);
+                    if ui.selectable_label(on, text).clicked() {
+                        if on {
+                            self.ab_a = None;
+                            self.ab_b = None;
+                        } else {
+                            self.ab_a = Some(Duration::from_secs_f32(start));
+                            self.ab_b = Some(Duration::from_secs_f32(end));
+                            self.flush_gapless();
+                            self.seek_to(Duration::from_secs_f32(start));
+                        }
+                    }
+                }
+            });
+        }
         if s != before
             && let Some(e) = self.engine.as_mut()
         {
@@ -8574,6 +10382,94 @@ impl MoosikApp {
         }
         ui.label(RichText::new("Slower or faster keeps the key; a new key keeps the tempo. For this session only; not in bit-perfect output.")
             .size(11.0).color(pal::text_faint(dark)));
+    }
+
+    /// Settings → Sound: the Labs prototypes on the shared route.
+    pub(crate) fn labs_ui(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let mut s = self.labs.settings();
+        let before = s;
+        ui.label(RichText::new("Labs (prototypes)").strong());
+        ui.label(RichText::new("Experimental. Off = untouched audio. Never on bit-perfect output.")
+            .size(11.0).color(pal::text_faint(dark)));
+        ui.checkbox(&mut s.limiter, "Safety limiter")
+            .on_hover_text("Turns down only the loudest peaks, so no sample leaving Labs goes past the ceiling. The volume, upsampling and the DAC's own reconstruction come after it and can still add a little. Switching it on or off never moves the music in time.");
+        if s.limiter {
+            ui.indent("labs_limiter", |ui| {
+                ui.add(Slider::new(&mut s.limit_db, -3.0..=0.0).step_by(0.1).suffix(" dB").text("ceiling"))
+                    .on_hover_text("The highest level a sample may reach, below full scale.");
+            });
+        }
+        ui.checkbox(&mut s.mono, "Mono")
+            .on_hover_text("Plays the same mix of left and right on both sides.");
+        let bal = ui.add(Slider::new(&mut s.balance_db, -12.0..=12.0).step_by(0.5).suffix(" dB").text("balance"))
+            .on_hover_text("Turns one side down: minus moves the sound left, plus moves it right. Double-click to centre.");
+        if bal.double_clicked() {
+            s.balance_db = 0.0;
+        }
+        ui.checkbox(&mut s.width_on, "Stereo width")
+            .on_hover_text("Narrows or widens the stereo image. 1 = as recorded, 0 = mono. Above 1 the peaks can get louder, so turn the limiter on.");
+        if s.width_on {
+            ui.indent("labs_width", |ui| {
+                let w = ui.add(Slider::new(&mut s.width, 0.0..=1.5).step_by(0.05).text("width"))
+                    .on_hover_text("1 = untouched. Double-click to reset.");
+                if w.double_clicked() {
+                    s.width = 1.0;
+                }
+            });
+        }
+        ui.checkbox(&mut s.bass_mono, "Bass mono")
+            .on_hover_text("Gradually takes away the left/right difference in the deep bass, so bass panned to one side stops pulling on headphones: −6 dB at the cutoff, about −38 dB two octaves below (40 Hz at 120 Hz). Everything well above the cutoff stays stereo. While on, the whole signal goes through a phase shift (all-pass); the level of every frequency stays the same.");
+        if s.bass_mono {
+            ui.indent("labs_bass_mono", |ui| {
+                ui.add(Slider::new(&mut s.bass_mono_hz, 40.0..=300.0).step_by(5.0).logarithmic(true).suffix(" Hz").text("below"))
+                    .on_hover_text("Bass under this frequency goes to both ears equally. 80–150 Hz is typical.");
+            });
+        }
+        ui.checkbox(&mut s.loudness_comp, "Loudness compensation at low volume")
+            .on_hover_text("Adds back the bass and a little of the treble that ears lose when the volume is turned down.");
+        if s.loudness_comp {
+            ui.indent("labs_loudness", |ui| {
+                ui.add(Slider::new(&mut s.comp_ref_db, -30.0..=0.0).step_by(1.0).suffix(" dB").text("reference volume"))
+                    .on_hover_text("The volume the music sounds right at; anything quieter gets compensated.");
+            });
+        }
+        ui.checkbox(&mut s.meters, "Live meters")
+            .on_hover_text("Shows how loud the music is (LUFS) and how alike the left and right channels are.");
+        if s.meters {
+            // Tell the audio side the meters are on screen; it stops
+            // measuring once nobody looks.
+            self.labs.touch_meters();
+            let m = self.labs.meters();
+            let lufs = |v: f32| if v.is_finite() { format!("{v:.1} LUFS") } else { "—".to_owned() };
+            ui.label(format!("Momentary {}   Short-term {}", lufs(m.momentary_lufs), lufs(m.short_term_lufs)))
+                .on_hover_text("Momentary is the last 0.4 s, short-term the last 3 s (EBU R 128).");
+            // Correlation bar, −1..+1, filled from the centre; eased between readings.
+            let c = ui.ctx().animate_value_with_time(ui.id().with("labs_correlation"), m.correlation.clamp(-1.0, 1.0), 0.15);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(260.0), 10.0), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0, pal::text_faint(dark).gamma_multiply(0.25));
+            let mid = rect.center().x;
+            let x = mid + c * rect.width() / 2.0;
+            let fill = egui::Rect::from_x_y_ranges(mid.min(x)..=mid.max(x), rect.y_range());
+            painter.rect_filled(fill, 3.0, if c < 0.0 { pal::amber(dark) } else { self.track_accent });
+            painter.vline(mid, rect.y_range(), egui::Stroke::new(1.0, pal::text_faint(dark)));
+            resp.on_hover_text(format!(
+                "Correlation {c:+.2}: +1 is the same on both sides, 0 unrelated, below 0 partly cancels in mono."));
+            // ~10 updates a second while this is on screen; nothing when it is not drawn.
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        if s != before {
+            self.labs.set(s);
+            self.appearance.labs = s;
+            // The output panel says whether anything changes the samples.
+            if let Some(e) = self.engine.as_mut() {
+                e.bp_refresh_processing();
+            }
+            // Written when the drag ends, or every half second during it
+            // (`persist_appearance_if_dirty`), not once per changed frame.
+            self.appearance_dirty = true;
+        }
     }
 
     /// Settings → Headphones: crossfeed.
@@ -8642,6 +10538,41 @@ impl MoosikApp {
             }
         });
         ui.label(RichText::new("Convolved after the EQ, about 21 ms late. Not in bit-perfect output.").size(11.0).color(pal::text_faint(dark)));
+    }
+
+    /// Settings → Output: upsampling on the shared route.
+    pub(crate) fn upsample_ui(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let before = (self.appearance.upsample_mode, self.appearance.upsample_min_phase);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Upsampling");
+            for (v, label, tip) in [
+                (0u8, "Off", "The output's own conversion, as before."),
+                (1, "Stopband", "Nothing above the file's Nyquist survives: 150 dB down from there."),
+                (2, "Keep originals", "Every output that falls on an original sample's time is that sample as it reaches the upsampler (after EQ and practice tools; the volume comes after), bit for bit: all of them at ×2, ×4, ×8, one in every few otherwise. The cut is centred on Nyquist, so a little just above it is not removed."),
+                (3, "Apodizing", "150 dB down from where the recording's own filter may start: whatever it left above there, its ringing included, goes. Where its longer filter does not fit (44.1 → 96 kHz among others), Stopband plays."),
+            ] {
+                ui.radio_value(&mut self.appearance.upsample_mode, v, label).on_hover_text(tip);
+            }
+        });
+        ui.add_enabled_ui(self.appearance.upsample_mode == 1, |ui| {
+            ui.checkbox(&mut self.appearance.upsample_min_phase, "Minimum phase").on_hover_text("Its energy comes after a transient, very little before. Proven for Stopband at ×2 and a few other rate pairs only (not 44.1 → 48 or 96 kHz); elsewhere the linear-phase filter plays.").on_disabled_hover_text("Needs Stopband. Its energy comes after a transient, very little before. Proven for Stopband at ×2 and a few other rate pairs only (not 44.1 → 48 or 96 kHz); elsewhere the linear-phase filter plays.");
+        });
+        if self.appearance.upsample_mode != 1 {
+            self.appearance.upsample_min_phase = false;
+        }
+        if before != (self.appearance.upsample_mode, self.appearance.upsample_min_phase) {
+            save_appearance(&moosik_dir(), &self.appearance);
+            if let Some(e) = self.engine.as_mut() {
+                e.upsample = upsample_choice(&self.appearance);
+            }
+        }
+        let rate = self.engine.as_ref().and_then(|e| e.shared_rate()).map(|r| format!("it runs at {:.1} kHz", r as f32 / 1000.0)).unwrap_or_else(|| "it is not open yet".into());
+        ui.label(RichText::new(format!(
+            "When the output runs faster than the song ({rate}), at the common rates up to ×8 whose filter is not too long (not 44.1 → 192 kHz), the rate is converted by a filter with a proven passband (±0.000105 dB) and stopband (150 dB) instead of the output's own linear interpolation; at any other rate, as before. Applies to songs queued after the change (the next one may already be queued a few seconds early). The first use of each rate prepares its filter in the background; until it is ready the song plays as before, and the guarantees hold from when it is. Gapless tracks through the same filter join without a seam once the next one is queued in time. Values between samples may go a little over full scale, as a band-limited signal does; the volume and the output decide what happens to them. Shared output only; bit-perfect output stays untouched. With Upsampled output below, Moosik opens the device at the rate you pick, so Windows' own setting does not matter."
+        )).size(11.0).color(pal::text_faint(dark)));
+        ui.add_space(6.0);
+        self.upsampled_output_ui(ui);
     }
 
     pub(crate) fn rg_ui(&mut self, ui: &mut egui::Ui) {
@@ -8753,7 +10684,7 @@ impl MoosikApp {
         // The spectrum palette lives in the spectrum window itself
         // (next to the View controls), since it only affects that view.
         ui.menu_button(RichText::new("🎨 Look").size(13.0), |ui| {
-            ui.set_min_width(230.0);
+            menu_width(ui, 230.0);
             ui.label(RichText::new("Appearance").strong().size(12.0));
             ui.separator();
             self.look_ui(ui);
@@ -9060,9 +10991,15 @@ impl MoosikApp {
                 .size(13.0).color(pal::text_dim(ui.visuals().dark_mode)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
+                if let Some(what) = self.undo.as_ref().map(|u| u.1.clone())
+                    && ui.small_button("Undo").on_hover_text(format!("Undo {what} (Ctrl+Z)")).clicked()
+                {
+                    self.undo_queue();
+                }
                 if !self.playlist.is_empty()
                     && ui.small_button(RichText::new("Clear All").color(Color32::from_rgb(200, 80, 80))).clicked()
                 {
+                    self.snapshot("Clear All");
                     self.stop();
                     self.shell_playlist_cleared();
                     self.playlist.clear();
@@ -9074,19 +11011,20 @@ impl MoosikApp {
                     ui.add_space(4.0);
                     let del_label = format!("Delete {n_sel} selected");
                     if ui.small_button(RichText::new(del_label).color(Color32::from_rgb(220, 100, 60))).clicked() {
+                        self.snapshot(format!("removing {n_sel} songs"));
                         let current_removed = self.current_index
                             .map(|ci| self.selected.contains(&ci)).unwrap_or(false);
                         let mut to_remove: Vec<usize> = self.selected.drain().collect();
-                        to_remove.sort_unstable_by(|a, b| b.cmp(a)); // descending: safe in-place removal
-                        for &idx in &to_remove {
-                            self.playlist.remove(idx);
-                        }
+                        to_remove.sort_unstable();
+                        retain_sorted_playlist_rows(&mut self.playlist, &to_remove);
                         if current_removed {
                             self.stop();
                             self.current_index = None;
                         } else if let Some(ci) = self.current_index {
                             let removed_before = to_remove.iter().filter(|&&r| r < ci).count();
                             self.current_index = Some(ci - removed_before);
+                            // The armed gapless successor is an index into the old order.
+                            self.flush_gapless();
                         }
                         self.last_clicked = None;
                     }
@@ -9096,20 +11034,38 @@ impl MoosikApp {
         ui.separator();
 
         // ── Drag / selection tracking ────────────────────────────────
+        // Escape drops a drag without moving anything; so does a button
+        // that came up somewhere this list never saw the release.
+        if self.drag_src.is_some()
+            && (ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                || !ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()))
+        {
+            self.drag_src = None;
+            self.drag_over_row = None;
+            self.drag_rows.clear();
+            self.drag_grab = None;
+        }
         let dragging = self.drag_src.is_some();
+        // How long the insertion line takes to glide to a new gap (0 = jump).
+        let glide = {
+            let v = &self.appearance.visual;
+            if v.animations { 0.10 * v.duration_scale } else { 0.0 }
+        };
         let pointer_released = ctx.input(|i| i.pointer.primary_released());
-        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        // A drag that leaves the window loses the hover position; the
+        // interaction position outlives it for that frame.
+        let pointer_pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
         let ctrl_held = ctx.input(|i| i.modifiers.ctrl);
         let shift_held = ctx.input(|i| i.modifiers.shift);
 
+        let mut row_menu: Option<(usize, RowMenu, egui::Rect)> = None;
         let mut play_requested: Option<usize> = None;
-        let mut drag_started_at: Option<usize> = None;
+        let mut drag_started_at: Option<(usize, egui::Rect)> = None;
         let mut click_action: Option<(usize, bool, bool)> = None;
 
         let n = self.playlist.len();
         const ROW_H: f32 = 32.0;
         let mut new_drop_row = n;
-        let mut last_row_bottom: Option<(f32, f32, f32)> = None; // (left, right, y)
 
         // ── Search / filter ─────────────────────────────────────────
         ui.horizontal(|ui| {
@@ -9186,8 +11142,24 @@ impl MoosikApp {
 
             let available_w = ui.available_width();
 
-            // A drag can only target rows that are on screen (there is no
-            // auto-scroll), so scanning the visible range is sufficient.
+            // Near the top or bottom edge a drag scrolls the list, faster the
+            // closer the pointer gets (full speed past the edge).
+            if dragging && let Some(pp) = pointer_pos {
+                const EDGE: f32 = 36.0;
+                let view = ui.clip_rect();
+                let up = ((view.top() + EDGE - pp.y) / EDGE).clamp(0.0, 1.0);
+                let down = ((pp.y - (view.bottom() - EDGE)) / EDGE).clamp(0.0, 1.0);
+                if up > 0.0 || down > 0.0 {
+                    let dt = ctx.input(|i| i.stable_dt).min(0.05);
+                    // A positive y moves the content down, which scrolls up.
+                    ui.scroll_with_delta_animation(Vec2::new(0.0, (up - down) * 900.0 * dt),
+                        egui::style::ScrollAnimation::none());
+                    ctx.request_repaint();
+                }
+            }
+
+            // A drop can only target rows that are on screen (auto-scroll
+            // brings the rest in), so scanning the visible range is enough.
             // If the pointer is above the first visible row, drop there.
             if dragging
                 && let Some(pp) = pointer_pos
@@ -9195,6 +11167,8 @@ impl MoosikApp {
                 new_drop_row = rows.start;
             }
             let rows_end = rows.end;
+            let first_row = rows.start;
+            let mut first_rect: Option<egui::Rect> = None;
 
             for row in rows {
                 let i = visible[row];
@@ -9205,7 +11179,7 @@ impl MoosikApp {
                 let show_count   = self.appearance.show_play_count;
                 let is_current        = self.current_index == Some(i);
                 let is_selected       = self.selected.contains(&i);
-                let is_being_dragged  = self.drag_src == Some(i);
+                let is_being_dragged  = self.drag_rows.binary_search(&i).is_ok();
                 let dark = ui.visuals().dark_mode;
 
                 let base_color = if is_selected {
@@ -9222,25 +11196,15 @@ impl MoosikApp {
                     Vec2::new(available_w, ROW_H),
                     egui::Sense::click_and_drag(),
                 );
+                // Screen readers (and the offscreen tests) see the row by its title.
+                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, is_selected, &track_title));
+                first_rect.get_or_insert(rect);
 
                 // Determine drop position: first row whose center is below pointer
                 if dragging
                     && let Some(pp) = pointer_pos
                     && pp.y <= rect.center().y && new_drop_row == n {
                     new_drop_row = i;
-                }
-
-                // Insertion line before this row
-                if dragging {
-                    let src = self.drag_src;
-                    let no_op = src == Some(i) || src.map(|s| s + 1) == Some(i);
-                    if self.drag_over_row == Some(i) && !no_op {
-                        ui.painter().line_segment(
-                            [egui::Pos2::new(rect.left(), rect.top()),
-                             egui::Pos2::new(rect.right(), rect.top())],
-                            egui::Stroke::new(2.0, pal::accent(dark)),
-                        );
-                    }
                 }
 
                 if ui.is_rect_visible(rect) {
@@ -9305,8 +11269,14 @@ impl MoosikApp {
                                     Some((idx, _)) if idx == i => {}
                                     _ => self.art_hover = Some((i, Instant::now())),
                                 }
-                                // Keep repainting so the timer fires without needing mouse movement
-                                ctx.request_repaint();
+                                // One wake-up when the delay is up, so the full art shows
+                                // without the mouse moving.
+                                if let Some((_, since)) = self.art_hover {
+                                    let left = Duration::from_secs(1).saturating_sub(since.elapsed());
+                                    if !left.is_zero() {
+                                        ctx.request_repaint_after(left);
+                                    }
+                                }
                             } else if self.art_hover.map_or(false, |(idx, _)| idx == i) {
                                 self.art_hover = None;
                             }
@@ -9409,7 +11379,7 @@ impl MoosikApp {
                 // Drag start (reorder is disabled while filtering — a subset
                 // has no unambiguous drop position in the full list).
                 if response.drag_started() && !dragging && !filtering {
-                    drag_started_at = Some(i);
+                    drag_started_at = Some((i, rect));
                 }
 
                 // Click (only when not starting a drag)
@@ -9420,8 +11390,23 @@ impl MoosikApp {
                         click_action = Some((i, ctrl_held, shift_held));
                     }
                 }
-
-                last_row_bottom = Some((rect.left(), rect.right(), rect.bottom()));
+                let many = if is_selected { self.selected.len() } else { 1 };
+                response.context_menu(|ui| {
+                    let mut pick = |ui: &mut egui::Ui, act: RowMenu, label: &str, enabled: bool| {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            row_menu = Some((i, act, rect));
+                            ui.close_menu();
+                        }
+                    };
+                    pick(ui, RowMenu::Next, "Play next", !is_current);
+                    pick(ui, RowMenu::Similar, "Play songs like this", true);
+                    pick(ui, RowMenu::Remove, &if many > 1 { format!("Remove {many} songs") } else { "Remove from the queue".into() }, !is_current || many > 1);
+                    ui.separator();
+                    pick(ui, RowMenu::Album, "Go to album", true);
+                    pick(ui, RowMenu::Artist, "Go to artist", true);
+                    pick(ui, RowMenu::Folder, "Show in folder", true);
+                    pick(ui, RowMenu::Upsample, "Upsample to a file…", true);
+                });
             }
 
             // Pointer below every visible row's center → the drop target is
@@ -9431,43 +11416,109 @@ impl MoosikApp {
                 new_drop_row = rows_end;
             }
 
-            // Insertion line at end of list
+            // One insertion line for the drop gap, gliding from gap to gap.
+            // It is hidden where the drop would change nothing.
             if dragging
-                && let (Some((rx0, rx1, ry)), Some(drop)) = (last_row_bottom, self.drag_over_row) {
-                let src = self.drag_src;
-                let no_op = src.map(|s| s + 1) == Some(n);
-                if drop == n && !no_op {
+                && let (Some(r0), Some(gap)) = (first_rect, self.drag_over_row)
+            {
+                let g = if glide > 0.0 {
+                    ctx.animate_value_with_time(egui::Id::new("pl_drop_line"), gap as f32, glide)
+                } else {
+                    gap as f32
+                };
+                if !block_move_is_noop(&self.drag_rows, gap) {
+                    let sp = ui.spacing().item_spacing.y;
+                    let y = r0.top() + (g - first_row as f32) * (ROW_H + sp) - sp * 0.5;
+                    let accent = pal::accent(ui.visuals().dark_mode);
                     ui.painter().line_segment(
-                        [egui::Pos2::new(rx0, ry), egui::Pos2::new(rx1, ry)],
-                        egui::Stroke::new(2.0, pal::accent(ui.visuals().dark_mode)),
+                        [egui::pos2(r0.left(), y), egui::pos2(r0.right(), y)],
+                        egui::Stroke::new(2.0, accent),
                     );
+                    ui.painter().circle_filled(egui::pos2(r0.left() + 3.0, y), 3.0, accent);
                 }
             }
         });
 
         // ── Apply drag start ─────────────────────────────────────────
-        if let Some(i) = drag_started_at {
+        if let Some((i, rect)) = drag_started_at {
+            // A selected row carries the whole selection; any other row
+            // goes alone (and the stale selection is dropped).
+            let mut rows: Vec<usize> = if self.selected.contains(&i) {
+                self.selected.iter().copied().filter(|&r| r < n).collect()
+            } else {
+                self.selected.clear();
+                vec![i]
+            };
+            rows.sort_unstable();
+            let grab_y = ctx.input(|inp| inp.pointer.press_origin()).or(pointer_pos)
+                .map_or(ROW_H * 0.5, |p| (p.y - rect.top()).clamp(0.0, ROW_H));
             self.drag_src = Some(i);
-            self.selected.clear();
+            self.drag_rows = rows;
+            self.drag_over_row = Some(i);
+            self.drag_grab = Some((rect, grab_y));
+            // Start the line where this drag begins, not where the last one ended.
+            let _ = ctx.animate_value_with_time(egui::Id::new("pl_drop_line"), i as f32, 0.0);
         }
-        if dragging {
+        // No pointer (it left the window): keep the last gap rather than
+        // jumping to the end of the list.
+        if dragging && pointer_pos.is_some() {
             self.drag_over_row = Some(new_drop_row);
+        }
+
+        // ── The lifted row ───────────────────────────────────────────
+        // A slightly larger copy of the grabbed row with a soft shadow,
+        // following the pointer up and down.
+        if dragging && !pointer_released
+            && let (Some((rect, grab_y)), Some(pp), Some(src)) = (self.drag_grab, pointer_pos, self.drag_src)
+            && src < n
+        {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let dark = ui.visuals().dark_mode;
+            let ghost = egui::Rect::from_min_size(egui::pos2(rect.left(), pp.y - grab_y), rect.size()).expand(2.0);
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("pl_drag_ghost")));
+            for k in 1..=4 {
+                let k = k as f32;
+                painter.rect_filled(ghost.translate(Vec2::new(0.0, 1.0 + k)).expand(k * 1.5), 4.0 + k,
+                    Color32::from_black_alpha(if dark { 30 } else { 14 }));
+            }
+            painter.rect_filled(ghost, 4.0, pal::row_selected(dark));
+            painter.rect_stroke(ghost, 4.0, egui::Stroke::new(1.0, pal::accent(dark)), egui::StrokeKind::Inside);
+            let mut label = self.playlist[src].display_title().to_string();
+            if self.drag_rows.len() > 1 {
+                label = format!("{label}   +{} more", self.drag_rows.len() - 1);
+            }
+            painter.with_clip_rect(ghost.shrink(4.0)).text(
+                egui::pos2(ghost.left() + 14.0, ghost.center().y), egui::Align2::LEFT_CENTER,
+                &label, name_font(&label, 13.0), pal::text_strong(dark));
         }
 
         // ── Finalize drag on release ──────────────────────────────────
         if dragging && pointer_released {
-            let src = self.drag_src.take().unwrap_or(0);
-            let dst = self.drag_over_row.take().unwrap_or(n);
-            if src != dst && src + 1 != dst && dst <= n {
-                let track = self.playlist.remove(src);
-                let insert_at = if dst > src { dst - 1 } else { dst };
-                self.playlist.insert(insert_at, track);
-                self.current_index = self.current_index.map(|ci| {
-                    if ci == src              { insert_at }
-                    else if src < ci && ci < dst { ci - 1 }
-                    else if dst <= ci && ci < src { ci + 1 }
-                    else                      { ci }
-                });
+            let src = self.drag_src.take();
+            let gap = self.drag_over_row.take().unwrap_or(n);
+            let rows = std::mem::take(&mut self.drag_rows);
+            self.drag_grab = None;
+            if !block_move_is_noop(&rows, gap) && rows.iter().all(|&r| r < n) && gap <= n {
+                self.snapshot(if rows.len() == 1 { "moving a song".to_string() } else { format!("moving {} songs", rows.len()) });
+                let (order, cur) = move_block(n, &rows, gap, self.current_index);
+                let queued = self.queued_successor();
+                let mut old: Vec<Option<Track>> = std::mem::take(&mut self.playlist).into_iter().map(Some).collect();
+                self.playlist = order.iter().filter_map(|&k| old[k].take()).collect();
+                // The playing song keeps playing; only its row number changes.
+                self.current_index = cur;
+                // Songs dragged as a selection stay selected at their new rows.
+                let keep = src.is_some_and(|s| self.selected.contains(&s));
+                self.selected.clear();
+                if keep {
+                    self.selected.extend(order.iter().enumerate()
+                        .filter(|(_, o)| rows.binary_search(*o).is_ok()).map(|(k, _)| k));
+                }
+                self.last_clicked = None;
+                self.art_hover = None;
+                self.sort_key = None;
+                // The armed gapless successor is an index into the old order:
+                // rebind it, and flush only if a different song now follows.
+                self.requeue_gapless(queued);
             }
         }
 
@@ -9491,12 +11542,161 @@ impl MoosikApp {
                 self.last_clicked = Some(i);
             }
         }
+        if let Some((i, act, rect)) = row_menu
+            && i < self.playlist.len()
+        {
+            match act {
+                RowMenu::Next => self.move_next(i),
+                RowMenu::Remove => {
+                    let rows: Vec<usize> = if self.selected.contains(&i) { self.selected.iter().copied().collect() } else { vec![i] };
+                    if rows.len() == 1 {
+                        let name = self.playlist[i].display_title().to_string();
+                        self.tumble(rect, name);
+                    }
+                    self.remove_rows(rows);
+                }
+                RowMenu::Album => {
+                    let p = self.playlist[i].path.clone();
+                    self.go_to_album_of(&p);
+                }
+                RowMenu::Artist => {
+                    let a = self.playlist[i].artist.clone();
+                    self.go_to_artist(a);
+                }
+                RowMenu::Folder => show_in_folder(&self.playlist[i].path),
+                RowMenu::Upsample => self.shell.upsample = Some(upsample::ui::Dialog::new(self.playlist[i].path.clone())),
+                RowMenu::Similar => {
+                    let t = &self.playlist[i];
+                    let seed = library::Song { path: t.path.clone(), size: 0, mtime: 0, title: t.title.clone(), artist: t.artist.clone(),
+                        album: t.album.clone(), album_artist: None, year: t.year, genre: t.genre.clone(), track: None, seconds: None, added: 0 };
+                    let p = seed.path.clone();
+                    self.play_similar(&p, Some(seed));
+                }
+                RowMenu::Add => {}
+            }
+        }
+    }
+
+    /// How loud a sleep timer leaves the music now: 1 until its last half
+    /// minute (the last 10 s of the track for end-of-track), then down to 0,
+    /// squared so the ear hears an even fade.
+    fn sleep_fade(&self) -> f32 {
+        if self.play_state != PlayState::Playing {
+            return 1.0;
+        }
+        let left = match self.sleep_deadline {
+            Some(dl) => dl.saturating_duration_since(Instant::now()).as_secs_f32() / 30.0,
+            None if self.sleep_end_of_track => self.current_duration()
+                .map_or(1.0, |d| d.saturating_sub(self.elapsed()).as_secs_f32() / 10.0),
+            None => 1.0,
+        };
+        left.clamp(0.0, 1.0).powi(2)
+    }
+
+    /// Keep the queue as it is, for Undo.
+    fn snapshot(&mut self, what: impl Into<String>) {
+        self.undo = Some((self.playlist.clone(), what.into(), self.current_index));
+    }
+
+    /// Put the queue back as it was before the last Clear All or removal.
+    /// What is playing now keeps playing, at its place in the old queue.
+    pub(crate) fn undo_queue(&mut self) {
+        let Some((old, what, was_current)) = self.undo.take() else { return };
+        let playing = self.current_index.filter(|_| self.play_state != PlayState::Stopped)
+            .and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
+        let queued = self.queued_successor();
+        self.playlist = old;
+        self.current_index = restored_current(&self.playlist, |t| t.path.as_path(),was_current, playing.as_deref());
+        self.selected.clear();
+        self.last_clicked = None;
+        self.sort_key = None;
+        self.requeue_gapless(queued);
+        self.set_transient(format!("Undone: {what}"));
+    }
+
+    /// The file an armed gapless hand-off has queued to play next.
+    fn queued_successor(&self) -> Option<PathBuf> {
+        self.gapless_next.and_then(|k| self.playlist.get(k)).map(|t| t.path.clone())
+    }
+
+    /// The queue was reordered around the playing song. When the same file
+    /// still plays next, the armed hand-off only gets its new row; only a
+    /// real change of successor flushes it (which, near the end of a track,
+    /// re-seeks the playing one).
+    fn requeue_gapless(&mut self, queued: Option<PathBuf>) {
+        let next = self.upcoming_index()
+            .filter(|&k| queued.as_deref() == Some(self.playlist[k].path.as_path()));
+        match next {
+            Some(k) if self.gapless_next.is_some() => {
+                self.gapless_next = Some(k);
+                self.gapless_tried = self.current_index;
+            }
+            _ => self.flush_gapless(),
+        }
+    }
+
+    /// Queue row `i` to play right after the current song.
+    fn move_next(&mut self, i: usize) {
+        let Some(c) = self.current_index else { return };
+        if i == c || i >= self.playlist.len() {
+            return;
+        }
+        let t = self.playlist.remove(i);
+        let c = if i < c { c - 1 } else { c };
+        self.current_index = Some(c);
+        self.playlist.insert(c + 1, t);
+        self.selected.clear();
+        self.last_clicked = None;
+        self.sort_key = None;
+        self.flush_gapless();
+    }
+
+    /// Songs to play right after the current one (at the end with nothing playing).
+    pub(crate) fn queue_next(&mut self, tracks: Vec<Track>) {
+        let at = self.current_index.map_or(self.playlist.len(), |c| c + 1);
+        for (k, t) in tracks.into_iter().enumerate() {
+            self.playlist.insert(at + k, t);
+        }
+        self.selected.clear();
+        self.last_clicked = None;
+        self.sort_key = None;
+        self.flush_gapless();
+    }
+
+    /// Take rows out of the queue; the playing song stays.
+    fn remove_rows(&mut self, mut rows: Vec<usize>) {
+        rows.sort_unstable();
+        rows.dedup();
+        rows.retain(|&r| Some(r) != self.current_index && r < self.playlist.len());
+        if rows.is_empty() {
+            return;
+        }
+        self.snapshot(if rows.len() == 1 { "removing a song".to_string() } else { format!("removing {} songs", rows.len()) });
+        retain_sorted_playlist_rows(&mut self.playlist, &rows);
+        if let Some(c) = self.current_index {
+            self.current_index = Some(c - rows.iter().filter(|&&r| r < c).count());
+        }
+        self.selected.clear();
+        self.last_clicked = None;
+        self.flush_gapless();
     }
 }
 
 // ---------------------------------------------------------------------------
 // Playlist persistence
 // ---------------------------------------------------------------------------
+
+/// The upsampling Settings → Output asks for, if any.
+fn upsample_choice(a: &Appearance) -> Option<(upsample::Keep, upsample::Phase)> {
+    let keep = match a.upsample_mode {
+        1 => upsample::Keep::Stopband,
+        2 => upsample::Keep::Originals,
+        3 => upsample::Keep::Apodizing,
+        _ => return None,
+    };
+    let phase = if a.upsample_min_phase && keep == upsample::Keep::Stopband { upsample::Phase::Minimum } else { upsample::Phase::Linear };
+    Some((keep, phase))
+}
 
 fn moosik_dir() -> PathBuf {
     // A test build: the private test profile root (see `spectrum::test_profile`).
@@ -9516,6 +11716,172 @@ struct SavedPlaylist {
     paths: Vec<PathBuf>,
 }
 
+/// Remove rows `ascending` (sorted, distinct, in range) in one pass: a
+/// `drain` for a run, a `retain` otherwise. Removing one at a time moved the
+/// tail each time (1.58 s for the first half of 20 000 songs; now 6 ms).
+fn retain_sorted_playlist_rows<T>(items: &mut Vec<T>, ascending: &[usize]) {
+    let (Some(&start), Some(&end)) = (ascending.first(), ascending.last()) else { return };
+    if end - start == ascending.len() - 1 {
+        items.drain(start..=end);
+        return;
+    }
+    let mut rows = ascending.iter().copied().peekable();
+    let mut original = 0;
+    items.retain(|_| {
+        let remove = rows.next_if_eq(&original).is_some();
+        original += 1;
+        !remove
+    });
+}
+
+/// Move `rows` (sorted, no repeats, each below `len`) as one block into gap
+/// `to_gap` (0 = before the first row, `len` = after the last), keeping
+/// their order; rows that were apart close up into one block. Gives the new
+/// order (new position -> old row) and the new row of `current`.
+fn move_block(len: usize, rows: &[usize], to_gap: usize, current: Option<usize>) -> (Vec<usize>, Option<usize>) {
+    let to_gap = to_gap.min(len);
+    let moving = |r: &usize| rows.binary_search(r).is_ok();
+    let mut order: Vec<usize> = (0..to_gap).filter(|r| !moving(r)).collect();
+    order.extend_from_slice(rows);
+    order.extend((to_gap..len).filter(|r| !moving(r)));
+    let current = current.and_then(|c| order.iter().position(|&o| o == c));
+    (order, current)
+}
+
+/// The row of the playing file in a queue put back by Undo: the row it had
+/// when the queue was kept, if that row still holds it (a file queued twice
+/// comes back to its own copy), else its first row.
+fn restored_current<T>(queue: &[T], path_of: impl Fn(&T) -> &Path, was: Option<usize>, playing: Option<&Path>) -> Option<usize> {
+    let playing = playing?;
+    was.filter(|&w| queue.get(w).is_some_and(|t| path_of(t) == playing))
+        .or_else(|| queue.iter().position(|t| path_of(t) == playing))
+}
+
+/// True when dropping `rows` into `gap` would change nothing: one unbroken
+/// block dropped on its own top or bottom edge, or inside itself.
+fn block_move_is_noop(rows: &[usize], gap: usize) -> bool {
+    match (rows.first(), rows.last()) {
+        (Some(&a), Some(&b)) => b - a + 1 == rows.len() && (a..=b + 1).contains(&gap),
+        _ => true,
+    }
+}
+
+/// A shuffled order of `0..artists.len()`, `first` (if any) leading. Same
+/// artists are kept apart: the next song is the first in random order whose
+/// artist differs from the last, unless one artist has so many left that it
+/// must go now for the rest to stay apart.
+fn seeded_shuffle_indices(len: usize, first: Option<usize>, mut seed: u64) -> Vec<usize> {
+    let mut rest: Vec<usize> = (0..len).filter(|&i| Some(i) != first).collect();
+    for i in (1..rest.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        rest.swap(i, (seed % (i as u64 + 1)) as usize);
+    }
+    rest
+}
+
+fn shuffle_artist_ids(artists: &[String]) -> (Vec<usize>, usize) {
+    let mut ids = HashMap::new();
+    let tracks = artists.iter().map(|s| {
+        let next = ids.len();
+        *ids.entry(s.as_str()).or_insert(next)
+    }).collect();
+    (tracks, ids.len())
+}
+
+// Linear-time artist separation after the seeded shuffle. While no artist is a strict majority, defer only a prefix
+// of consecutive tracks by the last artist. Its tracks stay before the tail.
+// Once artist M has a strict majority, the baseline alternates M and non-M
+// in their original order, then drains M. This holds even if last == M.
+fn spread_shuffle(artists: &[String], first: Option<usize>, seed: u64) -> Vec<usize> {
+    let shuffled = seeded_shuffle_indices(artists.len(), first, seed);
+    let (id, artist_count) = shuffle_artist_ids(artists);
+    let mut count = vec![0usize; artist_count];
+    // Level j XORs (artist ID + 1) for all artists with at least j remaining.
+    // At level floor(remaining/2)+1 there is at most one. Zero means none.
+    let mut levels = vec![0usize; shuffled.len() + 1];
+    for &t in &shuffled {
+        let a = id[t];
+        count[a] += 1;
+        levels[count[a]] ^= a + 1;
+    }
+    let n = shuffled.len();
+    let mut tail = shuffled.into_iter().peekable();
+    let mut prefix = VecDeque::<usize>::new();
+    let mut out = Vec::with_capacity(artists.len());
+    out.extend(first);
+    for remaining in (1..=n).rev() {
+        let last = out.last().map(|&t| id[t]);
+        let singleton = levels[remaining / 2 + 1];
+        if singleton != 0 {
+            let major = singleton - 1;
+            let (yes, no): (Vec<_>, Vec<_>) = prefix.into_iter().chain(tail).partition(|&t| id[t] == major);
+            let mut yes = yes.into_iter();
+            let mut no = no.into_iter();
+            if last == Some(major) {
+                out.extend(no.next());
+            }
+            for other in no {
+                out.push(yes.next().unwrap());
+                out.push(other);
+            }
+            out.extend(yes);
+            break;
+        }
+        let track = if prefix.front().is_some_and(|&t| Some(id[t]) != last) {
+            prefix.pop_front().unwrap()
+        } else {
+            while tail.peek().is_some_and(|&t| Some(id[t]) == last) {
+                prefix.push_back(tail.next().unwrap());
+            }
+            // There is at least one non-last artist while no strict majority exists.
+            tail.next().unwrap()
+        };
+        let a = id[track];
+        levels[count[a]] ^= a + 1;
+        count[a] -= 1;
+        out.push(track);
+    }
+    out
+}
+
+/// What a song row's right-click menu asked for.
+#[derive(Clone, Copy)]
+enum RowMenu { Next, Add, Remove, Album, Artist, Folder, Similar, Upsample }
+
+/// Open the file's folder in Explorer with the file selected.
+fn show_in_folder(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
+/// The audio files under a folder, sorted.
+fn audio_files_under(root: PathBuf) -> Vec<PathBuf> {
+    let mut stack = vec![root];
+    let mut found = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if audio_formats::is_importable(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 fn save_last_playlist(tracks: &[Track]) {
     let dir = moosik_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -9523,6 +11889,16 @@ fn save_last_playlist(tracks: &[Track]) {
     if let Ok(json) = serde_json::to_string(&paths) {
         let _ = std::fs::write(dir.join("last_playlist.json"), json);
     }
+}
+
+fn save_pickup(at: Option<(usize, PathBuf, f32)>) {
+    if let Ok(json) = serde_json::to_string(&at) {
+        let _ = std::fs::write(moosik_dir().join("pickup.json"), json);
+    }
+}
+
+fn load_pickup() -> Option<(usize, PathBuf, f32)> {
+    std::fs::read_to_string(moosik_dir().join("pickup.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).flatten()
 }
 
 fn load_last_playlist() -> Vec<PathBuf> {
@@ -9640,11 +12016,36 @@ fn compare_section(ui: &mut egui::Ui, modern: bool, st: &mut measure::State, t: 
     let pts: Vec<egui::Pos2> = c.diff.iter().map(|&(f, d)| egui::Pos2::new(x(f), y(d))).collect();
     p.add(egui::Shape::line(pts, egui::Stroke::new(1.5, pal::accent(dark))));
     ui.add_space(4.0);
+    // Match EQ: an EQ that moves this song's tone toward the other's.
+    let (pre, bands) = spectrum::match_eq::fit(&c.diff);
+    let can = !bands.is_empty();
+    if ui.add_enabled(can, egui::Button::new("Match EQ"))
+        .on_hover_text(if can {
+            format!("Make this song sound like {other}: {} bands fitted to the difference above (at most ±{:.0} dB a band, preamp {pre:.1} dB), \
+                switched on and kept as a preset", bands.len(), spectrum::match_eq::LIMIT_DB)
+        } else {
+            "The two already have the same tone".to_string()
+        })
+        .clicked()
+    {
+        let stem = c.b.file_stem().and_then(|n| n.to_str()).unwrap_or("the other master");
+        st.match_eq = Some((format!("Match · {stem}"), pre, bands));
+    }
+    ui.add_space(4.0);
     abx_section(ui, st, &c)
 }
 
 /// Info → Compare → Blind test: ABX between the track and the other master.
 fn abx_section(ui: &mut egui::Ui, st: &mut measure::State, c: &measure::Comparison) -> bool {
+    abx_run(ui, st, (&c.a, &c.b), ["A (this track)", "B (the other)"], "Blind test (ABX)…",
+        "Play A, B and an unknown X, levels matched, and say which X is. Enough right answers in a row show you really hear a difference.",
+        || measure::Job::abx(c.a.clone(), c.b.clone()))
+}
+
+/// A blind test between `ids` (what A and B are; a change of either ends a
+/// test under way), started by `start`. Returns whether one started now.
+pub(crate) fn abx_run(ui: &mut egui::Ui, st: &mut measure::State, ids: (&std::path::Path, &std::path::Path), labels: [&str; 2],
+    button: &str, tip: &str, start: impl FnOnce() -> measure::Job<(abx::Clip, abx::Clip)>) -> bool {
     use std::sync::atomic::Ordering;
     let dark = ui.visuals().dark_mode;
     let mut started = false;
@@ -9652,7 +12053,7 @@ fn abx_section(ui: &mut egui::Ui, st: &mut measure::State, c: &measure::Comparis
         && let Some(r) = j.poll()
     {
         st.abx_loading = None;
-        match r.and_then(|(ca, cb)| abx::Session::start(c.a.clone(), c.b.clone(), ca, cb)) {
+        match r.and_then(|(ca, cb)| abx::Session::start(ids.0.to_path_buf(), ids.1.to_path_buf(), ca, cb)) {
             Ok(s) => {
                 st.abx = Some(s);
                 st.abx_error = None;
@@ -9661,18 +12062,15 @@ fn abx_section(ui: &mut egui::Ui, st: &mut measure::State, c: &measure::Comparis
             Err(e) => st.abx_error = Some(e),
         }
     }
-    if st.abx.as_ref().is_some_and(|s| s.a != c.a || s.b != c.b) {
+    if st.abx.as_ref().is_some_and(|s| s.a != ids.0 || s.b != ids.1) {
         st.abx = None;
     }
     let Some(s) = st.abx.as_mut() else {
         if st.abx_loading.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             ui.label(egui::RichText::new("Loading both for a blind test…").size(11.5).color(pal::text_dim(dark)));
-        } else if ui.button("Blind test (ABX)…")
-            .on_hover_text("Play A, B and an unknown X, levels matched, and say which X is. Enough right answers in a row show you really hear a difference.")
-            .clicked()
-        {
-            st.abx_loading = Some(measure::Job::abx(c.a.clone(), c.b.clone()));
+        } else if ui.button(button).on_hover_text(tip).clicked() {
+            st.abx_loading = Some(start());
         }
         if let Some(e) = &st.abx_error {
             ui.label(egui::RichText::new(format!("Cannot run the test: {e}")).size(11.5).color(pal::warn(dark)));
@@ -9689,7 +12087,7 @@ fn abx_section(ui: &mut egui::Ui, st: &mut measure::State, c: &measure::Comparis
     let side = s.shared.side();
     let playing = s.shared.playing.load(Ordering::Relaxed);
     ui.horizontal(|ui| {
-        for (sd, label) in [(abx::Side::A, "A (this track)"), (abx::Side::B, "B (the other)"), (abx::Side::X, "X")] {
+        for (sd, label) in [(abx::Side::A, labels[0]), (abx::Side::B, labels[1]), (abx::Side::X, "X")] {
             if ui.selectable_label(playing && side == sd, label).clicked() {
                 s.shared.set_side(sd);
                 s.shared.playing.store(true, Ordering::Relaxed);
@@ -10036,9 +12434,52 @@ fn show_track_info(ui: &mut egui::Ui, modern: bool, t: &Track, stat: Option<Play
     }
 }
 
+#[cfg(test)]
+pub(crate) fn v163r2_piece3_legacy() -> bool {
+    v163r2_piece3_flag::FLAG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_v163r2_piece3_legacy(legacy: bool) {
+    // Share the same atomic via a helper module so both read & write hit one static:
+    v163r2_piece3_flag::FLAG.store(legacy, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod v163r2_piece3_flag {
+    pub static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+}
+
 impl eframe::App for MoosikApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         frame_log::root_pass();
+        // The clock toasts pushed this frame are stamped with.
+        self.last_time = ctx.input(|i| i.time);
+        if let Some(e) = self.engine.as_mut().filter(|e| e.sink_volume_held) {
+            e.push_sink_volume();
+            // Paused: nothing plays the old boost, and resuming redraws anyway.
+            if e.sink_volume_held && e.sink.as_ref().is_some_and(|s| !s.is_paused()) {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
+        if let Some((i, at)) = self.pickup {
+            if self.current_index != Some(i) {
+                self.pickup = None;
+            } else if self.play_state == PlayState::Playing {
+                self.pickup = None;
+                self.seek_to(at);
+                self.welcome_back();
+            }
+        }
+        if let Some((song, t)) = self.scrobble.tick(self.play_state == PlayState::Playing) {
+            wrapped::log(&moosik_dir(), &wrapped::Listen { t, at: wrapped::local_now(), artist: song.artist, title: song.title,
+                album: song.album, secs: song.seconds.unwrap_or(0.0) });
+        }
+        // Files, folders and playlists dropped on the window join the queue.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        for p in dropped {
+            self.enqueue(p);
+        }
         // --- Frame limiter ---------------------------------------------------
         // eframe + an immediate child viewport (the spectrum window) free-run
         // the repaint loop: the child requests a repaint every frame, which
@@ -10092,6 +12533,21 @@ impl eframe::App for MoosikApp {
             self.status.refresh(&live, playing, || rendered);
         }
 
+        #[cfg(test)]
+        let piece3_legacy = v163r2_piece3_legacy();
+        #[cfg(not(test))]
+        let piece3_legacy = false;
+        let detached_child_open = (!self.appearance.visual.modern && self.spectrum_window.open)
+            || self.info_open
+            || self.lyrics_window.is_open()
+            || self.tag_window.open;
+        let root_minimized_alone = !piece3_legacy
+            && !detached_child_open
+            && ctx.input(|i| {
+                i.viewport().minimized == Some(true)
+                    && !i.raw.viewports.iter().any(|(id, vp)| *id != egui::ViewportId::ROOT && vp.minimized != Some(true))
+            });
+
         let spectrum_open = self.spectrum_window.open;
         let seeking = self.engine.as_ref().is_some_and(|e| e.is_seeking());
         let animating = self.play_state == PlayState::Playing
@@ -10101,19 +12557,46 @@ impl eframe::App for MoosikApp {
             // or a request made while paused would never begin.
             || self.spectrum_window.analyzer.analysis_active();
         // Drive frames while anything is animating (incl. a pending background
-        // seek), or just to cap the spin of an open (but idle) spectrum viewport.
-        // A shell transition in flight (as of the last pass) runs at the
-        // monitor's rate. Uncapped, it ran at ~1800 fps while paused: no
-        // vsync, so the frames reached the screen unevenly.
+        // seek), or to cap an open detached Classic spectrum viewport, or while
+        // an idle embedded spectrum still has background completions in flight.
         let shell_anim = self.appearance.visual.modern && self.shell.animating;
-        let want_frames = animating || spectrum_open || shell_anim;
-        if want_frames {
-            let target_fps = match (spectrum_open, animating) {
-                (true, true)  => self.spectrum_window.max_fps.max(1.0), // live spectrum
-                (true, false) => 30.0,  // open but static — just cap the spin
-                (false, _)    => 60.0,  // main-window seek bar / progress
-            };
-            let target_fps = if shell_anim { target_fps.max(self.refresh_hz) } else { target_fps };
+        // A toy moving with the music asks for frames like a tween does, but
+        // at the playing rate.
+        let shell_ambient = self.appearance.visual.modern && self.shell.ambient;
+        let spectrum_spin = if piece3_legacy {
+            spectrum_open
+        } else {
+            (spectrum_open && !self.appearance.visual.modern)
+                || (spectrum_open && self.spectrum_window.has_pending_idle_work())
+        };
+        let want_frames = !root_minimized_alone && (animating || spectrum_spin || shell_anim || shell_ambient);
+        let plan = want_frames.then(|| {
+            let pos = self.elapsed().as_secs_f64();
+            repaint_plan(&RepaintState {
+                playing: self.play_state == PlayState::Playing,
+                busy: seeking || self.spectrum_window.analyzer.analysis_active(),
+                spectrum_open,
+                // Music-driven motion runs at the screen's rate only while the
+                // music plays; paused, a spinning spectrum keeps its own pace.
+                tween: shell_anim || (self.play_state == PlayState::Playing && self.shell_match_refresh()
+                    && (shell_ambient || self.shell_moves_with_music())),
+                // A detached window (Info, Lyrics, Tags) may move too.
+                ambient: shell_ambient || self.shell_moves_with_music() || detached_child_open,
+                max_fps: self.spectrum_window.max_fps,
+                refresh_hz: self.refresh_hz,
+                pos,
+                total: self.current_duration().map(|d| d.as_secs_f64()),
+                rate: self.practice_setting().tempo as f64,
+                bar_px: self.seek_px,
+                lyrics_due: self.shell_lyrics_due(),
+            })
+        });
+        if let Some(Plan::After(d)) = plan {
+            // Nothing moves but the seek bar and the clock: one wake-up when
+            // either would change, instead of a frame every 60th of a second.
+            self.last_frame = None;
+            ctx.request_repaint_after(d);
+        } else if let Some(Plan::Paced(target_fps)) = plan {
             // The screen the window is on now: it may have been dragged to
             // another one, or the rate changed in Windows' settings.
             if self.refresh_checked.is_none_or(|t| t.elapsed().as_secs_f32() > 1.0) {
@@ -10127,7 +12610,8 @@ impl eframe::App for MoosikApp {
                 }
             }
             if let Some(last) = self.last_frame {
-                pace_frame(last, target_fps, self.refresh_hz);
+                let swap_wait = self.update_end.map_or(Duration::ZERO, |t| t.elapsed());
+                pace_frame(last, swap_wait, target_fps, self.refresh_hz);
             }
             self.last_frame = Some(Instant::now());
             // Keep the loop running at our paced rate. We've already slept, so
@@ -10221,10 +12705,21 @@ impl eframe::App for MoosikApp {
         }
 
         // --- collect finished bit-perfect device scan ---
-        if let Some(ref rx) = self.bp_scan_rx
-            && let Ok(devices) = rx.try_recv() {
-            self.bp_devices = Some(devices);
-            self.bp_scan_rx = None;
+        if let Some(ref rx) = self.bp_scan_rx {
+            match rx.try_recv() {
+                Ok(devices) => {
+                    self.bp_devices = Some(devices);
+                    self.bp_scan_rx = None;
+                    self.sync_up_rates();
+                }
+                // The scan never started or died: an empty list (Rescan
+                // tries again), not "Scanning…" for ever.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.bp_devices = Some(Vec::new());
+                    self.bp_scan_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
 
         // The EQ is edited in the spectrum window, which has no way to call
@@ -10452,10 +12947,38 @@ impl eframe::App for MoosikApp {
             }
         }
 
-        // sync volume to engine on startup
+        // The engine follows the volume, faded toward a sleep timer's end:
+        // the user's setting itself never moves, so the next Play is at full
+        // volume. A locked (bit-perfect) volume cannot fade and just pauses.
+        let fade = self.sleep_fade();
+        if fade < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        let want = self.volume * fade;
         if let Some(ref mut engine) = self.engine
-            && (engine.volume - self.volume).abs() > 0.001 {
-            engine.set_volume(self.volume);
+            && (engine.volume - want).abs() > 0.001 {
+            engine.set_volume(want);
+        }
+
+        if root_minimized_alone {
+            let elapsed_secs = self.elapsed().as_secs_f64();
+            self.spectrum_window.bit_perfect =
+                self.engine.as_ref().map(|e| e.on_bp_stream()).unwrap_or(self.bit_perfect);
+            self.spectrum_window.palette_kind = self.appearance.spectrum_palette;
+            self.spectrum_window.palette_accent = self.track_accent;
+            self.shell_prepare_spectrum();
+            self.spectrum_window.tick(elapsed_secs, false);
+            if self.appearance.visual.modern {
+                self.shell_tick_minimized(ctx);
+            }
+            self.sync_media_os();
+            self.update_replay_gain();
+            self.persist_player_prefs_if_changed();
+            self.persist_appearance_if_dirty(ctx);
+            if animating || self.spectrum_window.has_pending_idle_work() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            return;
         }
 
         // Repaint pacing is handled by the frame limiter at the top of update().
@@ -10496,6 +13019,29 @@ impl eframe::App for MoosikApp {
         {
             self.seek_to(Duration::from_secs_f64(t.max(0.0)));
         }
+        // A box of the whole-track view to hear: the song pauses for it.
+        if let Some(r) = self.spectrum_window.take_audition_request()
+            && let Some(path) = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone())
+        {
+            if self.play_state == PlayState::Playing {
+                self.toggle_play_pause();
+            }
+            self.audition = Some(audition::Player::start(path, r));
+        }
+        if let Some(a) = &mut self.audition {
+            let shared = self.engine.as_ref().and_then(|e| e.rodio_out.as_ref()).map(|(_, h)| h);
+            if a.tick(shared, self.volume) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else {
+                if let Some(e) = a.error.take() {
+                    self.spectrum_window.whole_track.say(e);
+                }
+                self.audition = None;
+            }
+        }
+        if self.play_state == PlayState::Playing && let Some(mut a) = self.audition.take() {
+            a.stop();
+        }
         // The palette selector lives in the spectrum window; persist any change
         // it made back into the Appearance settings.
         if self.spectrum_window.palette_kind != self.appearance.spectrum_palette {
@@ -10504,6 +13050,11 @@ impl eframe::App for MoosikApp {
         }
 
         self.headphone_eq_window(ctx);
+        if let Some(d) = &mut self.shell.upsample
+            && !d.show(ctx, &moosik_dir().join("cache"))
+        {
+            self.shell.upsample = None;
+        }
 
         // --- Info window (separate OS viewport) ---
         if self.info_open
@@ -10530,6 +13081,9 @@ impl eframe::App for MoosikApp {
                     });
                 });
             });
+            if let Some((name, pre, bands)) = self.measure.match_eq.take() {
+                self.spectrum_window.apply_correction(name, pre, bands);
+            }
             if close {
                 self.info_open = false;
                 // A blind test ends with the window.
@@ -10545,6 +13099,9 @@ impl eframe::App for MoosikApp {
         // Lyrics window (own viewport, so it can live on a second screen)
         // ---------------------------------------------------------------
         if self.lyrics_window.is_open() {
+            // The raw position, not the smoothed one: the editor's Stamp
+            // saves it into lyric timings, and the shown position may run up
+            // to 50 ms ahead. The karaoke sweep may step a little at high rates.
             let pos = self.elapsed();
             let tref = self.current_index.map(|i| {
                 let t = &self.playlist[i];
@@ -10651,6 +13208,23 @@ impl eframe::App for MoosikApp {
             egui::CentralPanel::default().show(ctx, |ui| self.playlist_ui(ui));
         }
 
+        // Toasts float just above the player bar: after every panel, the
+        // space panels left (the central one does not count) ends at the
+        // bar's top in both layouts (Modern 134, Classic 110-138 and growing).
+        // The mini player has no room for them (they would cover and catch
+        // its buttons): they wait, timers stopped, until it is left.
+        if self.appearance.visual.modern && self.shell.is_mini() {
+            self.toasts.hold(ctx.input(|i| i.time));
+        } else {
+            let screen = ctx.screen_rect();
+            let mut anchor = screen;
+            anchor.max.y = ctx.available_rect().bottom().clamp(screen.top(), screen.bottom());
+            let v = &self.appearance.visual;
+            let (scale, fx) = if v.animations { (v.duration_scale, v.fx_intensity) } else { (0.0, 0.0) };
+            let style = toast::ToastStyle::from_theme(self.appearance.theme.is_dark(), self.track_accent);
+            self.toasts.show(ctx, anchor, &style, scale, fx);
+        }
+
         // Reflect final playback state of this frame to the OS controls.
         self.sync_media_os();
         // Apply ReplayGain (idempotent; catches track change, mode change,
@@ -10658,19 +13232,33 @@ impl eframe::App for MoosikApp {
         self.update_replay_gain();
         // Persist volume / loop mode if they changed this frame (throttled).
         self.persist_player_prefs_if_changed();
+        self.persist_appearance_if_dirty(ctx);
+        self.update_end = Some(Instant::now());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         save_last_playlist(&self.playlist);
+        // Mid-song, past the first seconds and short of the last: picked up next time.
+        save_pickup(self.current_index.filter(|_| self.play_state != PlayState::Stopped).and_then(|i| {
+            let at = self.elapsed().as_secs_f32();
+            let t = &self.playlist[i];
+            (at >= 5.0 && t.duration.is_none_or(|d| at < d.as_secs_f32() - 10.0)).then(|| (i, t.path.clone(), at))
+        }));
         self.spectrum_window.art_settings.save();
         // Final flush of volume / loop mode (a change inside the throttle window
         // may not have been written yet).
         save_player_prefs(&moosik_dir(), &PlayerPrefs {
             volume: self.volume, loop_mode: self.loop_mode,
         });
-        // A lyric size dragged up to the moment of closing.
+        // A lyric size dragged up to the moment of closing, and a Labs
+        // slider let go inside the last half second's throttle.
         if let Some(s) = lyrics_text_size_to_save(self.lyrics_window.text_size(), self.appearance.lyrics_text_size, true) {
             self.appearance.lyrics_text_size = s;
+            self.appearance_dirty = true;
+        }
+        // Either side's unsaved change: the Labs one, or a Modern visuals
+        // slider still held when the window closed.
+        if self.appearance_dirty || self.shell.appearance_dirty {
             save_appearance(&moosik_dir(), &self.appearance);
         }
     }
@@ -10683,3 +13271,81 @@ impl eframe::App for MoosikApp {
 #[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;
+
+/// 1.6.3: the linear shuffle (Codex) gives exactly the order the old one did.
+#[cfg(test)]
+mod shuffle_parity {
+    use super::*;
+
+    /// The shuffle as it was before 1.6.3, O(n × artists), kept as the oracle.
+    fn old_spread_shuffle(artists: &[String], first: Option<usize>, mut seed: u64) -> Vec<usize> {
+        let mut rest: Vec<usize> = (0..artists.len()).filter(|&i| Some(i) != first).collect();
+        for i in (1..rest.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            rest.swap(i, (seed % (i as u64 + 1)) as usize);
+        }
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for &i in &rest {
+            *count.entry(artists[i].as_str()).or_default() += 1;
+        }
+        let mut out: Vec<usize> = first.into_iter().collect();
+        while !rest.is_empty() {
+            let n = rest.len();
+            let last = out.last().map(|&i| artists[i].as_str());
+            let must = count.iter().find(|&(a, &c)| c * 2 > n && Some(*a) != last).map(|(a, _)| *a);
+            let k = rest.iter().position(|&i| match must {
+                Some(m) => artists[i] == m,
+                None => Some(artists[i].as_str()) != last,
+            }).unwrap_or(0);
+            let i = rest.remove(k);
+            if let Some(c) = count.get_mut(artists[i].as_str()) {
+                *c -= 1;
+            }
+            out.push(i);
+        }
+        out
+    }
+
+    #[test]
+    fn the_linear_shuffle_matches_the_old_one_order_for_order() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut cases = 0;
+        for len in 0..40usize {
+            for _ in 0..60 {
+                // Few artists, many, and one heavy: majorities come and go.
+                let kinds = 1 + (next() % 6) as usize;
+                let heavy = next() % 3 == 0;
+                let artists: Vec<String> = (0..len)
+                    .map(|_| if heavy && next() % 3 != 0 { "Ä".to_string() } else { format!("a{}", next() as usize % kinds) })
+                    .collect();
+                let first = if len > 0 && next() % 2 == 0 { Some(next() as usize % len) } else { None };
+                let seed = next() | 1;
+                assert_eq!(spread_shuffle(&artists, first, seed), old_spread_shuffle(&artists, first, seed),
+                    "artists {artists:?} first {first:?} seed {seed}");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 2400);
+    }
+
+    #[test]
+    fn rows_leave_in_one_pass_as_one_at_a_time_would() {
+        for rows in [vec![], vec![0], vec![3, 4, 5], vec![0, 2, 9], vec![1, 3, 5, 7, 8, 9]] {
+            let mut a: Vec<usize> = (0..10).collect();
+            let mut b = a.clone();
+            retain_sorted_playlist_rows(&mut a, &rows);
+            for &r in rows.iter().rev() {
+                b.remove(r);
+            }
+            assert_eq!(a, b, "{rows:?}");
+        }
+    }
+}

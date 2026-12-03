@@ -163,6 +163,56 @@ fn errors_within(word: &[char], text: &[char]) -> usize {
     prev.into_iter().min().unwrap_or(word.len())
 }
 
+enum SearchWord {
+    Exact,
+    Packed { equality: Box<[u64; 128]>, high_bit: u64 },
+    Scalar,
+}
+
+impl SearchWord {
+    fn new(word: &[char]) -> Self {
+        match word.len() {
+            1..=3 => Self::Exact,
+            4..=64 if word.iter().all(char::is_ascii) => {
+                let mut equality = Box::new([0_u64; 128]);
+                for (i, &ch) in word.iter().enumerate() {
+                    equality[ch as usize] |= 1_u64 << i;
+                }
+                Self::Packed { equality, high_bit: 1_u64 << (word.len() - 1) }
+            }
+            _ => Self::Scalar,
+        }
+    }
+    fn distance(&self, word: &[char], text: &[char]) -> usize {
+        match self {
+            // Allowed edits is zero in this arm; 1 stands for any rejection.
+            Self::Exact => usize::from(!text.windows(word.len()).any(|part| part == word)),
+            Self::Scalar => errors_within(word, text),
+            Self::Packed { equality, high_bit } => {
+                let mut plus = u64::MAX;
+                let mut minus = 0_u64;
+                let mut current = word.len();
+                let mut best = current;
+                for &ch in text {
+                    let eq = if ch.is_ascii() { equality[ch as usize] } else { 0 };
+                    let xv = eq | minus;
+                    let xh = (((eq & plus).wrapping_add(plus)) ^ plus) | eq;
+                    let ph = minus | !(xh | plus);
+                    let mh = plus & xh;
+                    if ph & high_bit != 0 { current += 1; }
+                    if mh & high_bit != 0 { current -= 1; }
+                    best = best.min(current);
+                    if best == 0 { break; }
+                    // Free starts: the DP boundary D[0, j] == 0. No +1 bit.
+                    plus = (mh << 1) | !(xv | (ph << 1));
+                    minus = (ph << 1) & xv;
+                }
+                best
+            }
+        }
+    }
+}
+
 /// Names matching `query`, best first, at most `limit`. Case, spaces and
 /// punctuation do not count ("hd650" finds "HD 650"), nor does the order of
 /// the words. Each word of the query must turn up in the name, with one
@@ -178,16 +228,17 @@ fn search(keys: &[Key], query: &str, limit: usize) -> Vec<usize> {
     if words.is_empty() {
         return Vec::new();
     }
+    let plans: Vec<_> = words.iter().map(|word| SearchWord::new(word)).collect();
     let mut hits: Vec<(usize, usize, usize)> = Vec::new();
     'names: for (i, key) in keys.iter().enumerate() {
         let mut score = 0;
-        for w in &words {
+        for (w, plan) in words.iter().zip(&plans) {
             let allowed = match w.len() {
                 0..=3 => 0,
                 4..=7 => 1,
                 _ => 2,
             };
-            let errors = errors_within(w, &key.chars);
+            let errors = plan.distance(w, &key.chars);
             if errors > allowed {
                 continue 'names;
             }
@@ -578,6 +629,32 @@ fn post(url: &str, body: &str) -> Result<String, String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// 1.6.3: the bit-parallel distance (Codex) equals the plain one.
+    #[test]
+    fn the_packed_distance_matches_the_plain_one() {
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let alphabet: Vec<char> = "abcde 0é".chars().collect();
+        for _ in 0..20_000 {
+            let wl = 1 + (next() % 12) as usize;
+            let tl = (next() % 30) as usize;
+            let mut pick = |n: usize| -> Vec<char> { (0..n).map(|_| alphabet[next() as usize % alphabet.len()]).collect() };
+            let (w, t) = (pick(wl), pick(tl));
+            let plain = super::errors_within(&w, &t);
+            let fast = super::SearchWord::new(&w).distance(&w, &t);
+            if wl <= 3 {
+                assert_eq!(fast == 0, plain == 0, "{w:?} in {t:?}");
+            } else {
+                assert_eq!(fast, plain, "{w:?} in {t:?}");
+            }
+        }
+    }
+
     use super::*;
 
     /// Tests that set `FAKE` take turns.

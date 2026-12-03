@@ -36,6 +36,8 @@ where
         current: Box::new(Empty::<S>::new()) as Box<_>,
         signal_after_end: None,
         input: input.clone(),
+        cut: std::sync::atomic::AtomicBool::new(false),
+        watched: std::sync::atomic::AtomicBool::new(false),
     };
 
     (input, output)
@@ -114,6 +116,15 @@ pub struct SourcesQueueOutput<S> {
 
     // The next sounds.
     input: Arc<SourcesQueueInput<S>>,
+
+    // Moosik: at a change of format, None is given until the format is
+    // next asked for (a converter reading on would otherwise take the new
+    // sound's samples in the old format).
+    cut: std::sync::atomic::AtomicBool,
+
+    // Moosik: set once the format is first asked for. A reader that never
+    // asks (iterating the queue directly) gets no cut, as upstream.
+    watched: std::sync::atomic::AtomicBool,
 }
 
 const THRESHOLD: usize = 512;
@@ -123,6 +134,9 @@ where
 {
     #[inline]
     fn current_frame_len(&self) -> Option<usize> {
+        // Moosik: the format is being read again: the cut is over.
+        self.cut.store(false, Ordering::Relaxed);
+        self.watched.store(true, Ordering::Relaxed);
         // This function is non-trivial because the boundary between two sounds in the queue should
         // be a frame boundary as well.
         //
@@ -197,14 +211,29 @@ where
     #[inline]
     fn next(&mut self) -> Option<S> {
         loop {
+            if self.cut.load(Ordering::Relaxed) {
+                return None;
+            }
             // Basic situation that will happen most of the time.
             if let Some(sample) = self.current.next() {
                 return Some(sample);
             }
 
             // Since `self.current` has finished, we need to pick the next sound.
-            // In order to avoid inlining this expensive operation, the code is in another function.
+            let before = (self.current.channels(), self.current.sample_rate());
             if self.go_next().is_err() {
+                return None;
+            }
+            // Moosik: a sound in another format starts here. End the frame
+            // at the boundary (None until the format is read again, which the
+            // mixer's converter takes as the end of its frame), so no sample
+            // of the new sound is read in the format of the old, and none is
+            // read before the mixer asks for it. Same format, or a reader
+            // that never asks for the format: as upstream.
+            if self.watched.load(Ordering::Relaxed)
+                && (self.current.channels(), self.current.sample_rate()) != before
+            {
+                self.cut.store(true, Ordering::Relaxed);
                 return None;
             }
         }

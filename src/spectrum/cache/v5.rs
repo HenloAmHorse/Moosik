@@ -252,13 +252,18 @@ struct BitR<'a> {
 }
 
 impl BitR<'_> {
-    #[inline]
+    #[inline(always)]
     fn read(&mut self, k: u32) -> u32 {
-        let need = (self.n < 32) as u64;
-        let word = self.src.get(self.pos..self.pos + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) as u64;
-        self.acc |= (word & need.wrapping_neg()) << (self.n & 31);
-        self.pos += 4 * need as usize;
-        self.n += 32 * need as u32;
+        if self.n < 32 {
+            let word = self
+                .src
+                .get(self.pos..self.pos + 4)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                as u64;
+            self.acc |= word << (self.n & 31);
+            self.pos += 4;
+            self.n += 32;
+        }
         let v = (self.acc & ((1 << k) - 1)) as u32;
         self.acc >>= k;
         self.n -= k;
@@ -435,18 +440,29 @@ impl Half {
     fn blend(&mut self) {
         let n = self.n;
         let lut = inv_squares();
-        self.num.fill(0.0);
-        self.den.fill(0.0);
-        for (e, p) in self.err.iter().zip(self.ps.iter()).take(self.np) {
+        let num = &mut self.num[..n];
+        let den = &mut self.den[..n];
+        {
+            let e = &self.err[0];
+            let p = &self.ps[0][..n];
             let (e0, e1, e2) = (&e[PH - 1..PH - 1 + n], &e[PH..PH + n], &e[PH + 1..PH + 1 + n]);
             for i in 0..n {
                 let wt = lut[((2 + e0[i] + 2 * e1[i] + e2[i]) as usize).min(WCAP - 1)];
-                self.num[i] += wt * p[i] as f32;
-                self.den[i] += wt;
+                num[i] = wt * p[i] as f32;
+                den[i] = wt;
             }
         }
-        for i in 0..n {
-            self.pred[i] = ((self.num[i] / self.den[i] + 0.5) as i32).clamp(0, MAX);
+        for (e, p) in self.err[1..self.np].iter().zip(self.ps[1..self.np].iter()) {
+            let p = &p[..n];
+            let (e0, e1, e2) = (&e[PH - 1..PH - 1 + n], &e[PH..PH + n], &e[PH + 1..PH + 1 + n]);
+            for i in 0..n {
+                let wt = lut[((2 + e0[i] + 2 * e1[i] + e2[i]) as usize).min(WCAP - 1)];
+                num[i] += wt * p[i] as f32;
+                den[i] += wt;
+            }
+        }
+        for ((pr, &nm), &dn) in self.pred[..n].iter_mut().zip(num.iter()).zip(den.iter()) {
+            *pr = ((nm / dn + 0.5) as i32).clamp(0, MAX);
         }
     }
 
@@ -456,7 +472,7 @@ impl Half {
         self.h.rotate_right(1);
         self.h[0][PH..PH + n].copy_from_slice(&self.cur[PH..PH + n]);
         let x = &self.cur[PH..PH + n];
-        for (e, p) in self.err.iter_mut().zip(self.ps.iter()) {
+        for (e, p) in self.err.iter_mut().zip(self.ps.iter()).take(self.np) {
             for ((o, &xv), &pv) in e[PH..PH + n].iter_mut().zip(x).zip(p) {
                 *o = (xv - pv).abs();
             }
@@ -480,8 +496,9 @@ struct Model<'a> {
 /// are tap-major, `coefs[j * n + k]`.
 fn linear(out: &mut [i32], coefs: &[i32], taps: &[(usize, usize, isize); TAPS], even: &Half, odd: &Half) {
     let n = out.len();
+    let n_taps = if even.np == NP { TAPS } else { TAPS - 3 };
     out.copy_from_slice(&coefs[TAPS * n..K * n]);
-    for (j, &(half, back, off)) in taps.iter().enumerate() {
+    for (j, &(half, back, off)) in taps.iter().enumerate().take(n_taps) {
         let h = if half % 2 == 0 { even } else { odd };
         let row = if half >= 2 { &h.rcur } else if back == 0 { &h.cur } else { &h.h[back - 1] };
         let src = &row[(PH as isize + off) as usize..][..n];
@@ -511,10 +528,22 @@ impl<'a> Model<'a> {
 
     /// The reference's rows for the row about to be coded.
     fn set_ref(&mut self, cur: &[u16], prev: Option<&[u16]>) {
-        for (half, h) in [&mut self.even, &mut self.odd].into_iter().enumerate() {
-            for k in 0..h.n {
-                h.rcur[PH + k] = cur[2 * k + half] as i32;
-                h.rprev[PH + k] = prev.map_or(0, |p| p[2 * k + half] as i32);
+        if let Some(p) = prev {
+            for (half, h) in [&mut self.even, &mut self.odd].into_iter().enumerate() {
+                let rcur = &mut h.rcur[PH..PH + h.n];
+                let rprev = &mut h.rprev[PH..PH + h.n];
+                for k in 0..h.n {
+                    rcur[k] = cur[2 * k + half] as i32;
+                    rprev[k] = p[2 * k + half] as i32;
+                }
+            }
+        } else {
+            for (half, h) in [&mut self.even, &mut self.odd].into_iter().enumerate() {
+                let rcur = &mut h.rcur[PH..PH + h.n];
+                h.rprev[PH..PH + h.n].fill(0);
+                for k in 0..h.n {
+                    rcur[k] = cur[2 * k + half] as i32;
+                }
             }
         }
     }
@@ -528,14 +557,23 @@ impl<'a> Model<'a> {
         let (e, o) = (&mut self.even, &self.odd);
         let [_, p1, p2, p3, p4, p5] = &mut e.ps;
         let (a, b, c) = (&e.h[0][PH..PH + n], &e.h[1][PH..PH + n], &e.h[2][PH..PH + n]);
-        let (rc, rp) = (&e.rcur[PH..PH + n], &e.rprev[PH..PH + n]);
         let (left, right) = (&o.h[0][PH - 1..PH - 1 + n], &o.h[0][PH..PH + n]);
-        for i in 0..n {
-            p1[i] = a[i];
-            p2[i] = (2 * a[i] - b[i]).clamp(0, MAX);
-            p3[i] = (3 * a[i] - 3 * b[i] + c[i]).clamp(0, MAX);
-            p4[i] = (left[i] + right[i] + 1) >> 1;
-            p5[i] = (rc[i] + a[i] - rp[i]).clamp(0, MAX);
+        if e.np == NP {
+            let (rc, rp) = (&e.rcur[PH..PH + n], &e.rprev[PH..PH + n]);
+            for i in 0..n {
+                p1[i] = a[i];
+                p2[i] = (2 * a[i] - b[i]).clamp(0, MAX);
+                p3[i] = (3 * a[i] - 3 * b[i] + c[i]).clamp(0, MAX);
+                p4[i] = (left[i] + right[i] + 1) >> 1;
+                p5[i] = (rc[i] + a[i] - rp[i]).clamp(0, MAX);
+            }
+        } else {
+            for i in 0..n {
+                p1[i] = a[i];
+                p2[i] = (2 * a[i] - b[i]).clamp(0, MAX);
+                p3[i] = (3 * a[i] - 3 * b[i] + c[i]).clamp(0, MAX);
+                p4[i] = (left[i] + right[i] + 1) >> 1;
+            }
         }
         e.blend();
         let (r0, r1, r2) = (&e.res[PH - 1..PH - 1 + n], &e.res[PH..PH + n], &e.res[PH + 1..PH + 1 + n]);
@@ -558,16 +596,26 @@ impl<'a> Model<'a> {
         let (e, o) = (&self.even, &mut self.odd);
         let [_, p1, p2, p3, p4, p5] = &mut o.ps;
         let (a, b) = (&o.h[0][PH..PH + n], &o.h[1][PH..PH + n]);
-        let (rc, rp) = (&o.rcur[PH..PH + n], &o.rprev[PH..PH + n]);
         let (cl, cr) = (&e.cur[PH..PH + n], &e.cur[PH + 1..PH + 1 + n]);
         let (hl, hr) = (&e.h[0][PH..PH + n], &e.h[0][PH + 1..PH + 1 + n]);
-        for i in 0..n {
-            let mid = (cl[i] + cr[i] + 1) >> 1;
-            p1[i] = mid;
-            p2[i] = (mid + a[i] - ((hl[i] + hr[i] + 1) >> 1)).clamp(0, MAX);
-            p3[i] = a[i];
-            p4[i] = (2 * a[i] - b[i]).clamp(0, MAX);
-            p5[i] = (rc[i] + a[i] - rp[i]).clamp(0, MAX);
+        if o.np == NP {
+            let (rc, rp) = (&o.rcur[PH..PH + n], &o.rprev[PH..PH + n]);
+            for i in 0..n {
+                let mid = (cl[i] + cr[i] + 1) >> 1;
+                p1[i] = mid;
+                p2[i] = (mid + a[i] - ((hl[i] + hr[i] + 1) >> 1)).clamp(0, MAX);
+                p3[i] = a[i];
+                p4[i] = (2 * a[i] - b[i]).clamp(0, MAX);
+                p5[i] = (rc[i] + a[i] - rp[i]).clamp(0, MAX);
+            }
+        } else {
+            for i in 0..n {
+                let mid = (cl[i] + cr[i] + 1) >> 1;
+                p1[i] = mid;
+                p2[i] = (mid + a[i] - ((hl[i] + hr[i] + 1) >> 1)).clamp(0, MAX);
+                p3[i] = a[i];
+                p4[i] = (2 * a[i] - b[i]).clamp(0, MAX);
+            }
         }
         o.blend();
         let (r0, r1, r2) = (&o.res[PH - 1..PH - 1 + n], &o.res[PH..PH + n], &o.res[PH + 1..PH + 1 + n]);
@@ -1472,11 +1520,13 @@ fn decode_chunk(bars: usize, reference: Option<&[u16]>, t0: usize, ce: &[i32], c
     let mut bits = BitR { acc: 0, n: 0, src: raw, pos: 0 };
     let pb = t.pb;
     let mask = (1u32 << pb) - 1;
+    let s2s = &t.s2s[..NCTX << pb];
+    let fs = &t.fs[..NCTX * NSYM];
     // A stream that ends early reads zeros; the checksum then refuses it.
     let word = |pos: usize| rans.get(2 * pos..2 * pos + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]])) as u32;
-    let mut xs = [word(0) << 16 | word(1), word(2) << 16 | word(3)];
+    let mut x0 = word(0) << 16 | word(1);
+    let mut x1 = word(2) << 16 | word(3);
     let mut pos = 4;
-    let mut sym = 0usize;
     let tt = token_table();
     for (tl, row) in out.chunks_exact_mut(bars).enumerate() {
         if let Some(r) = reference {
@@ -1486,24 +1536,67 @@ fn decode_chunk(bars: usize, reference: Option<&[u16]>, t0: usize, ce: &[i32], c
         for half in 0..2 {
             if half == 0 { m.predict_even() } else { m.predict_odd() }
             let h = if half == 0 { &mut m.even } else { &mut m.odd };
-            for k in 0..h.n {
-                let ctx = h.ctx[k] as usize;
-                let mut x = xs[sym & 1];
+            let hn = h.n;
+            let ctxs = &h.ctx[..hn];
+            let preds = &h.pred[..hn];
+            let cur = &mut h.cur[PH..PH + hn];
+            let q_out = &mut h.q[PH..PH + hn];
+            let mut k = 0usize;
+            while k + 2 <= hn {
+                let ctx0 = ctxs[k] as usize;
+                let ctx1 = ctxs[k + 1] as usize;
+                let slot0 = x0 & mask;
+                let slot1 = x1 & mask;
+                let tok0 = s2s[(ctx0 << pb) + slot0 as usize] as usize;
+                let tok1 = s2s[(ctx1 << pb) + slot1 as usize] as usize;
+                let (freq0, start0) = fs[ctx0 * NSYM + tok0];
+                let (freq1, start1) = fs[ctx1 * NSYM + tok1];
+                x0 = (freq0 as u32).wrapping_mul(x0 >> pb).wrapping_add(slot0).wrapping_sub(start0 as u32);
+                x1 = (freq1 as u32).wrapping_mul(x1 >> pb).wrapping_add(slot1).wrapping_sub(start1 as u32);
+                if x0 < RL {
+                    x0 = (x0 << 16) | word(pos);
+                    pos += 1;
+                }
+                if x1 < RL {
+                    x1 = (x1 << 16) | word(pos);
+                    pos += 1;
+                }
+                let (base0, n0) = tt[tok0];
+                let z0 = base0 | bits.read(n0);
+                let q0 = ((z0 >> 1) as i32) ^ -((z0 & 1) as i32);
+                let v0 = (preds[k] + q0).clamp(0, MAX);
+                cur[k] = v0;
+                q_out[k] = q0;
+                row[2 * k + half] = v0 as u16;
+
+                let (base1, n1) = tt[tok1];
+                let z1 = base1 | bits.read(n1);
+                let q1 = ((z1 >> 1) as i32) ^ -((z1 & 1) as i32);
+                let v1 = (preds[k + 1] + q1).clamp(0, MAX);
+                cur[k + 1] = v1;
+                q_out[k + 1] = q1;
+                row[2 * (k + 1) + half] = v1 as u16;
+                k += 2;
+            }
+            if k < hn {
+                let ctx = ctxs[k] as usize;
+                let mut x = x0;
+                x0 = x1;
                 let slot = x & mask;
-                let tok = t.s2s[(ctx << pb) + slot as usize] as usize;
-                let (freq, start) = t.fs[ctx * NSYM + tok];
+                let tok = s2s[(ctx << pb) + slot as usize] as usize;
+                let (freq, start) = fs[ctx * NSYM + tok];
                 x = (freq as u32).wrapping_mul(x >> pb).wrapping_add(slot).wrapping_sub(start as u32);
-                let need = (x < RL) as u32;
-                x = (x << (16 * need)) | (word(pos) & need.wrapping_neg());
-                pos += need as usize;
-                xs[sym & 1] = x;
-                sym += 1;
+                if x < RL {
+                    x = (x << 16) | word(pos);
+                    pos += 1;
+                }
+                x1 = x;
                 let (base, n) = tt[tok];
                 let z = base | bits.read(n);
                 let q = ((z >> 1) as i32) ^ -((z & 1) as i32);
-                let v = (h.pred[k] + q).clamp(0, MAX);
-                h.cur[PH + k] = v;
-                h.q[PH + k] = q;
+                let v = (preds[k] + q).clamp(0, MAX);
+                cur[k] = v;
+                q_out[k] = q;
                 row[2 * k + half] = v as u16;
             }
         }

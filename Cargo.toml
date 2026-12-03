@@ -1,6 +1,6 @@
 [package]
 name = "moosik"
-version = "1.6.2"
+version = "1.6.3"
 edition = "2024"
 
 [[bin]]
@@ -103,6 +103,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Console",
     # Job objects — yt-dlp runs (and what they start) end when Moosik does.
     "Win32_System_JobObjects", "Win32_Security",
+    # GetProcessMemoryInfo — the frame budget test reports memory.
+    "Win32_System_ProcessStatus",
 ] }
 # Media Foundation decodes the music videos YouTube delivers (video.rs), on
 # the graphics card through Direct3D 11 where it can. 0.58 is already in

@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 pub use audio::{load as load_mono, resample};
+pub(crate) use audio::load_shared as load_mono_shared;
 pub use cqt::SR;
 
 /// The weight files, in ensemble order.
@@ -69,27 +70,74 @@ impl Model {
         Ok(Model { nets })
     }
 
+    fn probs_from_cqt(&self, c: &[[f32; cqt::BINS]]) -> Vec<[f32; 100]> {
+        use rayon::prelude::*;
+        let t = c.len();
+        if t == 0 || self.nets.is_empty() {
+            return vec![[0f32; 100]; t];
+        }
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        let feats: Vec<Vec<f32>> = self
+            .nets
+            .iter()
+            .map(|n| n.forward_cnn(c, &mut buf_a, &mut buf_b))
+            .collect();
+        drop(buf_a);
+        drop(buf_b);
+        let n_nets = self.nets.len();
+        let lstm_outs: Vec<Vec<f32>> = (0..n_nets * 2)
+            .into_par_iter()
+            .map(|idx| {
+                let net_i = idx / 2;
+                let rev = idx % 2 == 1;
+                self.nets[net_i].forward_lstm_dir_seq(&feats[net_i], t, rev)
+            })
+            .collect();
+        drop(feats);
+        let k = 1.0 / n_nets as f32;
+        let mut sum = vec![[0f32; 100]; t];
+        sum.par_chunks_mut(32).enumerate().for_each(|(blk_i, chunk)| {
+            let base_t = blk_i * 32;
+            for (off, s) in chunk.iter_mut().enumerate() {
+                let ti = base_t + off;
+                let mut acc = [0f32; 100];
+                for net_i in 0..n_nets {
+                    let mut h = [0f32; 2 * net::HIDDEN];
+                    h[..net::HIDDEN].copy_from_slice(&lstm_outs[net_i * 2][ti * net::HIDDEN..(ti + 1) * net::HIDDEN]);
+                    h[net::HIDDEN..].copy_from_slice(&lstm_outs[net_i * 2 + 1][ti * net::HIDDEN..(ti + 1) * net::HIDDEN]);
+                    let p = self.nets[net_i].apply_fc_softmax(&h);
+                    for (a, b) in acc.iter_mut().zip(p) {
+                        *a += b;
+                    }
+                }
+                for v in acc.iter_mut() {
+                    *v *= k;
+                }
+                *s = acc;
+            }
+        });
+        sum
+    }
+
     /// Per frame (hop 512 at 22050 Hz), the heads averaged over the five networks.
     fn probs(&self, mono: &[f32]) -> Vec<[f32; 100]> {
         let c = cqt::cqt(mono, cqt::tuning(mono));
-        let mut sum = vec![[0f32; 100]; c.len()];
-        for n in &self.nets {
-            for (s, p) in sum.iter_mut().zip(n.forward(&c)) {
-                s.iter_mut().zip(p).for_each(|(a, b)| *a += b);
-            }
-        }
-        let k = 1.0 / self.nets.len() as f32;
-        sum.iter_mut().for_each(|s| s.iter_mut().for_each(|v| *v *= k));
-        sum
+        self.probs_from_cqt(&c)
+    }
+
+    fn chords_from_cqt(&self, c: &[[f32; cqt::BINS]]) -> Vec<Segment> {
+        let dt = cqt::HOP as f32 / SR as f32;
+        hmm::decode(&self.probs_from_cqt(c))
+            .into_iter()
+            .map(|(a, b, name, conf)| Segment { start: a as f32 * dt, end: b as f32 * dt, name, conf })
+            .collect()
     }
 
     /// The chords of `mono`: 22050 Hz, one channel, the whole track.
     pub fn chords(&self, mono: &[f32]) -> Vec<Segment> {
-        let dt = cqt::HOP as f32 / SR as f32;
-        hmm::decode(&self.probs(mono))
-            .into_iter()
-            .map(|(a, b, name, conf)| Segment { start: a as f32 * dt, end: b as f32 * dt, name, conf })
-            .collect()
+        let c = cqt::cqt(mono, cqt::tuning(mono));
+        self.chords_from_cqt(&c)
     }
 }
 
@@ -103,8 +151,10 @@ pub fn analyze(model: &Model, path: &Path, cache: &Path, cancel: &AtomicBool) ->
     let mut segs = match file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| from_json(&t)) {
         Some(segs) => segs,
         None => {
-            let mono = audio::load(path, cancel)?;
-            let segs = model.chords(&mono);
+            let mono = audio::load_shared(path, cancel)?;
+            let c = cqt::cqt(&mono, cqt::tuning(&mono));
+            drop(mono);
+            let segs = model.chords_from_cqt(&c);
             // Kept only if the file is still what was read, as the analysis
             // cache does (docs/CACHE.md, D2).
             if let Some(f) = &file
@@ -162,6 +212,41 @@ fn file_key(s: &SourceSnapshot) -> u64 {
     b.extend(s.mtime_ns.to_le_bytes());
     b.extend(s.sample);
     crate::spectrum::identity::fnv64(&b)
+}
+
+/// A track's key (from its chords) and tempo, from the caches alone: what
+/// the Harmony panel worked out before; nothing is analysed here (1.6.3,
+/// for the library's key and BPM).
+pub fn key_and_bpm(path: &Path, cache: &Path) -> (Option<(usize, bool)>, Option<f32>) {
+    let Ok(snap) = SourceSnapshot::of_path(path) else { return (None, None) };
+    let h = file_key(&snap);
+    let key = std::fs::read_to_string(cache.join(format!("{h:016x}.v2.json"))).ok().and_then(|t| from_json(&t)).and_then(|mut segs| {
+        overlay(&mut segs, cache, h);
+        song_key(&segs)
+    });
+    let bpm = std::fs::read_to_string(cache.join(format!("{h:016x}.beats2.json"))).ok()
+        .and_then(|t| serde_json::from_str::<(f32, serde::de::IgnoredAny, serde::de::IgnoredAny)>(&t).ok())
+        .map(|x| x.0).filter(|b| *b > 0.0);
+    (key, bpm)
+}
+
+/// The Camelot wheel's name for a key: 1–12, A for minor, B for major
+/// (C major is 8B, A minor 8A).
+pub fn camelot(root: usize, minor: bool) -> (u8, char) {
+    let major = if minor { (root + 3) % 12 } else { root % 12 };
+    (((major * 7 % 12 + 7) % 12 + 1) as u8, if minor { 'A' } else { 'B' })
+}
+
+/// Keys a DJ mixes between: the same key, its relative (same number), or a
+/// step round the wheel with the same letter.
+pub fn mixes(a: (u8, char), b: (u8, char)) -> bool {
+    let next = |n: u8| n % 12 + 1;
+    a.0 == b.0 || (a.1 == b.1 && (next(a.0) == b.0 || next(b.0) == a.0))
+}
+
+/// Tempos within 6 %, a half or double tempo counting as the same.
+pub fn tempo_near(a: f32, b: f32) -> bool {
+    [1.0f32, 2.0, 0.5].iter().any(|k| (a * k / b - 1.0).abs() <= 0.06)
 }
 
 /// Where a track's beats are kept beside its chords.
@@ -235,6 +320,38 @@ pub fn display(name: &str) -> String {
     }
 }
 
+/// The song's key from its chords, as (pitch class, minor): the key whose
+/// notes the chords spend longest in, its own tonic chord breaking a tie
+/// between a major key and its relative minor (1.6.3, for the whole-track
+/// view's key lines).
+pub fn song_key(segs: &[Segment]) -> Option<(usize, bool)> {
+    let mut best: Option<((usize, bool), f32)> = None;
+    for root in 0..12 {
+        for minor in [false, true] {
+            let steps: [usize; 7] = if minor { [0, 2, 3, 5, 7, 8, 10] } else { [0, 2, 4, 5, 7, 9, 11] };
+            let scale: Vec<usize> = steps.iter().map(|s| (root + s) % 12).collect();
+            let tonic = format!("{}:{}", ROOTS[root], if minor { "min" } else { "maj" });
+            let mut score = 0.0;
+            for s in segs {
+                let t = tones(s.name);
+                if t.is_empty() {
+                    continue;
+                }
+                let d = (s.end - s.start).max(0.0);
+                let inside = t.iter().filter(|p| scale.contains(p)).count() as f32 / t.len() as f32;
+                score += d * inside;
+                if s.name == tonic || s.name.starts_with(&format!("{tonic}7")) || s.name.starts_with(&format!("{tonic}/")) {
+                    score += d * 0.5;
+                }
+            }
+            if best.is_none_or(|(_, b)| score > b) {
+                best = Some(((root, minor), score));
+            }
+        }
+    }
+    best.filter(|(_, s)| *s > 0.0).map(|(k, _)| k)
+}
+
 /// The roots as the model's chord names spell them, from C.
 pub const ROOTS: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
 
@@ -280,6 +397,32 @@ pub fn tones(name: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_sit_on_the_camelot_wheel_and_mix_with_their_neighbours() {
+        assert_eq!(camelot(0, false), (8, 'B'));
+        assert_eq!(camelot(9, true), (8, 'A'));
+        assert_eq!(camelot(7, false), (9, 'B'));
+        assert_eq!(camelot(4, true), (9, 'A'));
+        assert_eq!(camelot(5, false), (7, 'B'));
+        assert_eq!(camelot(11, false), (1, 'B'));
+        assert_eq!(camelot(8, true), (1, 'A'));
+        assert!(mixes((8, 'B'), (8, 'A')), "relative");
+        assert!(mixes((12, 'B'), (1, 'B')), "round the wheel");
+        assert!(!mixes((8, 'B'), (9, 'A')));
+        assert!(!mixes((8, 'B'), (10, 'B')));
+        assert!(tempo_near(120.0, 124.0) && tempo_near(60.0, 121.0) && !tempo_near(120.0, 130.0));
+    }
+
+    #[test]
+    fn a_songs_key_comes_from_where_its_chords_spend_their_time() {
+        let segs = |names: &[&'static str]| names.iter().enumerate()
+            .map(|(i, n)| Segment { start: i as f32 * 2.0, end: i as f32 * 2.0 + 2.0, name: n, conf: 1.0 }).collect::<Vec<_>>();
+        assert_eq!(song_key(&segs(&["C:maj", "F:maj", "G:maj", "C:maj"])), Some((0, false)));
+        assert_eq!(song_key(&segs(&["A:min", "D:min", "E:maj", "A:min"])), Some((9, true)), "its own tonic beats the relative major");
+        assert_eq!(song_key(&segs(&["G:maj", "D:maj", "E:min", "C:maj", "G:maj"])), Some((7, false)));
+        assert_eq!(song_key(&segs(&["N", "N"])), None);
+    }
 
     /// The signal `lv_refvec.py` made the reference from: C, Am, F, G, two
     /// seconds each, three harmonics a note.
@@ -397,8 +540,22 @@ mod tests {
         let y = signal();
         let r = reference();
         let tun = cqt::tuning(&y);
+        assert_eq!(tun.to_bits(), cqt::v162_ref::tuning(&y).to_bits(), "tuning bit mismatch vs v1.6.2");
         assert!((tun - r["tuning"].as_f64().unwrap()).abs() < 1e-9, "tuning {tun}");
         let c = cqt::cqt(&y, tun);
+        let c_old = cqt::v162_ref::cqt(&y, tun);
+        assert_eq!(c.len(), c_old.len());
+        for (fi, (ra, rb)) in c.iter().zip(c_old.iter()).enumerate() {
+            for b in 0..cqt::BINS {
+                assert_eq!(ra[b].to_bits(), rb[b].to_bits(), "cqt bit diff at frame {fi} bin {b}");
+            }
+        }
+        let rs_new = audio::resample(&y, 48_000, SR);
+        let rs_old = audio::v162_resample(&y, 48_000, SR);
+        assert_eq!(rs_new.len(), rs_old.len());
+        for (i, (a, b)) in rs_new.iter().zip(rs_old.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "resample bit diff at {i}");
+        }
         assert_eq!(c.len(), r["n_frames"].as_u64().unwrap() as usize);
         for (fi, want) in r["cqt_frames"].as_array().unwrap().iter().zip(r["cqt"].as_array().unwrap()) {
             let row = &c[fi.as_u64().unwrap() as usize];
@@ -408,6 +565,167 @@ mod tests {
                 assert!((*g as f64 - w).abs() <= 1e-4 * top + 1e-6, "frame {fi} bin {b}: {g} vs {w}");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "same-binary alternating A/B benchmark of chords pipeline (resample, tuning, cqt, hmm::decode) vs verbatim v1.6.2 on song1"]
+    fn v162_chords_pipeline_bit_identical_and_ab_bench_song1() {
+        use rodio::Source;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let path = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Vocaloid\01_02_退廃的人生讃歌.flac");
+        let file = std::fs::File::open(path).expect("open song1");
+        let dec = rodio::Decoder::new(std::io::BufReader::new(file)).expect("decode song1");
+        let rate = dec.sample_rate();
+        let ch = (dec.channels() as usize).max(1);
+        let mut raw_mono = Vec::new();
+        let (mut sum, mut got) = (0.0f32, 0usize);
+        for s in dec {
+            sum += s as f32 / 32_768.0;
+            got += 1;
+            if got == ch {
+                raw_mono.push(sum / ch as f32);
+                (sum, got) = (0.0, 0);
+            }
+        }
+
+        // Also generate a deterministic 9318-frame probability sequence for hmm::decode A/B
+        let n_frames = 1 + (raw_mono.len() as f64 * (SR as f64 / rate as f64)).floor() as usize / cqt::HOP;
+        let synth_probs: Vec<[f32; 100]> = (0..n_frames)
+            .map(|t| {
+                std::array::from_fn(|k| {
+                    let v = 0.5 + 0.49 * ((t as f32 * 0.017 + k as f32 * 0.31).sin());
+                    v.clamp(1e-4, 0.9999)
+                })
+            })
+            .collect();
+
+        let mut old_rs_ms = Vec::new();
+        let mut new_rs_ms = Vec::new();
+        let mut old_tun_ms = Vec::new();
+        let mut new_tun_ms = Vec::new();
+        let mut old_cqt_ms = Vec::new();
+        let mut new_cqt_ms = Vec::new();
+        let mut old_hmm_ms = Vec::new();
+        let mut new_hmm_ms = Vec::new();
+
+        for pair in 0..5 {
+            let ((ro, y_old), (rn, y_new), order) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let yo = black_box(audio::v162_resample(black_box(&raw_mono), rate, SR));
+                let ro = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let yn = black_box(audio::resample(black_box(&raw_mono), rate, SR));
+                let rn = t1.elapsed().as_secs_f64() * 1e3;
+                ((ro, yo), (rn, yn), "v162->new")
+            } else {
+                let t1 = Instant::now();
+                let yn = black_box(audio::resample(black_box(&raw_mono), rate, SR));
+                let rn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let yo = black_box(audio::v162_resample(black_box(&raw_mono), rate, SR));
+                let ro = t0.elapsed().as_secs_f64() * 1e3;
+                ((ro, yo), (rn, yn), "new->v162")
+            };
+            assert_eq!(y_old.len(), y_new.len());
+            for (i, (a, b)) in y_old.iter().zip(y_new.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "pair {}: resample bit diff at {i}", pair + 1);
+            }
+
+            let ((to, tun_o), (tn, tun_n)) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let to_v = black_box(cqt::v162_ref::tuning(black_box(&y_new)));
+                let to = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let tn_v = black_box(cqt::tuning(black_box(&y_new)));
+                let tn = t1.elapsed().as_secs_f64() * 1e3;
+                ((to, to_v), (tn, tn_v))
+            } else {
+                let t1 = Instant::now();
+                let tn_v = black_box(cqt::tuning(black_box(&y_new)));
+                let tn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let to_v = black_box(cqt::v162_ref::tuning(black_box(&y_new)));
+                let to = t0.elapsed().as_secs_f64() * 1e3;
+                ((to, to_v), (tn, tn_v))
+            };
+            assert_eq!(tun_o.to_bits(), tun_n.to_bits(), "pair {}: tuning bit diff", pair + 1);
+
+            let ((co, cqt_o), (cn, cqt_n)) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let co_v = black_box(cqt::v162_ref::cqt(black_box(&y_new), tun_n));
+                let co = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let cn_v = black_box(cqt::cqt(black_box(&y_new), tun_n));
+                let cn = t1.elapsed().as_secs_f64() * 1e3;
+                ((co, co_v), (cn, cn_v))
+            } else {
+                let t1 = Instant::now();
+                let cn_v = black_box(cqt::cqt(black_box(&y_new), tun_n));
+                let cn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let co_v = black_box(cqt::v162_ref::cqt(black_box(&y_new), tun_n));
+                let co = t0.elapsed().as_secs_f64() * 1e3;
+                ((co, co_v), (cn, cn_v))
+            };
+            assert_eq!(cqt_o.len(), cqt_n.len());
+            for (fi, (ra, rb)) in cqt_o.iter().zip(cqt_n.iter()).enumerate() {
+                for b in 0..cqt::BINS {
+                    assert_eq!(ra[b].to_bits(), rb[b].to_bits(), "pair {}: cqt bit diff at frame {fi} bin {b}", pair + 1);
+                }
+            }
+
+            let ((ho, hmm_o), (hn, hmm_n)) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let ho_v = black_box(hmm::v162_decode(black_box(&synth_probs)));
+                let ho = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let hn_v = black_box(hmm::decode(black_box(&synth_probs)));
+                let hn = t1.elapsed().as_secs_f64() * 1e3;
+                ((ho, ho_v), (hn, hn_v))
+            } else {
+                let t1 = Instant::now();
+                let hn_v = black_box(hmm::decode(black_box(&synth_probs)));
+                let hn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let ho_v = black_box(hmm::v162_decode(black_box(&synth_probs)));
+                let ho = t0.elapsed().as_secs_f64() * 1e3;
+                ((ho, ho_v), (hn, hn_v))
+            };
+            assert_eq!(hmm_o.len(), hmm_n.len());
+            for ((a0, b0, n0, c0), (a1, b1, n1, c1)) in hmm_o.iter().zip(hmm_n.iter()) {
+                assert_eq!((a0, b0, n0, c0.to_bits()), (a1, b1, n1, c1.to_bits()));
+            }
+
+            println!(
+                "  chords pair {} ({order}): resample {:.2}->{:.2}ms | tuning {:.2}->{:.2}ms | cqt {:.2}->{:.2}ms | hmm {:.2}->{:.2}ms | bit_diffs=0",
+                pair + 1, ro, rn, to, tn, co, cn, ho, hn
+            );
+            old_rs_ms.push(ro);
+            new_rs_ms.push(rn);
+            old_tun_ms.push(to);
+            new_tun_ms.push(tn);
+            old_cqt_ms.push(co);
+            new_cqt_ms.push(cn);
+            old_hmm_ms.push(ho);
+            new_hmm_ms.push(hn);
+        }
+        old_rs_ms.sort_by(f64::total_cmp);
+        new_rs_ms.sort_by(f64::total_cmp);
+        old_tun_ms.sort_by(f64::total_cmp);
+        new_tun_ms.sort_by(f64::total_cmp);
+        old_cqt_ms.sort_by(f64::total_cmp);
+        new_cqt_ms.sort_by(f64::total_cmp);
+        old_hmm_ms.sort_by(f64::total_cmp);
+        new_hmm_ms.sort_by(f64::total_cmp);
+        println!(
+            "  CHORDS MEDIAN (song1, workers=6): resample {:.2}ms -> {:.2}ms ({:.2}x) | tuning {:.2}ms -> {:.2}ms ({:.2}x) | cqt {:.2}ms -> {:.2}ms ({:.2}x) | hmm::decode {:.2}ms -> {:.2}ms ({:.2}x)",
+            old_rs_ms[2], new_rs_ms[2], old_rs_ms[2] / new_rs_ms[2],
+            old_tun_ms[2], new_tun_ms[2], old_tun_ms[2] / new_tun_ms[2],
+            old_cqt_ms[2], new_cqt_ms[2], old_cqt_ms[2] / new_cqt_ms[2],
+            old_hmm_ms[2], new_hmm_ms[2], old_hmm_ms[2] / new_hmm_ms[2],
+        );
     }
 
     #[test]
@@ -521,5 +839,524 @@ mod tests {
             std::fs::write(t.join("chords_rust.json"), to_json(&segs)).unwrap();
             eprintln!("{} {:.1}s for {:.0}s", t.display(), t0.elapsed().as_secs_f32(), mono.len() as f32 / SR as f32);
         }
+    }
+
+    struct Model3a03 {
+        nets: Vec<net::old_3a03dc0::Net3a03>,
+    }
+
+    impl Model3a03 {
+        fn load(dir: &Path) -> Result<Model3a03, String> {
+            let nets = WEIGHT_FILES
+                .iter()
+                .map(|f| {
+                    let bytes = std::fs::read(dir.join(f)).map_err(|e| format!("{f}: {e}"))?;
+                    net::old_3a03dc0::Net3a03::from_state(pickle::read_state_dict(&bytes, "net")?).map_err(|e| format!("{f}: {e}"))
+                })
+                .collect::<Result<_, String>>()?;
+            Ok(Model3a03 { nets })
+        }
+
+        /// Verbatim `3a03dc0` `Model::probs`.
+        fn probs(&self, mono: &[f32]) -> Vec<[f32; 100]> {
+            let c = cqt::cqt(mono, cqt::tuning(mono));
+            let mut sum = vec![[0f32; 100]; c.len()];
+            for n in &self.nets {
+                for (s, p) in sum.iter_mut().zip(n.forward(&c)) {
+                    s.iter_mut().zip(p).for_each(|(a, b)| *a += b);
+                }
+            }
+            let k = 1.0 / self.nets.len() as f32;
+            sum.iter_mut().for_each(|s| s.iter_mut().for_each(|v| *v *= k));
+            sum
+        }
+
+        /// Verbatim `3a03dc0` `Model::chords`.
+        fn chords(&self, mono: &[f32]) -> Vec<Segment> {
+            let dt = cqt::HOP as f32 / SR as f32;
+            hmm::decode(&self.probs(mono))
+                .into_iter()
+                .map(|(a, b, name, conf)| Segment { start: a as f32 * dt, end: b as f32 * dt, name, conf })
+                .collect()
+        }
+    }
+
+    /// Verbatim `3a03dc0` `chords::analyze`.
+    fn analyze_3a03dc0(model: &Model3a03, path: &Path, cache: &Path, cancel: &AtomicBool) -> Result<Vec<Segment>, String> {
+        let before = SourceSnapshot::of_path(path).ok();
+        let key = before.as_ref().map(file_key);
+        let file = key.map(|h| cache.join(format!("{h:016x}.v2.json")));
+        let mut segs = match file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| from_json(&t)) {
+            Some(segs) => segs,
+            None => {
+                let mono = audio::old_3a03dc0_load(path, cancel)?;
+                let segs = model.chords(&mono);
+                if let Some(f) = &file
+                    && SourceSnapshot::of_path(path).ok() == before
+                {
+                    save(cache, f, &to_json(&segs));
+                }
+                segs
+            }
+        };
+        if let Some(h) = key {
+            overlay(&mut segs, cache, h);
+        }
+        Ok(segs)
+    }
+
+    /// Verbatim `3a03dc0` `beats::analyze`.
+    fn beats_analyze_3a03dc0(path: &Path, cache: &Path, cancel: &AtomicBool) -> Result<Option<crate::beats::Beats>, String> {
+        let file = beats_file(path, cache);
+        if let Some(f) = &file
+            && let Ok(t) = std::fs::read_to_string(f)
+            && let Ok((bpm, at, parts)) = serde_json::from_str::<(f32, Vec<f32>, Vec<(f32, f32, char)>)>(&t)
+        {
+            let sections = parts.into_iter().map(|(start, end, label)| crate::sections::Section { start, end, label }).collect();
+            return Ok((bpm > 0.0).then_some(crate::beats::Beats { bpm, at, sections }));
+        }
+        let mono = audio::old_3a03dc0_load(path, cancel)?;
+        let mut beats = crate::beats::track(&mono, SR);
+        if let Some(b) = beats.as_mut() {
+            b.sections = crate::sections::find(&mono, SR, &b.at);
+        }
+        if let Some(f) = file {
+            let _ = std::fs::create_dir_all(cache);
+            let json = beats.as_ref().map_or_else(|| "[0,[],[]]".to_string(), |b| {
+                let parts: Vec<(f32, f32, char)> = b.sections.iter().map(|s| (s.start, s.end, s.label)).collect();
+                serde_json::to_string(&(b.bpm, &b.at, parts)).unwrap_or_default()
+            });
+            let tmp = f.with_extension("part");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &f);
+            }
+        }
+        Ok(beats)
+    }
+
+    fn synth_state_dict(seed0: u64) -> std::collections::HashMap<String, pickle::Tensor> {
+        let mut seed = seed0;
+        let mut mk = |shape: &[usize], scale: f32| -> pickle::Tensor {
+            let n: usize = shape.iter().product();
+            let mut data = Vec::with_capacity(n);
+            for _ in 0..n {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((seed >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                data.push(u * scale);
+            }
+            pickle::Tensor { shape: shape.to_vec(), data }
+        };
+        let mut map = std::collections::HashMap::new();
+        let spec = [
+            ("1a", 1, 16),
+            ("1b", 16, 16),
+            ("1c", 16, 16),
+            ("2a", 16, 32),
+            ("2b", 32, 32),
+            ("2c", 32, 32),
+            ("3a", 32, 64),
+            ("3b", 64, 64),
+            ("4a", 64, 80),
+            ("4b", 80, 80),
+        ];
+        for (n, cin, cout) in spec {
+            map.insert(format!("audio_feature_block.conv{n}.weight"), mk(&[cout, cin, 3, 3], 0.08));
+            map.insert(format!("audio_feature_block.conv{n}.bias"), mk(&[cout], 0.02));
+        }
+        for suffix in ["", "_reverse"] {
+            map.insert(format!("lstm1.weight_ih_l0{suffix}"), mk(&[4 * net::HIDDEN, 240], 0.05));
+            map.insert(format!("lstm1.weight_hh_l0{suffix}"), mk(&[4 * net::HIDDEN, net::HIDDEN], 0.05));
+            map.insert(format!("lstm1.bias_ih_l0{suffix}"), mk(&[4 * net::HIDDEN], 0.02));
+            map.insert(format!("lstm1.bias_hh_l0{suffix}"), mk(&[4 * net::HIDDEN], 0.02));
+        }
+        map.insert("final_fc1.weight".into(), mk(&[100, 2 * net::HIDDEN], 0.05));
+        map.insert("final_fc1.bias".into(), mk(&[100], 0.02));
+        map
+    }
+
+    fn write_test_wav(path: &Path, rate: u32, secs: usize) {
+        let frames = rate as usize * secs;
+        let channels = 2u16;
+        let data_bytes = (frames * channels as usize * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f32 / rate as f32;
+            let l = ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
+            let r = ((t * 659.25 * std::f32::consts::TAU).sin() * 6000.0) as i16;
+            wav.extend_from_slice(&l.to_le_bytes());
+            wav.extend_from_slice(&r.to_le_bytes());
+        }
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn v163r2_piece2_net_probs_and_shared_load_bit_identical_to_3a03dc0() {
+        let sd0 = synth_state_dict(0x1234_5678_9ABC_DEF0);
+        let sd1 = synth_state_dict(0xFEDC_BA98_7654_3211);
+        let new_model = Model {
+            nets: vec![
+                net::Net::from_state(sd0.clone()).unwrap(),
+                net::Net::from_state(sd1.clone()).unwrap(),
+            ],
+        };
+        let old_model = Model3a03 {
+            nets: vec![
+                net::old_3a03dc0::Net3a03::from_state(sd0).unwrap(),
+                net::old_3a03dc0::Net3a03::from_state(sd1).unwrap(),
+            ],
+        };
+
+        let y = signal();
+        let full_cqt = cqt::cqt(&y, cqt::tuning(&y));
+        // Boundary frame counts (0, 1, 2, 3, 4, 5, 6, 7, 17) covering 1-row and 4-row tiles:
+        for len in [0usize, 1, 2, 3, 4, 5, 6, 7, 17] {
+            let sub = &full_cqt[..len];
+            let p_new = new_model.nets[0].forward(sub);
+            let p_old = old_model.nets[0].forward(sub);
+            assert_eq!(p_new.len(), p_old.len(), "len={len}");
+            for (ti, (rn, ro)) in p_new.iter().zip(p_old.iter()).enumerate() {
+                for o in 0..100 {
+                    assert_eq!(rn[o].to_bits(), ro[o].to_bits(), "len={len} frame={ti} head_out={o}");
+                }
+            }
+        }
+
+        // Full ensemble Model::probs & Model::chords exact bit parity:
+        let probs_new = new_model.probs(&y);
+        let probs_old = old_model.probs(&y);
+        assert_eq!(probs_new.len(), probs_old.len());
+        for (ti, (rn, ro)) in probs_new.iter().zip(probs_old.iter()).enumerate() {
+            for o in 0..100 {
+                assert_eq!(rn[o].to_bits(), ro[o].to_bits(), "ensemble probs diff at frame={ti} out={o}");
+            }
+        }
+        let segs_new = new_model.chords(&y);
+        let segs_old = old_model.chords(&y);
+        assert_eq!(segs_new.len(), segs_old.len());
+        for (i, (sn, so)) in segs_new.iter().zip(segs_old.iter()).enumerate() {
+            assert_eq!(
+                (sn.start.to_bits(), sn.end.to_bits(), sn.name, sn.conf.to_bits()),
+                (so.start.to_bits(), so.end.to_bits(), so.name, so.conf.to_bits()),
+                "segment diff at {i}"
+            );
+        }
+
+        // Verify audio::load, concurrent audio::load_shared coalescing, cancel isolation, and zero retained entries:
+        let dir = std::env::temp_dir().join(format!("moosik_piece2_shared_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("test12s.wav");
+        write_test_wav(&wav, 48_000, 12);
+
+        let no_cancel = AtomicBool::new(false);
+        let m_old = audio::old_3a03dc0_load(&wav, &no_cancel).unwrap();
+        let m_new = audio::load(&wav, &no_cancel).unwrap();
+        assert_eq!(m_old.len(), m_new.len());
+        for (i, (a, b)) in m_old.iter().zip(m_new.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "audio::load bit diff at {i}");
+        }
+
+        let barrier = std::sync::Barrier::new(4);
+        let shared_arcs: Vec<std::sync::Arc<Vec<f32>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        audio::load_shared(&wav, &no_cancel).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(audio::in_flight_count(), 0, "in-flight map must retain 0 entries after completion");
+        for arc in &shared_arcs {
+            assert_eq!(arc.len(), m_old.len());
+            for (i, (a, b)) in arc.iter().zip(m_old.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "load_shared bit diff at {i}");
+            }
+        }
+        // At least two concurrent barrier-synchronized callers should share the exact same allocation:
+        let shared_same = (1..shared_arcs.len()).any(|i| std::sync::Arc::ptr_eq(&shared_arcs[0], &shared_arcs[i]));
+        assert!(shared_same, "expected concurrent load_shared callers to coalesce onto one Arc");
+        drop(shared_arcs);
+
+        // Pre-cancelled caller must fail immediately without affecting an uncancelled caller:
+        let yes_cancel = AtomicBool::new(true);
+        assert_eq!(audio::load_shared(&wav, &yes_cancel).unwrap_err(), "cancelled");
+        let ok_after = audio::load_shared(&wav, &no_cancel).unwrap();
+        assert_eq!(ok_after.len(), m_old.len());
+        assert_eq!(audio::in_flight_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "Piece 2 F7 real-song bit-identity check + same-binary alternating Old/New benchmark on song1"]
+    fn v163r2_piece2_f7_real_song_ab_bench_and_parity() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let model_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join(r".moosik\models\chords-lv-chordia-1.1.0");
+        let song = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Vocaloid\01_02_退廃的人生讃歌.flac");
+        let cancel = AtomicBool::new(false);
+        let tmp = std::env::temp_dir().join(format!("moosik_v163r2_p2_f7_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let new_model = Model::load(&model_dir).expect("load new Model");
+        let old_model = Model3a03::load(&model_dir).expect("load verbatim 3a03dc0 Model");
+
+        // 1. Full-song exact `to_bits()` parity on `Model::probs`, `chords::analyze`, and `beats::analyze`
+        {
+            let mono_old = audio::old_3a03dc0_load(song, &cancel).unwrap();
+            let mono_new = audio::load(song, &cancel).unwrap();
+            assert_eq!(mono_old.len(), mono_new.len());
+            for (i, (a, b)) in mono_old.iter().zip(mono_new.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "song1 load_mono bit diff at {i}");
+            }
+            let probs_old = old_model.probs(&mono_old);
+            let probs_new = new_model.probs(&mono_new);
+            assert_eq!(probs_old.len(), probs_new.len());
+            for (ti, (ro, rn)) in probs_old.iter().zip(probs_new.iter()).enumerate() {
+                for o in 0..100 {
+                    assert_eq!(ro[o].to_bits(), rn[o].to_bits(), "song1 probs bit diff at frame={ti} out={o}");
+                }
+            }
+            drop(mono_old);
+            drop(mono_new);
+            drop(probs_old);
+            drop(probs_new);
+            println!("PIECE2_PARITY: song1 full 9318x100 probabilities & load_mono bit_diffs = 0");
+        }
+
+        // 2. Same-executable alternating Old vs New (5 pairs) for solo `chords::analyze` and concurrent `chords + beats`
+        let mut solo_old_ms = Vec::new();
+        let mut solo_new_ms = Vec::new();
+        let mut both_old_ms = Vec::new();
+        let mut both_new_ms = Vec::new();
+
+        for pair in 0..5 {
+            let co = tmp.join(format!("solo_o_{pair}"));
+            let cn = tmp.join(format!("solo_n_{pair}"));
+            let ((to_ms, seg_o), (tn_ms, seg_n), order) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let so = black_box(analyze_3a03dc0(&old_model, song, &co, &cancel).unwrap());
+                let to_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let sn = black_box(analyze(&new_model, song, &cn, &cancel).unwrap());
+                let tn_ms = t1.elapsed().as_secs_f64() * 1e3;
+                ((to_ms, so), (tn_ms, sn), "old->new")
+            } else {
+                let t1 = Instant::now();
+                let sn = black_box(analyze(&new_model, song, &cn, &cancel).unwrap());
+                let tn_ms = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let so = black_box(analyze_3a03dc0(&old_model, song, &co, &cancel).unwrap());
+                let to_ms = t0.elapsed().as_secs_f64() * 1e3;
+                ((to_ms, so), (tn_ms, sn), "new->old")
+            };
+            assert_eq!(seg_o.len(), seg_n.len());
+            for (i, (a, b)) in seg_o.iter().zip(seg_n.iter()).enumerate() {
+                assert_eq!(
+                    (a.start.to_bits(), a.end.to_bits(), a.name, a.conf.to_bits()),
+                    (b.start.to_bits(), b.end.to_bits(), b.name, b.conf.to_bits()),
+                    "solo segment diff at pair={pair} idx={i}"
+                );
+            }
+            solo_old_ms.push(to_ms);
+            solo_new_ms.push(tn_ms);
+
+            let b_co = tmp.join(format!("both_co_{pair}"));
+            let b_bo = tmp.join(format!("both_bo_{pair}"));
+            let b_cn = tmp.join(format!("both_cn_{pair}"));
+            let b_bn = tmp.join(format!("both_bn_{pair}"));
+            let run_old_both = || {
+                let t = Instant::now();
+                let (so, bo) = std::thread::scope(|s| {
+                    let h1 = s.spawn(|| analyze_3a03dc0(&old_model, song, &b_co, &cancel).unwrap());
+                    let h2 = s.spawn(|| beats_analyze_3a03dc0(song, &b_bo, &cancel).unwrap());
+                    (h1.join().unwrap(), h2.join().unwrap())
+                });
+                (t.elapsed().as_secs_f64() * 1e3, so, bo)
+            };
+            let run_new_both = || {
+                let t = Instant::now();
+                let (sn, bn) = std::thread::scope(|s| {
+                    let h1 = s.spawn(|| analyze(&new_model, song, &b_cn, &cancel).unwrap());
+                    let h2 = s.spawn(|| crate::beats::analyze(song, &b_bn, &cancel).unwrap());
+                    (h1.join().unwrap(), h2.join().unwrap())
+                });
+                (t.elapsed().as_secs_f64() * 1e3, sn, bn)
+            };
+            let ((bo_ms, so2, bto), (bn_ms, sn2, btn)) = if pair % 2 == 0 {
+                let r0 = run_old_both();
+                let r1 = run_new_both();
+                (r0, r1)
+            } else {
+                let r1 = run_new_both();
+                let r0 = run_old_both();
+                (r0, r1)
+            };
+            assert_eq!(audio::in_flight_count(), 0);
+            assert_eq!(so2.len(), sn2.len());
+            for (a, b) in so2.iter().zip(sn2.iter()) {
+                assert_eq!(
+                    (a.start.to_bits(), a.end.to_bits(), a.name, a.conf.to_bits()),
+                    (b.start.to_bits(), b.end.to_bits(), b.name, b.conf.to_bits()),
+                );
+            }
+            let (bto, btn) = (bto.unwrap(), btn.unwrap());
+            assert_eq!(bto.bpm.to_bits(), btn.bpm.to_bits());
+            assert_eq!(bto.at.len(), btn.at.len());
+            for (a, b) in bto.at.iter().zip(btn.at.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            assert_eq!(bto.sections.len(), btn.sections.len());
+            for (a, b) in bto.sections.iter().zip(btn.sections.iter()) {
+                assert_eq!((a.start.to_bits(), a.end.to_bits(), a.label), (b.start.to_bits(), b.end.to_bits(), b.label));
+            }
+            both_old_ms.push(bo_ms);
+            both_new_ms.push(bn_ms);
+            println!(
+                "PIECE2_PAIR {} ({order}): solo_chords {:.1} -> {:.1} ms ({:.2}x) | chords+beats {:.1} -> {:.1} ms ({:.2}x)",
+                pair + 1,
+                to_ms,
+                tn_ms,
+                to_ms / tn_ms,
+                bo_ms,
+                bn_ms,
+                bo_ms / bn_ms
+            );
+        }
+
+        // 3. Same-executable alternating Old vs New (3 pairs) for Simultaneous F1 (Superlet CPU) + Chords + Beats
+        crate::spectrum::gpu_calib::set_workers(6);
+        crate::spectrum::gpu_calib::set_mode(crate::spectrum::gpu_calib::GpuMode::Off);
+        let mut sim_wall_old = Vec::new();
+        let mut sim_wall_new = Vec::new();
+        let mut sim_f1_old = Vec::new();
+        let mut sim_f1_new = Vec::new();
+        let mut sim_ch_old = Vec::new();
+        let mut sim_ch_new = Vec::new();
+        let mut sim_bt_old = Vec::new();
+        let mut sim_bt_new = Vec::new();
+
+        for pair in 0..3 {
+            let run_sim = |is_new: bool, tag: &str| -> (f64, f64, f64, f64) {
+                let sc = tmp.join(format!("sim_spec_{tag}_{pair}"));
+                let cc = tmp.join(format!("sim_ch_{tag}_{pair}"));
+                let bc = tmp.join(format!("sim_bt_{tag}_{pair}"));
+                std::fs::create_dir_all(&sc).unwrap();
+                let aslt_cfg = crate::spectrum::aslt::AsltPreset::Standard.config();
+                let t_wall = Instant::now();
+                let (tf1, tch, tbt) = std::thread::scope(|s| {
+                    let hf = s.spawn(|| {
+                        let mut win = crate::spectrum::SpectrumWindow::new_fresh_profile();
+                        win.analyzer.cache_dir_override = Some(sc);
+                        win.bar_mapping = crate::spectrum::BarMappingMode::Superlet;
+                        win.analyzer.bar_mapping = crate::spectrum::BarMappingMode::Superlet;
+                        win.analyzer.aslt_preset = Some(crate::spectrum::aslt::AsltPreset::Standard);
+                        win.analyzer.aslt_cfg = aslt_cfg;
+                        let t = Instant::now();
+                        win.analyzer.start_preprocess(song.to_path_buf());
+                        while win.analyzer.analysis_busy() {
+                            win.tick(0.0, false);
+                            std::thread::sleep(Duration::from_millis(4));
+                        }
+                        win.tick(0.0, false);
+                        assert!(!win.analyzer.pre_frames.is_empty());
+                        t.elapsed().as_secs_f64() * 1e3
+                    });
+                    let hc = s.spawn(|| {
+                        let t = Instant::now();
+                        if is_new {
+                            let _ = analyze(&new_model, song, &cc, &cancel).unwrap();
+                        } else {
+                            let _ = analyze_3a03dc0(&old_model, song, &cc, &cancel).unwrap();
+                        }
+                        t.elapsed().as_secs_f64() * 1e3
+                    });
+                    let hb = s.spawn(|| {
+                        let t = Instant::now();
+                        if is_new {
+                            let _ = crate::beats::analyze(song, &bc, &cancel).unwrap();
+                        } else {
+                            let _ = beats_analyze_3a03dc0(song, &bc, &cancel).unwrap();
+                        }
+                        t.elapsed().as_secs_f64() * 1e3
+                    });
+                    (hf.join().unwrap(), hc.join().unwrap(), hb.join().unwrap())
+                });
+                (t_wall.elapsed().as_secs_f64() * 1e3, tf1, tch, tbt)
+            };
+
+            let (ro, rn, order) = if pair % 2 == 0 {
+                let ro = run_sim(false, "o");
+                let rn = run_sim(true, "n");
+                (ro, rn, "old->new")
+            } else {
+                let rn = run_sim(true, "n");
+                let ro = run_sim(false, "o");
+                (ro, rn, "new->old")
+            };
+            sim_wall_old.push(ro.0);
+            sim_wall_new.push(rn.0);
+            sim_f1_old.push(ro.1);
+            sim_f1_new.push(rn.1);
+            sim_ch_old.push(ro.2);
+            sim_ch_new.push(rn.2);
+            sim_bt_old.push(ro.3);
+            sim_bt_new.push(rn.3);
+            println!(
+                "PIECE2_SIM_PAIR {} ({order}): wall {:.1}->{:.1}ms | F1 {:.1}->{:.1}ms | chords {:.1}->{:.1}ms | beats {:.1}->{:.1}ms",
+                pair + 1, ro.0, rn.0, ro.1, rn.1, ro.2, rn.2, ro.3, rn.3
+            );
+        }
+
+        let med_worst = |v: &mut [f64]| -> (f64, f64) {
+            v.sort_by(f64::total_cmp);
+            (v[v.len() / 2], *v.last().unwrap())
+        };
+        let (so_m, so_w) = med_worst(&mut solo_old_ms);
+        let (sn_m, sn_w) = med_worst(&mut solo_new_ms);
+        let (bo_m, bo_w) = med_worst(&mut both_old_ms);
+        let (bn_m, bn_w) = med_worst(&mut both_new_ms);
+        let (wo_m, wo_w) = med_worst(&mut sim_wall_old);
+        let (wn_m, wn_w) = med_worst(&mut sim_wall_new);
+        let (fo_m, fo_w) = med_worst(&mut sim_f1_old);
+        let (fn_m, fn_w) = med_worst(&mut sim_f1_new);
+        let (co_m, co_w) = med_worst(&mut sim_ch_old);
+        let (cn_m, cn_w) = med_worst(&mut sim_ch_new);
+        let (bto_m, bto_w) = med_worst(&mut sim_bt_old);
+        let (btn_m, btn_w) = med_worst(&mut sim_bt_new);
+
+        println!(
+            "PIECE2_SUMMARY [song1 216.4s, workers=6]:\n\
+             - solo chords::analyze       : old med={so_m:.1} worst={so_w:.1} ms -> new med={sn_m:.1} worst={sn_w:.1} ms ({:.2}x, -{:.2}s)\n\
+             - chords + beats concurrent  : old med={bo_m:.1} worst={bo_w:.1} ms -> new med={bn_m:.1} worst={bn_w:.1} ms ({:.2}x, -{:.2}s)\n\
+             - F1 + chords + beats wall   : old med={wo_m:.1} worst={wo_w:.1} ms -> new med={wn_m:.1} worst={wn_w:.1} ms ({:.2}x, -{:.2}s)\n\
+             - F1 Superlet in simultaneous: old med={fo_m:.1} worst={fo_w:.1} ms -> new med={fn_m:.1} worst={fn_w:.1} ms\n\
+             - chords in simultaneous     : old med={co_m:.1} worst={co_w:.1} ms -> new med={cn_m:.1} worst={cn_w:.1} ms ({:.2}x)\n\
+             - beats in simultaneous      : old med={bto_m:.1} worst={bto_w:.1} ms -> new med={btn_m:.1} worst={btn_w:.1} ms ({:.2}x)",
+            so_m / sn_m, (so_m - sn_m) / 1e3,
+            bo_m / bn_m, (bo_m - bn_m) / 1e3,
+            wo_m / wn_m, (wo_m - wn_m) / 1e3,
+            co_m / cn_m,
+            bto_m / btn_m,
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

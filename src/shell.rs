@@ -23,6 +23,12 @@ pub(crate) mod youtube_ui;
 pub(crate) mod storage_ui;
 #[path = "shell_autoeq.rs"]
 pub(crate) mod autoeq_ui;
+#[path = "shell_pro_toys.rs"]
+mod pro_toys;
+#[path = "shell_library.rs"]
+mod library_ui;
+#[path = "shell_wrapped.rs"]
+mod wrapped_ui;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub(crate) enum UiMode {
@@ -84,6 +90,22 @@ pub(crate) struct VisualSettings {
     /// default, and the ones that have happened (their switches show).
     pub toy_set: std::collections::BTreeMap<String, bool>,
     pub toys_found: std::collections::BTreeSet<String>,
+    /// Library sizes (1.6.3): the album tiles, the cover on an album's page,
+    /// and the text of the song, artist and genre lists.
+    pub album_tile: f32,
+    pub album_cover: f32,
+    pub library_text: f32,
+    /// The Library's left column and its right-hand panel (the cover there
+    /// is as wide as the panel).
+    pub sidebar_w: f32,
+    pub inspector_w: f32,
+    /// The settings drawer's tab (an index into `SETTINGS_TABS`), and its
+    /// width as dragged; 0 is the usual width for the window.
+    pub settings_tab: usize,
+    pub settings_w: f32,
+    /// Pace the music-driven motion at the screen's refresh rate instead of
+    /// 60 a second, so it keeps the tweens' cadence on 144–240 Hz screens.
+    pub match_refresh: bool,
 }
 
 impl Default for VisualSettings {
@@ -109,6 +131,14 @@ impl Default for VisualSettings {
             toys: true,
             toy_set: Default::default(),
             toys_found: Default::default(),
+            album_tile: 150.0,
+            album_cover: 200.0,
+            library_text: 13.0,
+            sidebar_w: 210.0,
+            inspector_w: 300.0,
+            settings_tab: 0,
+            settings_w: 0.0,
+            match_refresh: false,
         }
     }
 }
@@ -144,7 +174,7 @@ const TOYS: &[Toy] = &[
     toy("faint", "Fainting speaker", "Turn the volume all the way down.", true),
     toy("shades", "Speaker shades", "Turn the volume all the way up.", true),
     toy("knob_drop", "Falling seek knob", "Drag the seek bar off its end and let go.", true),
-    toy("falling", "Tumbling rows", "Clear All in the Library, or delete a playlist.", true),
+    toy("falling", "Tumbling rows", "Clear All in the Library, remove a song, or delete a playlist.", true),
     toy("night", "Sleepy logo", "Open Moosik between midnight and five.", true),
     toy("gold", "Golden badge", "Switch bit-perfect on and watch the badge.", true),
     toy("modes", "Dizzy mode switch", "Switch modes six times in three seconds.", true),
@@ -199,6 +229,37 @@ const TOYS: &[Toy] = &[
     toy("popcorn", "Popcorn", "Watch a music video in Listen.", true),
     toy("ticket", "Admit one", "Go to the theater.", true),
     toy("disco", "Disco ball", "Play something at a house tempo with Harmony open.", true),
+    toy("snail", "Snail", "Slow a song to half speed in Practice.", true),
+    toy("hare", "Hare", "Speed a song up as far as Practice goes.", true),
+    toy("squeak", "Logo plays along", "Change the tempo or key in Practice, and look at the logo.", true),
+    toy("golden_ears", "Golden ears", "Get eight out of eight in a blind test.", true),
+    toy("gloves", "Loudness war", "Measure a song squashed to DR6 or less.", true),
+    toy("lens", "Magnifying glass", "Let Measure catch a file out.", true),
+    toy("one_bit", "One-bit logo", "Play a DSD file, and look at the logo.", true),
+    toy("cans", "Speaker headphones", "Put a headphone's AutoEq correction in Moosik.", true),
+    toy("collector", "Collector", "Own a hundred albums in the library.", true),
+    toy("catch", "Catching box", "Drag music over the window and drop it in.", true),
+    toy("plane", "Paper plane", "Send a listen to ListenBrainz.", true),
+    toy("mini_bob", "Bouncy mini", "Play something in the mini player.", true),
+    toy("dice", "Dice", "Shuffle the queue.", true),
+    toy("gift", "Gift wrap", "Open Your year in the Library.", true),
+    toy("owl", "Night owl", "Listen mostly late at night, then open Your year.", true),
+    toy("radio", "Radio tower", "Play songs like one you love.", true),
+    toy("welcome", "Welcome back", "Close Moosik mid-song, then play it again next time.", true),
+    toy("lights_out", "Lights out", "Let a sleep timer fade the music out.", true),
+    toy("calendar", "Calendar page", "Find a song in On this day.", true),
+    // 1.6.3, round two: all off but Moosik's birthday.
+    toy("birthday", "Moosik's birthday", "Open Moosik on the day it began.", true),
+    toy("moo", "Moo", "Type moo.", false),
+    toy("graffiti", "Spectral graffiti", "Write a word in Pro tools → Test signals; it appears in the spectrogram.", false),
+    toy("cat", "Spectrum cat", "A cat sits on the tallest bar; a kick in the bass throws it up.", false),
+    toy("smile", "Smile curve", "Pull the EQ into a V: it smiles back.", false),
+    toy("wall", "Nyquist wall", "Music that reaches the top of the axis builds a wall there.", false),
+    toy("fish", "Waterfall fish", "Now and then a fish rides the waterfall down.", false),
+    toy("ant", "Ant", "Zoom the whole-track view all the way in.", false),
+    toy("heart", "Phasescope heart", "Very wide stereo draws a heart in the phasescope.", false),
+    toy("rope", "Skipping on the peaks", "Someone skips on the highest peak-hold marker.", false),
+    toy("tuner", "Pleased tuner", "A song tuned to exactly A4 = 440.0 gets a nod in the whole-track view.", false),
     toy("eyes", "Watching eyes", "Eyes on the analyser's controls that follow the pointer.", false),
     toy("six_seven", "6 7", "Palms up, see-sawing, at 67% volume or 6:07 into a track.", false),
 ];
@@ -366,6 +427,8 @@ struct Tween {
     to: f32,
     start: Instant,
     secs: f32,
+    /// The speed it set off with (springs only; curves start from `from`).
+    vel: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -426,6 +489,9 @@ struct ChordAi {
     took: Option<(f32, Instant)>,
     /// The current track's beats (1.6.2), and the job finding them.
     beats: Option<(PathBuf, Option<crate::beats::Beats>)>,
+    /// What the whole-track view was last handed (1.6.3): the file, and how
+    /// many chords and parts, so an unchanged frame hands nothing.
+    marks_sent: Option<(PathBuf, usize, usize)>,
     beats_job: Option<(PathBuf, Chan<Result<Option<crate::beats::Beats>, String>>)>,
 }
 
@@ -440,6 +506,21 @@ pub(crate) struct ShellState {
     cover_screen: Option<Rect>,
     /// Where this frame's layout wants the cover; painted after the panels.
     cover_target: Option<(Rect, f32)>,
+    /// Test signals (1.6.3): the level asked for (None: the quiet default),
+    /// the one playing and since when, and the last hearing sweep's answer.
+    sig_db: Option<f32>,
+    sig_playing: Option<(crate::signals::Signal, Instant)>,
+    heard_up_to: Option<f32>,
+    /// Spectral graffiti's words.
+    graffiti: String,
+    /// The whole-library check (1.6.3): one running, the last results
+    /// (read from Moosik's folder when first shown), and a word on saving.
+    audit: Option<crate::audit::Job>,
+    audit_rows: Option<Vec<crate::audit::Row>>,
+    audit_msg: Option<String>,
+    /// The EQ blind test: which two EQs (by place in `eq_choices`) and its run.
+    eq_abx_pick: (usize, usize),
+    eq_abx: crate::measure::State,
     /// Low-end energy of the playing music, 0–1, smoothed.
     energy: f32,
     drift: f32,
@@ -469,12 +550,13 @@ pub(crate) struct ShellState {
     spins: HashMap<&'static str, (Instant, f32)>,
     /// Recent play-button presses, for the one that comes after many.
     play_presses: Vec<Instant>,
-    /// The mode pill's last position, for its stretch.
-    pill_prev: f32,
     /// When the speaker last fainted.
     fainted_at: Option<Instant>,
     /// The last keys, for a certain sequence.
     keys: Vec<egui::Key>,
+    /// The last letters typed (for moo), and when the cow last spoke.
+    typed: String,
+    moo_at: Option<Instant>,
     /// The party the sequence starts lasts until here.
     party_until: Option<Instant>,
     /// Rings on the background where it was clicked.
@@ -532,6 +614,19 @@ pub(crate) struct ShellState {
     insp_ul: (f32, f32),
     /// How far the note is out of the empty library's box, 0–1.
     peek: f32,
+    /// When the last session's song picked up again: Welcome back floats up.
+    welcome: Option<Instant>,
+    /// When Play songs like this last started: the radio tower broadcasts.
+    pub(crate) radio: Option<Instant>,
+    /// The keyboard shortcuts list is open.
+    keys_open: bool,
+    /// The die thrown by Shuffle: when, from where, and the face it lands on.
+    dice: Option<(Instant, Pos2, u32)>,
+    /// The mini player is on; the window's size before it, to go back to.
+    mini: Option<Vec2>,
+    /// Listens sent so far, and when the last one's paper plane took off.
+    planes_seen: u32,
+    plane: Option<Instant>,
     /// Analyze's controls drawer: shut by the user, and its width now.
     tools_hidden: bool,
     tools_w: f32,
@@ -548,10 +643,10 @@ pub(crate) struct ShellState {
     /// A lock in the extras being clicked open: which, how often, last when.
     lock_clicks: Option<(&'static str, u32, Instant)>,
     /// An extra just found, for the note that says so.
-    found_toast: Option<(&'static str, Instant)>,
+    pub(crate) found_toast: Option<(&'static str, Instant)>,
     unlocked: Option<(&'static str, Instant)>,
     /// A fast screen: the logo runs about for a moment at start.
-    zoomies: Option<Instant>,
+    pub(crate) zoomies: Option<Instant>,
     /// Stroking the cover: the last direction, the turns, the hearts.
     pet_dir: f32,
     pet_turns: Vec<Instant>,
@@ -600,6 +695,12 @@ pub(crate) struct ShellState {
     storage: storage_ui::Storage,
     /// The headphone EQ window (AutoEq).
     heq: autoeq_ui::HeadphoneEq,
+    /// "Upsample to a file" (1.6.3), when open.
+    pub(crate) upsample: Option<crate::upsample::ui::Dialog>,
+    /// Library → Albums, Artists, Songs, smart lists (1.6.3).
+    lib: library_ui::Lib,
+    /// Library → Your year (1.6.3).
+    wrapped: wrapped_ui::State,
     /// A music video's first picture in Listen: popcorn, from when.
     popcorn: Option<Instant>,
     /// Listen shows the music video whole, lyrics as subtitles.
@@ -625,8 +726,38 @@ pub(crate) struct ShellState {
     settings_was_open: bool,
     vol_meme: u8,
     meme_secs: f32,
+    /// The extras for the 1.6.2 tools.
+    pro: pro_toys::ProToys,
     /// Frames with motion in flight ask for the next one.
     pub(crate) animating: bool,
+    /// A toy that moves with the music for as long as it plays: it wants
+    /// the playing rate, never the screen's (`animating` is for short tweens).
+    pub(crate) ambient: bool,
+    /// One-shot player-bar flourishes (squish, nudge, wobble, ripple), by key: since when.
+    kicks: HashMap<&'static str, Instant>,
+    /// Where the last click on the seek bar landed, for its ripple.
+    ripple_at: Pos2,
+    /// The volume slider was last dragged (or wheeled) then: its bubble fades from there.
+    vol_bubble: Option<Instant>,
+    vol_prev: f32,
+    /// The bar's title and artist now, and the pair they replaced (cross-faded out).
+    bar_text: Option<(String, String)>,
+    bar_old: Option<(String, String)>,
+    /// The settings drawer's search, the way its content last slid in (-1
+    /// from the left, 1 from the right), whether to scroll back to the top,
+    /// and when the visuals' reset was first clicked (a second click within
+    /// a few seconds resets).
+    pub(crate) settings_query: String,
+    settings_dir: f32,
+    settings_scroll_top: bool,
+    visual_reset_armed: Option<Instant>,
+    /// The time this frame of the shell is drawn at, read once at its start
+    /// so every tween in a frame agrees; None between frames.
+    frame_now: Option<Instant>,
+    /// A visuals change not yet on disk (slider drags save at most twice a
+    /// second), and when the appearance was last written from here.
+    pub(crate) appearance_dirty: bool,
+    appearance_saved: Option<Instant>,
 }
 
 fn ease_out_quart(t: f32) -> f32 {
@@ -706,21 +837,142 @@ fn with_alpha(c: Color32, a: f32) -> Color32 {
     premul(r, g, b, a)
 }
 
+/// Text drawn `scale` times its size around `pos`, like `Painter::text` at
+/// `font.size * scale`. egui rounds font sizes and rasterises each new one,
+/// so text whose size animates steps and jitters; this lays it out once at
+/// `font` and scales the finished glyphs instead. Returns the drawn rect.
+fn scaled_text(p: &egui::Painter, pos: Pos2, align: egui::Align2, text: impl ToString, font: egui::FontId,
+               color: Color32, scale: f32) -> Rect {
+    let g = p.layout_no_wrap(text.to_string(), font, color);
+    let rect = align.anchor_size(pos, g.size());
+    scaled_galley(p, rect.min, g, color, pos, scale);
+    Rect::from_min_max(pos + (rect.min - pos) * scale, pos + (rect.max - pos) * scale)
+}
+
+/// A galley painted at `at`, then scaled by `scale` around `pivot`.
+fn scaled_galley(p: &egui::Painter, at: Pos2, g: std::sync::Arc<egui::Galley>, color: Color32, pivot: Pos2, scale: f32) {
+    if scale.is_nan() || scale <= 1e-3 || g.is_empty() {
+        return;
+    }
+    if (scale - 1.0).abs() < 1e-3 {
+        p.galley(at, g, color);
+        return;
+    }
+    let ctx = p.ctx();
+    let mut tess = egui::epaint::Tessellator::new(ctx.pixels_per_point(), ctx.tessellation_options(|o| *o),
+        ctx.fonts(|f| f.font_image_size()), Vec::new());
+    let mut mesh = egui::Mesh::default();
+    tess.tessellate_text(&egui::epaint::TextShape::new(at, g, color), &mut mesh);
+    for v in &mut mesh.vertices {
+        v.pos = pivot + (v.pos - pivot) * scale;
+    }
+    p.add(mesh);
+}
+
 impl ShellState {
+    pub(crate) fn is_mini(&self) -> bool { self.mini.is_some() }
+
+    /// For the bar's screenshot: the play squish and the volume bubble, as if just pressed and dragged.
+    #[cfg(test)]
+    pub(crate) fn poke_bar_fx(&mut self) {
+        self.kicks.insert("play_squish", Instant::now());
+        self.vol_bubble = Some(Instant::now());
+    }
+
+    /// Progress 0-1 of a one-shot flourish started by `kick`; None once it is
+    /// over (or at once with animations off, `secs` 0). Asks for frames only while running.
+    fn kick_t(&mut self, key: &'static str, secs: f32) -> Option<f32> {
+        let at = *self.kicks.get(key)?;
+        let t = if secs > 0.0 { self.now().saturating_duration_since(at).as_secs_f32() / secs } else { 1.0 };
+        if t >= 1.0 {
+            self.kicks.remove(key);
+            return None;
+        }
+        self.animating = true;
+        Some(t)
+    }
+
+    fn kick(&mut self, key: &'static str) {
+        let now = self.now();
+        self.kicks.insert(key, now);
+    }
+
+    /// This frame's time (see `frame_now`); the real time outside a frame.
+    fn now(&self) -> Instant {
+        self.frame_now.unwrap_or_else(Instant::now)
+    }
+
     /// The value of a named tween, started towards `to` when the target
     /// changes. `secs` of zero snaps.
     fn tween(&mut self, key: &'static str, to: f32, secs: f32, ease: fn(f32) -> f32) -> f32 {
-        let now = Instant::now();
-        let tw = self.tweens.entry(key).or_insert(Tween { from: to, to, start: now, secs });
+        let now = self.now();
+        let tw = self.tweens.entry(key).or_insert(Tween { from: to, to, start: now, secs, vel: 0.0 });
         if (tw.to - to).abs() > f32::EPSILON {
             let cur = Self::sample(tw, now, ease);
-            *tw = Tween { from: cur, to, start: now, secs };
+            *tw = Tween { from: cur, to, start: now, secs, vel: 0.0 };
         }
         let v = Self::sample(tw, now, ease);
         if (v - tw.to).abs() > 1e-4 {
             self.animating = true;
         }
         v
+    }
+
+    /// How fast a tween (sampled with the same `ease`) is moving now, in
+    /// units a second: the slope of its own curve, not a difference between
+    /// frames, so it does not flicker with the frame pacing.
+    fn tween_speed(&self, key: &'static str, ease: fn(f32) -> f32) -> f32 {
+        let Some(tw) = self.tweens.get(key) else { return 0.0 };
+        if tw.secs <= 0.0 {
+            return 0.0;
+        }
+        let t = self.now().saturating_duration_since(tw.start).as_secs_f32() / tw.secs;
+        if t >= 1.0 {
+            return 0.0;
+        }
+        let h = 1e-3;
+        let (a, b) = ((t - h).max(0.0), (t + h).min(1.0));
+        if b <= a {
+            return 0.0;
+        }
+        (tw.to - tw.from) * (ease(b) - ease(a)) / (b - a) / tw.secs
+    }
+
+    /// Like `tween`, for things that follow the pointer on and off (a hover
+    /// glow, a grip): a critically damped spring, so a target changed
+    /// mid-way carries on from the current speed instead of jerking into a
+    /// fresh curve. Roughly as quick as `ease_out_quart` over `secs`.
+    fn spring(&mut self, key: &'static str, to: f32, secs: f32) -> f32 {
+        let now = self.now();
+        let tw = self.tweens.entry(key).or_insert(Tween { from: to, to, start: now, secs, vel: 0.0 });
+        if secs <= 0.0 {
+            *tw = Tween { from: to, to, start: now, secs, vel: 0.0 };
+            return to;
+        }
+        if (tw.to - to).abs() > f32::EPSILON || (tw.secs - secs).abs() > f32::EPSILON {
+            let (x, v) = Self::spring_at(tw, now);
+            *tw = Tween { from: x, to, start: now, secs, vel: v };
+        }
+        let (x, v) = Self::spring_at(tw, now);
+        if (x - tw.to).abs() > 1e-4 || v.abs() > 1e-3 {
+            self.animating = true;
+            x
+        } else {
+            tw.to
+        }
+    }
+
+    /// A spring tween's value and speed: x(t) = to + (c1 + c2·t)·e^(−ωt).
+    fn spring_at(tw: &Tween, now: Instant) -> (f32, f32) {
+        if tw.secs <= 0.0 {
+            return (tw.to, 0.0);
+        }
+        // 9.4/secs matches ease_out_quart at a quarter and at half the time.
+        let w = 9.4 / tw.secs;
+        let t = now.saturating_duration_since(tw.start).as_secs_f32();
+        let (c1, c2) = (tw.from - tw.to, tw.vel + w * (tw.from - tw.to));
+        let e = (-w * t).exp();
+        (tw.to + (c1 + c2 * t) * e, (c2 - w * (c1 + c2 * t)) * e)
     }
 
     /// 0-1, xorshift; good enough for confetti.
@@ -739,14 +991,15 @@ impl ShellState {
 
     /// Restart a tween from `from` (used for things that replay, like a fade-in).
     fn restart(&mut self, key: &'static str, from: f32, to: f32, secs: f32) {
-        self.tweens.insert(key, Tween { from, to, start: Instant::now(), secs });
+        let now = self.now();
+        self.tweens.insert(key, Tween { from, to, start: now, secs, vel: 0.0 });
     }
 
     fn sample(tw: &Tween, now: Instant, ease: fn(f32) -> f32) -> f32 {
         if tw.secs <= 0.0 {
             return tw.to;
         }
-        let t = (now.duration_since(tw.start).as_secs_f32() / tw.secs).clamp(0.0, 1.0);
+        let t = (now.saturating_duration_since(tw.start).as_secs_f32() / tw.secs).clamp(0.0, 1.0);
         lerp(tw.from, tw.to, ease(t))
     }
 }
@@ -766,7 +1019,7 @@ impl MoosikApp {
     fn spin_angle(&mut self, key: &'static str) -> f32 {
         let Some((at, turns)) = self.shell.spins.get(key).copied() else { return 0.0 };
         let secs = self.shell_secs(700.0) * turns.abs().max(0.5).sqrt();
-        let t = if secs > 0.0 { at.elapsed().as_secs_f32() / secs } else { 1.0 };
+        let t = if secs > 0.0 { self.shell.now().saturating_duration_since(at).as_secs_f32() / secs } else { 1.0 };
         if t >= 1.0 {
             self.shell.spins.remove(key);
             return 0.0;
@@ -812,11 +1065,38 @@ impl MoosikApp {
         page_frame(self.page_fill(), &ctx.style())
     }
 
+    /// Lightweight background polling when the root window is minimized with no
+    /// visible child viewports: keeps YouTube, Library, and Chord/Beat jobs moving
+    /// without running UI layout, tessellation, or live visualizations.
+    pub(crate) fn shell_tick_minimized(&mut self, ctx: &egui::Context) {
+        self.tick_youtube(ctx);
+        self.tick_library(ctx);
+        if self.appearance.visual.harmony_panel {
+            self.tick_chords();
+        }
+        let chord_busy = self.shell.chord_ai.loading.is_some()
+            || self.shell.chord_ai.install.is_some()
+            || self.shell.chord_ai.job.is_some()
+            || self.shell.chord_ai.beats_job.is_some();
+        if chord_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        // A visuals change still waiting on its debounce (a slider held as
+        // the window went down) is written here too, as `shell_frame_end` would.
+        self.flush_appearance(ctx);
+    }
+
     pub(crate) fn shell_ui(&mut self, ctx: &egui::Context) {
         let dark = self.appearance.theme.is_dark();
         let tok = Tokens::new(dark);
         self.party_keys(ctx);
+        self.moo(ctx);
+        self.hand_spectrum_toys();
         self.tick_youtube(ctx);
+        self.tick_library(ctx);
+        self.sync_spectrum_marks();
+        self.together_toys(ctx);
+        self.shell_keys(ctx);
         if let Some(until) = self.shell.party_until {
             if Instant::now() < until {
                 // The accent runs round the colour wheel.
@@ -828,10 +1108,14 @@ impl MoosikApp {
             }
         }
         let accent = self.track_accent;
+        // One clock for the whole frame; a stall (a dragged window, a slow
+        // frame) moves things on by at most 50 ms instead of jumping.
         let now = Instant::now();
-        let dt = self.shell.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.1);
+        self.shell.frame_now = Some(now);
+        let dt = self.shell.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.05);
         self.shell.last_frame = Some(now);
         self.shell.animating = false;
+        self.shell.ambient = false;
         let playing = self.play_state == PlayState::Playing;
         self.update_energy(playing);
         if playing && self.appearance.visual.ambient_drift && self.appearance.visual.animations {
@@ -841,6 +1125,11 @@ impl MoosikApp {
         self.shell.cover_target = None;
         self.shell_toys_tick(ctx, dt);
 
+        if self.shell.mini.is_some() {
+            self.mini_ui(ctx, &tok, accent);
+            self.shell_frame_end(ctx);
+            return;
+        }
         self.paint_backdrop(ctx, &tok, mode);
         // Watching a video, the bars and the pointer step aside after three
         // still seconds; a move brings them back.
@@ -859,7 +1148,10 @@ impl MoosikApp {
             self.shell_header(ctx, &tok, accent);
             self.shell_player_bar(ctx, &tok, accent, mode);
         }
-        self.settings_drawer(ctx, &tok);
+        // LABS HOOK: pass `Some(MoosikApp::labs_ui)` here (a method with
+        // the signature `fn labs_ui(&mut self, ui: &mut egui::Ui)`) and a Labs
+        // card appears in the Sound tab, found by searching too.
+        self.settings_drawer(ctx, &tok, Some(MoosikApp::labs_ui));
 
         let content = {
             let tw = self.shell.tweens.get("content").copied();
@@ -895,8 +1187,155 @@ impl MoosikApp {
         if mode != UiMode::Analyze && self.spectrum_window.open {
             self.set_mode(UiMode::Analyze);
         }
-        if self.shell.animating {
+        self.shell_frame_end(ctx);
+    }
+
+    fn shell_frame_end(&mut self, ctx: &egui::Context) {
+        self.flush_appearance(ctx);
+        self.shell.frame_now = None;
+        if self.shell.animating || self.shell.ambient {
             ctx.request_repaint();
+        }
+    }
+
+    /// Writes a visuals change made with `appearance_changed`: at once,
+    /// except while the pointer is held (a slider being dragged), when it is
+    /// at most every half second, with the last value written on release.
+    fn flush_appearance(&mut self, ctx: &egui::Context) {
+        if !self.shell.appearance_dirty {
+            return;
+        }
+        let held = ctx.input(|i| i.pointer.any_down());
+        let since = self.shell.appearance_saved.map(|t| t.elapsed().as_secs_f32());
+        if held && since.is_some_and(|s| s < 0.5) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(0.5 - since.unwrap_or(0.0)));
+            return;
+        }
+        self.shell.appearance_dirty = false;
+        self.shell.appearance_saved = Some(Instant::now());
+        save_appearance(&moosik_dir(), &self.appearance);
+    }
+
+    /// The frame limiter should pace music-driven motion at the screen's
+    /// refresh rate rather than 60 a second (`match_refresh`).
+    pub(crate) fn shell_match_refresh(&self) -> bool {
+        let v = &self.appearance.visual;
+        v.modern && v.animations && v.match_refresh
+    }
+
+    /// Something on screen moves with the music by itself while it plays, so
+    /// the frame limiter keeps the playing rate. Errs on the side of yes: the
+    /// logo, the drift, the toys (animations), the glow and the play ring
+    /// (beat pulse), the ribbon, the Library's spinning playlist, a video.
+    /// The mini player shows none of these (its bob asks for frames itself).
+    pub(crate) fn shell_moves_with_music(&self) -> bool {
+        let v = &self.appearance.visual;
+        v.modern
+            && !self.shell.is_mini()
+            && (v.animations || v.beat_pulse || v.ribbon || v.mode != UiMode::Listen
+                || self.shell.yt.video.is_some())
+    }
+
+    /// How long, in song time, until Listen's lyrics next change; None when
+    /// none are shown.
+    pub(crate) fn shell_lyrics_due(&self) -> Option<std::time::Duration> {
+        let v = &self.appearance.visual;
+        if !v.modern || v.mode != UiMode::Listen || self.shell.mini.is_some() {
+            return None;
+        }
+        self.lyrics_window.next_change(self.elapsed())
+    }
+
+    /// Typing moo anywhere but in a text box: a cow says so.
+    fn moo(&mut self, ctx: &egui::Context) {
+        if !self.toy("moo") {
+            return;
+        }
+        if ctx.memory(|m| m.focused().is_none()) {
+            for e in ctx.input(|i| i.events.clone()) {
+                if let egui::Event::Text(s) = e {
+                    self.shell.typed.push_str(&s.to_lowercase());
+                }
+            }
+            let n = self.shell.typed.chars().count();
+            if n > 8 {
+                self.shell.typed = self.shell.typed.chars().skip(n - 8).collect();
+            }
+            if self.shell.typed.ends_with("moo") {
+                self.shell.typed.clear();
+                self.shell.moo_at = Some(Instant::now());
+                self.found("moo");
+                self.say_moo();
+            }
+        }
+        let Some(at) = self.shell.moo_at else { return };
+        let k = at.elapsed().as_secs_f32() / 1.8;
+        if k >= 1.0 {
+            self.shell.moo_at = None;
+            return;
+        }
+        ctx.request_repaint();
+        let screen = ctx.screen_rect();
+        let p = ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("shell_moo")));
+        let rise = (k * 6.0).min(1.0) * (1.0 - ((k - 0.8) * 5.0).clamp(0.0, 1.0));
+        let c = Pos2::new(screen.center().x, screen.bottom() + 40.0 - 120.0 * rise);
+        paint_cow(&p, c);
+        p.text(c + Vec2::new(34.0, -30.0), egui::Align2::LEFT_CENTER, "Moo!", egui::FontId::proportional(22.0), Color32::WHITE);
+    }
+
+    /// A low, gliding moo: a buzzy tone through a vowel that opens and closes.
+    fn say_moo(&self) {
+        let sr = 48_000u32;
+        let gain = 0.15 * self.volume.clamp(0.0, 1.0);
+        let mut ph = 0f32;
+        let (mut lp, mut lp2) = (0f32, 0f32);
+        let s: Vec<f32> = (0..(sr as f32 * 1.1) as usize).map(|i| {
+            let t = i as f32 / sr as f32;
+            let f = 118.0 - 22.0 * t + 6.0 * (t * 5.0).sin();
+            ph = (ph + f / sr as f32).fract();
+            let saw = 2.0 * ph - 1.0;
+            // A one-pole low-pass twice, its corner rising then falling: "mmm-oo".
+            let corner = 300.0 + 700.0 * (std::f32::consts::PI * (t / 1.1)).sin();
+            let a = 1.0 - (-std::f32::consts::TAU * corner / sr as f32).exp();
+            lp += a * (saw - lp);
+            lp2 += a * (lp - lp2);
+            let env = (t * 20.0).min(1.0) * (1.0 - ((t - 0.9) * 5.0).clamp(0.0, 1.0));
+            gain * env * lp2 * 2.5
+        }).collect();
+        let buf = rodio::buffer::SamplesBuffer::new(1, sr, s);
+        if let Some((_, h)) = self.engine.as_ref().and_then(|e| e.rodio_out.as_ref()) {
+            let _ = h.play_raw(buf);
+            return;
+        }
+        std::thread::spawn(move || {
+            if let Ok((_stream, h)) = rodio::OutputStream::try_default()
+                && h.play_raw(buf).is_ok()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            }
+        });
+    }
+
+    /// The spectrum's own extras: their switches in, the ones that showed out.
+    fn hand_spectrum_toys(&mut self) {
+        let t = crate::spectrum::toys::Toys {
+            cat: self.toy("cat"),
+            fish: self.toy("fish"),
+            wall: self.toy("wall"),
+            rope: self.toy("rope"),
+            heart: self.toy("heart"),
+            smile: self.toy("smile"),
+        };
+        let (ant, tuner) = (self.toy("ant"), self.toy("tuner"));
+        let w = &mut self.spectrum_window;
+        w.toys = t;
+        w.whole_track.ant = ant;
+        w.whole_track.tuner = tuner;
+        let shown: Vec<&'static str> = w.toys_found.drain(..).chain(w.whole_track.toys_found.drain(..)).collect();
+        for key in shown {
+            if let Some(k) = TOYS.iter().find(|x| x.key == key).map(|x| x.key) {
+                self.found(k);
+            }
         }
     }
 
@@ -959,6 +1398,7 @@ impl MoosikApp {
             self.shell.sway_vel = Vec2::ZERO;
             return;
         }
+        self.pro_toys_tick();
         // A shaken window leaves the cover and the lyrics card behind a little.
         let pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
         if let (Some(prev), Some(cur)) = (self.shell.win_pos, pos)
@@ -1098,7 +1538,7 @@ impl MoosikApp {
         let (x0, x1) = (seek.left() + 58.0, seek.right() - 58.0);
         let y = seek.top() + h / 2.0;
         let x = x0 + self.seek_pos.clamp(0.0, 1.0) * (x1 - x0);
-        let now_secs = self.elapsed().as_secs_f32();
+        let now_secs = self.elapsed_display().as_secs_f32();
         let last = std::mem::replace(&mut self.shell.meme_secs, now_secs);
         // Played into, not jumped over.
         if self.play_state == PlayState::Playing && now_secs - last < 1.5 {
@@ -1126,6 +1566,45 @@ impl MoosikApp {
                 painter.circle_filled(q, 6.0, with_alpha(accent, (1.6 - t).min(1.0)));
                 self.shell.animating = true;
             }
+        }
+    }
+
+    /// Over the seek bar: a soft glow and the time under the pointer; a click
+    /// sends a ripple out from where it landed. Paint only, over `seek_bar_ui`.
+    fn seek_fx(&mut self, ui: &egui::Ui, seek: Rect, tok: &Tokens) {
+        let h = if self.spectrum_window.waveform.is_some() { 48.0 } else { 22.0 };
+        let row = Rect::from_min_size(seek.min, Vec2::new(seek.width(), h));
+        let (x0, x1) = (row.left() + 58.0, row.right() - 58.0);
+        let accent = self.track_accent;
+        let ptr = ui.ctx().pointer_hover_pos().filter(|_| ui.rect_contains_pointer(row));
+        let g = self.shell.spring("seek_glow", if ptr.is_some() || self.seeking { 1.0 } else { 0.0 }, self.shell_secs(160.0));
+        if ui.input(|i| i.pointer.primary_clicked()) && let Some(p) = ptr {
+            self.shell.ripple_at = Pos2::new(p.x.clamp(x0, x1), row.center().y);
+            self.shell.kick("seek_ripple");
+        }
+        let painter = ui.painter().with_clip_rect(row.expand2(Vec2::new(0.0, 6.0)));
+        if g > 0.0 && let Some(p) = ptr {
+            let x = p.x.clamp(x0, x1);
+            for (r, a) in [(22.0, 0.04), (14.0, 0.07), (8.0, 0.12)] {
+                painter.circle_filled(Pos2::new(x, row.center().y), r, with_alpha(accent, a * g));
+            }
+            painter.line_segment([Pos2::new(x, row.top() + 2.0), Pos2::new(x, row.bottom() - 2.0)], Stroke::new(1.0, with_alpha(accent, 0.5 * g)));
+            if let Some(dur) = self.current_duration() {
+                let at = std::time::Duration::from_secs_f32(((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) * dur.as_secs_f32());
+                let tp = ui.ctx().layer_painter(LayerId::new(egui::Order::Foreground, Id::new("shell_seek_tip")));
+                let gal = tp.layout_no_wrap(Self::format_duration(at), egui::FontId::monospace(11.0), with_alpha(tok.bg, g));
+                let bx = Rect::from_center_size(Pos2::new(x, row.top() - 6.0 - gal.size().y / 2.0 - 3.0), gal.size() + Vec2::new(10.0, 6.0));
+                let bx = bx.translate(Vec2::new((row.left() - bx.left()).max(0.0) + (row.right() - bx.right()).min(0.0), 0.0));
+                tp.rect_filled(bx, 5, with_alpha(tok.ink, 0.9 * g));
+                tp.galley(bx.center() - gal.size() / 2.0, gal, tok.bg);
+            }
+        }
+        let ripple_secs = self.shell_secs(300.0);
+        if let Some(t) = self.shell.kick_t("seek_ripple", ripple_secs) {
+            let k = ease_out_quart(t);
+            let c = self.shell.ripple_at;
+            painter.circle_filled(c, 4.0 + 10.0 * k, with_alpha(accent, 0.18 * (1.0 - t)));
+            painter.circle_stroke(c, 4.0 + 26.0 * k, Stroke::new(0.5 + 2.0 * (1.0 - t), with_alpha(accent, 0.6 * (1.0 - t))));
         }
     }
 
@@ -1392,7 +1871,10 @@ impl MoosikApp {
                     self.shell.animating = true;
                 }
                 let moving = moving || zoom > 0.0;
-                let phase = if moving { t * (if night { 0.8 } else { 3.0 } + 5.0 * wiggle + 14.0 * zoom) } else { 0.0 };
+                // Practice speeds it up or slows it down, and a new key packs
+                // its waves tighter or looser.
+                let (waves, tempo) = self.logo_practice();
+                let phase = if moving { t * tempo * (if night { 0.8 } else { 3.0 } + 5.0 * wiggle + 14.0 * zoom) } else { 0.0 };
                 if night {
                     ui.painter().text(lr.right_top() + Vec2::new(1.0, 1.0), egui::Align2::LEFT_BOTTOM, "z",
                         egui::FontId::proportional(10.0), with_alpha(accent, 0.7));
@@ -1403,9 +1885,16 @@ impl MoosikApp {
                 // Seven clicks and it loops the loop.
                 let (sn, cs) = self.spin_angle("logo").sin_cos();
                 let lc = lr.center();
-                let pts: Vec<Pos2> = (0..=24).map(|i| {
-                    let f = i as f32 / 24.0;
-                    let v = Vec2::new((f - 0.5) * lr.width(), (f * std::f32::consts::TAU * 1.5 - phase).sin() * amp);
+                let wave: Vec<Pos2> = if self.one_bit_now() {
+                    pro_toys::one_bit_logo(lr, phase, amp)
+                } else {
+                    (0..=24).map(|i| {
+                        let f = i as f32 / 24.0;
+                        lr.left_center() + Vec2::new(f * lr.width(), (f * std::f32::consts::TAU * 1.5 * waves - phase).sin() * amp)
+                    }).collect()
+                };
+                let pts: Vec<Pos2> = wave.into_iter().map(|q| {
+                    let v = q - lc;
                     lc + Vec2::new(v.x * cs - v.y * sn, v.x * sn + v.y * cs)
                 }).collect();
                 ui.painter().add(egui::Shape::line(pts, Stroke::new(2.2, accent)));
@@ -1439,6 +1928,10 @@ impl MoosikApp {
                         apply_theme(ui.ctx(), !dark);
                         save_appearance(&moosik_dir(), &self.appearance);
                     }
+                    if self.fx_round(ui, "mini", Icon::Mini, "Mini player", 34.0, tok.chip, tok.chip, tok.ink, true)
+                        .on_hover_text("Mini player: small, and on top of other windows").clicked() {
+                        self.set_mini(ui.ctx(), true);
+                    }
                     self.visual_settings_menu(ui, tok);
                     if let Some(i) = self.current_index.filter(|_| width > 900.0) {
                         let t = &self.playlist[i];
@@ -1455,7 +1948,9 @@ impl MoosikApp {
                         let exact = matches!(p.badge, crate::bitperfect::state::Badge::PayloadExact);
                         let (bg, fg) = if exact { (tok.ok_bg, tok.ok) } else { (tok.chip, tok.dim) };
                         use crate::bitperfect::state::Badge;
+                        let up = self.engine.as_ref().and_then(|e| e.upsampled_rate()).map(|r| format!("Upsampled {}", fmt_rate(r)));
                         let short = match p.badge {
+                            Badge::Off if up.is_some() => up.as_deref().unwrap_or_default(),
                             Badge::Off => "Bit-perfect off",
                             Badge::Requested => "Bit-perfect requested",
                             Badge::Pending => "Verifying output…",
@@ -1528,18 +2023,22 @@ impl MoosikApp {
         });
     }
 
-    /// Everything that is not playing music, in a drawer from the right:
-    /// sections in a column, read top to bottom, instead of one long row.
-    fn settings_drawer(&mut self, ctx: &egui::Context, tok: &Tokens) {
+    /// Everything that is not playing music, in a drawer from the right: a
+    /// search, a row of tabs, and the tab's sections in a column. The drawer
+    /// is as wide as it was dragged. `labs` draws a Labs card in Sound.
+    fn settings_drawer(&mut self, ctx: &egui::Context, tok: &Tokens, labs: Option<fn(&mut MoosikApp, &mut egui::Ui)>) {
         if self.shell.more_open && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.shell.more_open = false;
         }
         let frame = egui::Frame::NONE.fill(tok.glass).stroke(Stroke::new(1.0, tok.line))
             .inner_margin(Margin { left: 16, right: 10, top: 12, bottom: 12 });
-        let width = (ctx.screen_rect().width() * 0.4).clamp(300.0, 380.0);
+        let screen_w = ctx.screen_rect().width();
+        let width = settings_width(self.appearance.visual.settings_w, screen_w);
         egui::SidePanel::right("shell_settings").frame(frame).resizable(false).exact_width(width)
             .show_separator_line(false)
             .show_animated(ctx, self.shell.more_open, |ui| {
+                // The whole panel, margins included: the grip sits on its left edge.
+                let panel = ui.clip_rect();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Settings").size(18.0).strong().color(tok.ink));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1551,66 +2050,300 @@ impl MoosikApp {
                     });
                 });
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                self.settings_search(ui);
+                ui.add_space(8.0);
+                self.settings_tabs(ui, tok);
+                ui.add_space(12.0);
+                let query = self.shell.settings_query.trim().to_lowercase();
+                let tab = self.appearance.visual.settings_tab.min(SETTINGS_TABS.len() - 1);
+                // A new tab slides in from its side and fades up.
+                let t = self.shell.tween("settings_in", 1.0, 0.0, ease_out_quart);
+                let shift = (1.0 - t) * 22.0 * self.shell.settings_dir;
+                let mut scroll = egui::ScrollArea::vertical().id_salt("shell_settings_scroll").auto_shrink([false, false]);
+                if std::mem::take(&mut self.shell.settings_scroll_top) {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
                     ui.set_width(ui.available_width() - 6.0);
-                    // The player bar holds these when there is room for them.
-                    if shell_compact(ui.ctx().screen_rect().width()) {
-                        settings_section(ui, tok, "Playback", |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                self.tb_transport(ui, false);
-                                self.tb_ab(ui);
-                                self.tb_bookmarks(ui);
-                                self.tb_sleep(ui);
-                            });
-                        });
-                    }
-                    settings_section(ui, tok, "Pro tools", |ui| self.pro_tools_ui(ui, tok));
-                    settings_section(ui, tok, "Output", |ui| {
-                        ui.horizontal_wrapped(|ui| self.tb_bit_perfect(ui));
-                        ui.label(RichText::new("The badge in the header has the full report.").size(11.0).color(tok.faint));
-                    });
-                    settings_section(ui, tok, "Loudness", |ui| self.rg_ui(ui));
-                    settings_section(ui, tok, "Headphones", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Headphone EQ");
-                            if ui.button("Find your headphones…").on_hover_text("AutoEq's correction for your headphones, in Moosik's EQ or saved for other apps").clicked() {
-                                self.shell.heq.open = true;
+                    let room = ui.available_rect_before_wrap().translate(Vec2::new(shift, 0.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+                        ui.multiply_opacity(t);
+                        let compact = shell_compact(ui.ctx().screen_rect().width());
+                        let playing = self.play_state != PlayState::Stopped;
+                        let mut shown = 0;
+                        for &(title, in_tab, words) in SETTINGS_SECTIONS {
+                            let here = match title {
+                                // The player bar holds these when there is room for them.
+                                "Playback" => compact,
+                                "Labs" => labs.is_some(),
+                                "Signal" => playing,
+                                _ => true,
+                            };
+                            let wanted = if query.is_empty() {
+                                in_tab == tab || title == "Playback"
+                            } else {
+                                settings_match(&query, title, words)
+                            };
+                            if here && wanted {
+                                self.settings_card(ui, tok, title, labs);
+                                shown += 1;
                             }
-                        });
-                        ui.add_space(6.0);
-                        self.crossfeed_ui(ui);
-                    });
-                    settings_section(ui, tok, "Practice", |ui| self.practice_ui(ui));
-                    settings_section(ui, tok, "Visuals and motion", |ui| self.visual_settings_ui(ui));
-                    settings_section(ui, tok, "Silly extras", |ui| self.toys_ui(ui, tok));
-                    settings_section(ui, tok, "Appearance", |ui| self.look_ui(ui));
-                    settings_section(ui, tok, "Track", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            self.tb_windows(ui);
-                            ui.add_space(8.0);
-                            self.tb_log(ui);
-                        });
-                        if ui.checkbox(&mut self.appearance.lyrics_auto, "Find lyrics automatically")
-                            .on_hover_text("A song without lyrics of its own is looked up online as it starts \
-                                            (its title, artist and length go to LRCLIB, NetEase, then QQ Music). \
-                                            Found lyrics show; they are saved only if you save them.")
-                            .changed()
-                        {
-                            save_appearance(&moosik_dir(), &self.appearance);
+                        }
+                        if shown == 0 {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("Nothing by that name.").size(14.0).color(tok.dim));
+                                ui.label(RichText::new("Fewer letters, maybe?").size(12.0).color(tok.faint));
+                            });
                         }
                     });
-                    settings_section(ui, tok, "YouTube", |ui| self.youtube_settings_ui(ui, tok));
-                    settings_section(ui, tok, "Files", |ui| {
-                        ui.horizontal_wrapped(|ui| self.tb_files(ui));
-                    });
-                    settings_section(ui, tok, "Storage", |ui| self.storage_ui(ui, tok));
-                    if self.play_state != PlayState::Stopped {
-                        settings_section(ui, tok, "Signal", |ui| {
-                            ui.horizontal_wrapped(|ui| self.tb_format(ui));
-                        });
+                });
+                self.settings_grip(ui, tok, panel, screen_w);
+            });
+    }
+
+    /// The search above the tabs: while it holds anything, the sections that
+    /// match it show from every tab. Esc or ✕ clears it.
+    fn settings_search(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let clear_w = if self.shell.settings_query.is_empty() { 0.0 } else { 26.0 };
+            let te = ui.add(egui::TextEdit::singleline(&mut self.shell.settings_query)
+                .hint_text("Search settings").desired_width((ui.available_width() - clear_w).max(60.0)));
+            if te.changed() {
+                self.shell.settings_scroll_top = true;
+            }
+            if (te.has_focus() || te.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.shell.settings_query.clear();
+                te.surrender_focus();
+            }
+            if !self.shell.settings_query.is_empty()
+                && ui.add(egui::Button::new(RichText::new("✕").size(13.0)).frame(false)).on_hover_text("Clear the search (Esc)").clicked()
+            {
+                self.shell.settings_query.clear();
+                self.shell.settings_scroll_top = true;
+            }
+        });
+    }
+
+    /// The tabs as pills, wrapping onto a second row when narrow. The lit
+    /// pill glides to a new tab, overshooting a little and stretching on the
+    /// way; it fades while a search shows sections from every tab.
+    fn settings_tabs(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
+        let searching = !self.shell.settings_query.trim().is_empty();
+        let cur = self.appearance.visual.settings_tab.min(SETTINGS_TABS.len() - 1);
+        // Placeholders, filled once the tabs are placed: the chips, then the pill over them.
+        let chips_at = ui.painter().add(egui::Shape::Noop);
+        let pill_at = ui.painter().add(egui::Shape::Noop);
+        let font = egui::FontId::proportional(13.0);
+        let mut rects = [Rect::NOTHING; SETTINGS_TABS.len()];
+        let mut hovered = [false; SETTINGS_TABS.len()];
+        let mut clicked = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (i, name) in SETTINGS_TABS.iter().enumerate() {
+                let w = ui.painter().layout_no_wrap(name.to_string(), font.clone(), tok.ink).size().x;
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(w + 26.0, 28.0), Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, !searching && i == cur, *name));
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
+                rects[i] = r;
+                hovered[i] = resp.hovered();
+            }
+        });
+        if let Some(i) = clicked
+            && (i != cur || searching)
+        {
+            self.shell.settings_dir = if i == cur { 0.0 } else { (i as f32 - cur as f32).signum() };
+            self.appearance.visual.settings_tab = i;
+            self.shell.settings_query.clear();
+            self.shell.settings_scroll_top = true;
+            let secs = self.shell_secs(260.0);
+            self.shell.restart("settings_in", 0.0, 1.0, secs);
+            save_appearance(&moosik_dir(), &self.appearance);
+            // A small pop of confetti from the tab, if confetti is on.
+            self.burst(rects[i].center_top(), self.track_accent, 6, 0.45, None);
+        }
+        let searching = !self.shell.settings_query.trim().is_empty();
+        let cur = self.appearance.visual.settings_tab.min(SETTINGS_TABS.len() - 1);
+        let (glide, fade) = (self.shell_secs(420.0), self.shell_secs(200.0));
+        let x = self.shell.tween("settings_tab", cur as f32, glide, ease_out_back);
+        let on = self.shell.tween("settings_tab_on", if searching { 0.0 } else { 1.0 }, fade, ease_out_quart);
+        let speed = self.shell.tween_speed("settings_tab", ease_out_back).abs();
+        let st = (speed * 0.05).min(0.3) * self.fx_k();
+        // Between two tabs (and a little past the end ones while it overshoots).
+        let i0 = (x.floor().max(0.0) as usize).min(SETTINGS_TABS.len() - 2);
+        let pill = lerp_rect(rects[i0], rects[i0 + 1], x - i0 as f32);
+        let pill = Rect::from_center_size(pill.center(), Vec2::new(pill.width() * (1.0 + st), pill.height() * (1.0 - st * 0.3)));
+        let p = ui.painter();
+        p.set(chips_at, egui::Shape::Vec(rects.iter().zip(hovered).map(|(r, h)| {
+            egui::Shape::rect_filled(*r, 14, if h { with_alpha(tok.ink, 0.12) } else { tok.chip })
+        }).collect()));
+        p.set(pill_at, egui::Shape::rect_filled(pill, 14, with_alpha(tok.pill, on)));
+        for (i, name) in SETTINGS_TABS.iter().enumerate() {
+            // Ink follows the pill as it passes, not the selection.
+            let over = (1.0 - (x - i as f32).abs()).clamp(0.0, 1.0) * on;
+            let rest = if hovered[i] { tok.ink } else { tok.dim };
+            p.text(rects[i].center(), egui::Align2::CENTER_CENTER, *name, font.clone(), lerp_color(rest, tok.pill_ink, over));
+        }
+    }
+
+    /// One titled card in the settings drawer, by its title in `SETTINGS_SECTIONS`.
+    fn settings_card(&mut self, ui: &mut egui::Ui, tok: &Tokens, title: &'static str, labs: Option<fn(&mut MoosikApp, &mut egui::Ui)>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title.to_uppercase()).size(11.0).strong().color(tok.dim).extra_letter_spacing(0.8));
+            if title == "Visuals and motion" {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.visual_reset_button(ui, tok));
+            }
+        });
+        ui.add_space(4.0);
+        egui::Frame::NONE.fill(tok.scrim).stroke(Stroke::new(1.0, tok.line)).corner_radius(12)
+            .inner_margin(Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.settings_body(ui, tok, title, labs);
+            });
+        ui.add_space(14.0);
+    }
+
+    /// What each settings card holds.
+    fn settings_body(&mut self, ui: &mut egui::Ui, tok: &Tokens, title: &str, labs: Option<fn(&mut MoosikApp, &mut egui::Ui)>) {
+        match title {
+            "Playback" => {
+                ui.horizontal_wrapped(|ui| {
+                    self.tb_transport(ui, false);
+                    self.tb_ab(ui);
+                    self.tb_bookmarks(ui);
+                    self.tb_sleep(ui);
+                });
+            }
+            "Output" => {
+                ui.horizontal_wrapped(|ui| self.tb_bit_perfect(ui));
+                ui.add_space(6.0);
+                self.upsample_ui(ui);
+                ui.label(RichText::new("The badge in the header has the full report.").size(11.0).color(tok.faint));
+            }
+            "Loudness" => self.rg_ui(ui),
+            "Headphones" => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Headphone EQ");
+                    if ui.button("Find your headphones…").on_hover_text("AutoEq's correction for your headphones, in Moosik's EQ or saved for other apps").clicked() {
+                        self.shell.heq.open = true;
                     }
                 });
-            });
+                ui.add_space(6.0);
+                self.crossfeed_ui(ui);
+            }
+            "Practice" => self.practice_ui(ui),
+            "Labs" => {
+                if let Some(labs) = labs {
+                    labs(self, ui);
+                }
+            }
+            "Visuals and motion" => self.visual_settings_ui(ui),
+            "Appearance" => self.look_ui(ui),
+            "Silly extras" => self.toys_ui(ui, tok),
+            "Library" => self.library_settings_ui(ui, tok),
+            "YouTube" => self.youtube_settings_ui(ui, tok),
+            "Scrobbling" => self.scrobble.ui(ui, &moosik_dir()),
+            "Files" => {
+                ui.horizontal_wrapped(|ui| self.tb_files(ui));
+            }
+            "Storage" => self.storage_ui(ui, tok),
+            "Pro tools" => self.pro_tools_ui(ui, tok),
+            "Track" => {
+                ui.horizontal_wrapped(|ui| {
+                    self.tb_windows(ui);
+                    ui.add_space(8.0);
+                    self.tb_log(ui);
+                    if ui.button("Shortcuts").on_hover_text("Every keyboard shortcut (or press ?)").clicked() {
+                        self.shell.keys_open = true;
+                    }
+                });
+                if ui.checkbox(&mut self.appearance.lyrics_auto, "Find lyrics automatically")
+                    .on_hover_text("A song without lyrics of its own is looked up online as it starts \
+                                    (its title, artist and length go to LRCLIB, NetEase, then QQ Music). \
+                                    Found lyrics show; they are saved only if you save them.")
+                    .changed()
+                {
+                    save_appearance(&moosik_dir(), &self.appearance);
+                }
+            }
+            "Signal" => {
+                ui.horizontal_wrapped(|ui| self.tb_format(ui));
+            }
+            _ => {}
+        }
+    }
+
+    /// ↺ in the Visuals and motion header: the first click asks, a second
+    /// within a few seconds puts that section's switches back as they came.
+    fn visual_reset_button(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
+        let armed = self.shell.visual_reset_armed.is_some_and(|at| at.elapsed().as_secs_f32() < 3.0);
+        if !armed {
+            self.shell.visual_reset_armed = None;
+        }
+        let text = if armed {
+            RichText::new("↺ Reset? Click again").size(11.0).color(self.track_accent)
+        } else {
+            RichText::new("↺").size(13.0).color(tok.dim)
+        };
+        let r = ui.add(egui::Button::new(text).frame(false))
+            .on_hover_text("Put this section back as it came");
+        if r.clicked() {
+            if armed {
+                self.shell.visual_reset_armed = None;
+                let v = &mut self.appearance.visual;
+                // Only what this section shows; the mode, the panels, the
+                // extras, the tab and the drawer's width stay.
+                *v = VisualSettings {
+                    modern: v.modern,
+                    mode: v.mode,
+                    stereo_panel: v.stereo_panel,
+                    harmony_panel: v.harmony_panel,
+                    toys: v.toys,
+                    toy_set: std::mem::take(&mut v.toy_set),
+                    toys_found: std::mem::take(&mut v.toys_found),
+                    settings_tab: v.settings_tab,
+                    settings_w: v.settings_w,
+                    ..VisualSettings::default()
+                };
+                save_appearance(&moosik_dir(), &self.appearance);
+                self.burst(r.rect.center(), self.track_accent, 10, 0.6, None);
+            } else {
+                self.shell.visual_reset_armed = Some(Instant::now());
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f32(3.05));
+            }
+        }
+    }
+
+    /// The drawer's left edge: drag it to make the drawer wider or narrower,
+    /// double-click it for the usual width. A grip shows there, brighter
+    /// under the pointer.
+    fn settings_grip(&mut self, ui: &mut egui::Ui, tok: &Tokens, panel: Rect, screen_w: f32) {
+        let hit = Rect::from_x_y_ranges(panel.left()..=panel.left() + 8.0, panel.y_range());
+        let resp = ui.interact(hit, Id::new("shell_settings_grip"), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if resp.double_clicked() {
+            self.appearance.visual.settings_w = 0.0;
+            save_appearance(&moosik_dir(), &self.appearance);
+        } else if resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.appearance.visual.settings_w = (panel.right() - p.x).clamp(300.0, settings_max_w(screen_w));
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if resp.drag_stopped() {
+            save_appearance(&moosik_dir(), &self.appearance);
+        }
+        let secs = self.shell_secs(160.0);
+        let lit = self.shell.spring("settings_grip", if resp.hovered() || resp.dragged() { 1.0 } else { 0.0 }, secs);
+        let grip = Rect::from_center_size(Pos2::new(panel.left() + 4.0, panel.center().y),
+            Vec2::new(lerp(3.0, 4.0, lit), lerp(28.0, 48.0, lit)));
+        if lit > 0.01 {
+            ui.painter().vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, with_alpha(tok.dim, 0.35 * lit)));
+        }
+        ui.painter().rect_filled(grip, 2, with_alpha(tok.dim, lerp(0.3, 0.95, lit)));
     }
 
     fn mode_switch(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
@@ -1623,9 +2356,7 @@ impl MoosikApp {
         let secs = self.shell_secs(420.0);
         let x = self.shell.tween("pill", idx, secs, ease_out_back);
         // It stretches along the way it travels, like something soft.
-        let dt = ui.input(|i| i.stable_dt).max(1e-3);
-        let speed = ((x - self.shell.pill_prev) / dt).abs();
-        self.shell.pill_prev = x;
+        let speed = self.shell.tween_speed("pill", ease_out_back).abs();
         let st = (speed * 0.05).min(0.35) * self.fx_k();
         let pill = Rect::from_center_size(rect.min + Vec2::new(3.0 + x * seg.x + seg.x / 2.0, 3.0 + seg.y / 2.0),
             Vec2::new(seg.x * (1.0 + st), seg.y * (1.0 - st * 0.35)));
@@ -1680,6 +2411,8 @@ impl MoosikApp {
             ui.add_enabled_ui(v.animations, |ui| {
                 ui.add(egui::Slider::new(&mut v.duration_scale, 0.25..=3.0).text("duration ×"));
                 ui.add(egui::Slider::new(&mut v.fx_intensity, 0.0..=2.0).text("intensity"));
+                ui.checkbox(&mut v.match_refresh, "Match the screen's refresh rate")
+                    .on_hover_text("Smoother motion on fast screens; uses more CPU and GPU");
             });
             ui.separator();
             ui.checkbox(&mut v.ambient, "Cover backdrop");
@@ -1697,13 +2430,25 @@ impl MoosikApp {
             ui.separator();
             ui.checkbox(&mut v.button_fx, "Buttons spring and ripple");
             ui.checkbox(&mut v.confetti, "Confetti from buttons");
+            ui.separator();
+            ui.label("Library tab").on_hover_text("These sizes are for the Library tab; the Listen page and the queue keep their own.");
+            ui.add(egui::Slider::new(&mut v.album_tile, 100.0..=320.0).text("album tiles").suffix(" px"))
+                .on_hover_text("Library → Albums: the size of each album's cover.");
+            ui.add(egui::Slider::new(&mut v.album_cover, 120.0..=420.0).text("album page cover").suffix(" px"))
+                .on_hover_text("The cover at the top of an album's own page (click an album in Library → Albums).");
+            ui.add(egui::Slider::new(&mut v.library_text, 11.0..=20.0).text("song list text").suffix(" pt"))
+                .on_hover_text("Library → Songs, Genres and the smart lists: the size of the song rows' text. The queue is not changed.");
+            ui.add(egui::Slider::new(&mut v.sidebar_w, 170.0..=340.0).text("left column").suffix(" px"));
+            ui.add(egui::Slider::new(&mut v.inspector_w, 240.0..=520.0).text("right panel (its cover)").suffix(" px"));
         }
         if self.appearance.visual != before {
             // Turning confetti off earns one last, bigger round of it.
             if before.confetti && !self.appearance.visual.confetti {
                 self.celebrate(ui.ctx(), self.track_accent, true);
             }
-            save_appearance(&moosik_dir(), &self.appearance);
+            // Written at the end of the frame, and only every half second
+            // while a slider is dragged: a write is pretty JSON to disk.
+            self.shell.appearance_dirty = true;
         }
     }
 
@@ -1724,6 +2469,7 @@ impl MoosikApp {
             let mut seek_ui = ui.new_child(egui::UiBuilder::new().max_rect(seek));
             self.seek_bar_ui(&mut seek_ui);
             self.seek_toys(ctx, seek);
+            self.seek_fx(&seek_ui, seek, tok);
             // Below the seek row with a gap, so the play button's ring never covers
             // the loudness preview.
             let row = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - 62.0), full.max);
@@ -1732,14 +2478,54 @@ impl MoosikApp {
             ui.add_space(pad);
             let centre = full.center().x;
             let text_w = (centre - 112.0 - full.left() - pad - 12.0).min(360.0 - pad).max(40.0);
+            // A new song: the old title and artist drift up and out as the new
+            // ones rise in. The labels keep their place; only paint moves.
+            let now_text = self.current_index.map(|i| (&self.playlist[i].title, &self.playlist[i].artist));
+            if now_text != self.shell.bar_text.as_ref().map(|(a, b)| (a, b)) {
+                let new = now_text.map(|(a, b)| (a.clone(), b.clone()));
+                let old = std::mem::replace(&mut self.shell.bar_text, new);
+                if old.is_some() && self.shell.bar_text.is_some() {
+                    self.shell.bar_old = old;
+                    self.shell.kick("bar_title");
+                }
+            }
+            let swap_secs = self.shell_secs(220.0);
+            let swap = self.shell.kick_t("bar_title", swap_secs).map(ease_out_quart);
+            let ghosts = swap.and_then(|k| Some((k, self.shell.bar_old.clone()?, self.shell.bar_text.clone()?)));
             ui.allocate_ui(Vec2::new(text_w, 56.0), |ui| {
                 ui.set_width(text_w);
                 ui.vertical(|ui| {
                     ui.add_space(8.0);
                     if let Some(i) = self.current_index {
                         let t = &self.playlist[i];
-                        ui.add(egui::Label::new(RichText::new(&t.title).font(crate::name_font(&t.title, 15.0)).strong().color(tok.ink)).truncate());
-                        ui.add(egui::Label::new(RichText::new(&t.artist).font(crate::name_font(&t.artist, 12.0)).color(tok.dim)).truncate());
+                        let (title, artist) = ui.scope(|ui| {
+                            if ghosts.is_some() {
+                                ui.set_opacity(0.0);
+                            }
+                            (ui.add(egui::Label::new(RichText::new(&t.title).font(crate::name_font(&t.title, 15.0)).strong().color(tok.ink)).truncate()).rect,
+                             ui.add(egui::Label::new(RichText::new(&t.artist).font(crate::name_font(&t.artist, 12.0)).color(tok.dim)).truncate()).rect)
+                        }).inner;
+                        if let Some((k, (ot, oa), (nt, na))) = &ghosts {
+                            let k = *k;
+                            let clip = Rect::from_min_max(Pos2::new(title.left(), title.top() - 8.0), Pos2::new(title.left() + text_w, artist.bottom() + 8.0));
+                            let p = ui.painter().with_clip_rect(clip);
+                            let line = |s: &str, size: f32, col: Color32, at: Pos2| {
+                                let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), crate::name_font(s, size), col);
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+                                p.galley(at, ui.ctx().fonts(|f| f.layout_job(job)), col);
+                            };
+                            for (s, a, dy) in [((ot, oa), 1.0 - k, -6.0 * k), ((nt, na), k, 6.0 * (1.0 - k))] {
+                                line(s.0.as_str(), 15.0, with_alpha(tok.ink, a), title.min + Vec2::new(0.0, dy));
+                                line(s.1.as_str(), 12.0, with_alpha(tok.dim, a), artist.min + Vec2::new(0.0, dy));
+                            }
+                        }
+                        if let Some((p, at)) = self.pickup
+                            && p == i
+                            && self.play_state == PlayState::Stopped
+                        {
+                            let s = at.as_secs();
+                            ui.label(RichText::new(format!("Play picks up at {}:{:02}", s / 60, s % 60)).size(11.0).color(accent));
+                        }
                     } else {
                         ui.label(RichText::new("Nothing playing").size(14.0).color(tok.faint));
                     }
@@ -1748,16 +2534,31 @@ impl MoosikApp {
             let cur = ui.cursor().min.x;
             ui.add_space((centre - 112.0 - cur).max(8.0));
             let hover = tok.chip;
-            if self.fx_round(ui, "prev", Icon::Prev, "Previous", 44.0, Color32::TRANSPARENT, hover, tok.ink, true)
+            // Clicked, an arrow hops a few points its way and back.
+            let nudge_secs = self.shell_secs(140.0);
+            let nudge = |t: Option<f32>, dir: f32| Vec2::new(dir * 3.5 * t.map_or(0.0, |t| (std::f32::consts::PI * ease_out_quart(t)).sin()), 0.0);
+            let dx = nudge(self.shell.kick_t("prev_nudge", nudge_secs), -1.0);
+            if self.fx_round_with(ui, "prev", "Previous", 44.0, Color32::TRANSPARENT, hover, tok.ink, true,
+                |p, c, s, ink, ang| paint_icon(p, c + dx, s, Icon::Prev, ink, ang))
                 .on_hover_text("Previous").clicked() {
+                self.shell.kick("prev_nudge");
                 self.burst_at_pointer(ui.ctx(), accent, 10, 0.7, Some(-1.0));
                 self.prev_track();
             }
             let playing = self.play_state == PlayState::Playing;
             let ring = if playing { 2.0 + 3.0 * self.shell.energy } else { 0.0 };
-            let (icon, name) = if playing { (Icon::Pause, "Pause") } else { (Icon::Play, "Play") };
-            let play = self.fx_round(ui, "play", icon, name, 50.0, tok.ink, tok.ink, tok.bg, true)
+            let name = if playing { "Pause" } else { "Play" };
+            // The triangle folds into two bars (and back) whatever flipped it,
+            // and the glyph squishes when pressed.
+            let morph = self.shell.tween("play_morph", if playing { 1.0 } else { 0.0 }, self.shell_secs(180.0), ease_out_quart);
+            let squish_secs = self.shell_secs(260.0);
+            let squish = self.shell.kick_t("play_squish", squish_secs).map_or(1.0, |t| lerp(0.92, 1.0, ease_out_back(t)));
+            let play = self.fx_round_with(ui, "play", name, 50.0, tok.ink, tok.ink, tok.bg, true,
+                |p, c, s, ink, ang| paint_play_morph(p, c, s * squish, morph, ink, ang))
                 .on_hover_text(name);
+            if play.clicked() {
+                self.shell.kick("play_squish");
+            }
             if ring > 0.0 {
                 ui.painter().circle_stroke(play.rect.center(), 25.0 + ring * 0.5, Stroke::new(ring, with_alpha(accent, 0.25)));
             }
@@ -1777,8 +2578,11 @@ impl MoosikApp {
                 }
             }
             self.charge_play(ui, &play, accent);
-            if self.fx_round(ui, "next", Icon::Next, "Next", 44.0, Color32::TRANSPARENT, hover, tok.ink, true)
+            let dx = nudge(self.shell.kick_t("next_nudge", nudge_secs), 1.0);
+            if self.fx_round_with(ui, "next", "Next", 44.0, Color32::TRANSPARENT, hover, tok.ink, true,
+                |p, c, s, ink, ang| paint_icon(p, c + dx, s, Icon::Next, ink, ang))
                 .on_hover_text("Next").clicked() {
+                self.shell.kick("next_nudge");
                 self.burst_at_pointer(ui.ctx(), accent, 10, 0.7, Some(1.0));
                 self.skip_next();
             }
@@ -1807,7 +2611,7 @@ impl MoosikApp {
                 let mut vol = if locked { 1.0 } else { self.volume };
                 ui.spacing_mut().slider_width = if compact { 64.0 } else { 96.0 };
                 let slider = ui.add_enabled(!locked, egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
-                let (slider_rect, slider_hot) = (slider.rect, slider.hovered() || slider.dragged());
+                let (slider_rect, slider_hot, slider_drag) = (slider.rect, slider.hovered() || slider.dragged(), slider.dragged());
                 // Too short to land on every percent by dragging; the wheel steps by one.
                 let wheel = if slider.hovered() { ui.input(|i| i.raw_scroll_delta.y) } else { 0.0 };
                 if !locked && wheel != 0.0 {
@@ -1822,8 +2626,49 @@ impl MoosikApp {
                     self.volume = vol;
                 }
                 let (r, spk) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                // Pointed at or dragged, the slider says how loud.
-                if !locked && (slider_hot || spk.hovered()) {
+                // Dragged or wheeled, a bubble rides the knob with the level; it
+                // fades 600 ms after letting go.
+                if !locked && (slider_drag || wheel != 0.0) {
+                    self.shell.vol_bubble = Some(self.shell.now());
+                }
+                let fade = self.shell_secs(600.0);
+                let since = self.shell.vol_bubble.map(|at| self.shell.now().saturating_duration_since(at).as_secs_f32());
+                let bubble = match since {
+                    Some(_) if slider_drag => 1.0,
+                    Some(s) if fade > 0.0 && s < fade => 1.0 - s / fade,
+                    _ => 0.0,
+                };
+                // Not held, a shown bubble is fading: it needs the next frames
+                // even when nothing else moves (a wheel turn while paused shows
+                // it at full strength first).
+                if bubble <= 0.0 {
+                    self.shell.vol_bubble = None;
+                } else if !slider_drag {
+                    self.shell.animating = true;
+                }
+                if !locked && bubble > 0.0 {
+                    let hr = slider_rect.height() / 2.5;
+                    let x = lerp(slider_rect.left() + hr, slider_rect.right() - hr, self.volume.clamp(0.0, 1.0));
+                    let tip = Pos2::new(x, slider_rect.top() - 4.0 - 3.0 * (1.0 - bubble));
+                    let db = if self.volume > 0.0 { format!("{:+.1} dB", 20.0 * self.volume.log10()) } else { "mute".into() };
+                    let p = ui.ctx().layer_painter(LayerId::new(egui::Order::Foreground, Id::new("shell_vol_bubble")));
+                    let g = p.layout_no_wrap(format!("{db} · {:.0}%", self.volume * 100.0), egui::FontId::proportional(11.0), with_alpha(tok.bg, bubble));
+                    let body = Rect::from_center_size(tip - Vec2::new(0.0, 4.0 + g.size().y / 2.0 + 3.0), g.size() + Vec2::new(12.0, 6.0));
+                    p.rect_filled(body, 6, with_alpha(tok.ink, 0.92 * bubble));
+                    p.add(egui::Shape::convex_polygon(vec![tip - Vec2::new(4.0, 4.5), tip - Vec2::new(-4.0, 4.5), tip], with_alpha(tok.ink, 0.92 * bubble), Stroke::NONE));
+                    p.galley(body.center() - g.size() / 2.0, g, tok.bg);
+                }
+                // Hit zero: the speaker shakes its head once.
+                let vol_now = if locked { 1.0 } else { self.volume };
+                if vol_now <= 0.0 && self.shell.vol_prev > 0.0 {
+                    self.shell.kick("spk_wobble");
+                }
+                self.shell.vol_prev = vol_now;
+                let wobble_secs = self.shell_secs(450.0);
+                let wobble = self.shell.kick_t("spk_wobble", wobble_secs)
+                    .map_or(0.0, |t| 0.3 * (t * 3.0 * std::f32::consts::TAU).sin() * (1.0 - t));
+                // Pointed at, the slider says how loud.
+                if !locked && bubble <= 0.0 && (slider_hot || spk.hovered()) {
                     ui.ctx().layer_painter(LayerId::new(egui::Order::Foreground, Id::new("shell_vol_pct")))
                         .text(slider_rect.center_top() - Vec2::new(0.0, 3.0), egui::Align2::CENTER_BOTTOM,
                             format!("{}%", (vol * 100.0).round()), egui::FontId::proportional(11.0), tok.ink);
@@ -1853,21 +2698,35 @@ impl MoosikApp {
                 // It sags as the volume goes down, then keels over at zero.
                 let sag = if toys { (1.0 - vol).powf(1.5) } else { 0.0 };
                 let c = r.center() + Vec2::new(0.0, 2.0 * sag + 3.0 * fall);
-                let ang = 0.35 * sag * (1.0 - fall) - fall * std::f32::consts::FRAC_PI_2;
+                let ang = 0.35 * sag * (1.0 - fall) - fall * std::f32::consts::FRAC_PI_2 + wobble;
                 let size = 22.0 * (1.0 + if toys { 0.8 * peek } else { 0.0 });
                 paint_speaker(ui.painter(), c - Vec2::new(0.0, 10.0 * peek * f32::from(toys)), size, vol, toys, shades, tok.dim, tok.bg, ang);
+                if self.cans_shown() && fall < 0.5 {
+                    pro_toys::paint_cans(ui.painter(), c - Vec2::new(0.0, 10.0 * peek * f32::from(toys)), size, tok.dim, accent);
+                }
                 // On the right days, the speaker dresses up.
                 let (month, day, _) = local_time();
                 let hat = match (month, day) {
                     (10, 31) => 1,
                     (12, 24..=26) => 2,
+                    (3, 28) => 3,
                     _ => 0,
                 };
-                if hat != 0 && self.toy("seasons") && fall < 0.5 {
-                    self.found("seasons");
+                let which = if hat == 3 { "birthday" } else { "seasons" };
+                if hat != 0 && self.toy(which) && fall < 0.5 {
+                    self.found(which);
                     let top = c - Vec2::new(0.0, 10.0 * peek * f32::from(toys) + size * 0.42);
                     let hp = ui.ctx().layer_painter(LayerId::new(egui::Order::Foreground, Id::new("shell_hat")));
-                    if hat == 1 {
+                    if hat == 3 {
+                        // Moosik began on 28 March 2026: a cake, its candle lit.
+                        let cake = Rect::from_center_size(top + Vec2::new(0.0, -2.0), Vec2::new(12.0, 6.0));
+                        hp.rect_filled(cake, 1, Color32::from_rgb(250, 228, 205));
+                        hp.rect_filled(Rect::from_min_max(cake.left_top(), cake.right_top() + Vec2::new(0.0, 2.0)), 1, Color32::from_rgb(240, 140, 170));
+                        hp.line_segment([top + Vec2::new(0.0, -5.0), top + Vec2::new(0.0, -9.0)], Stroke::new(1.2, Color32::from_rgb(120, 170, 255)));
+                        let flicker = (ui.input(|i| i.time) as f32 * 9.0).sin() * 0.4;
+                        hp.circle_filled(top + Vec2::new(flicker, -10.5), 1.4, Color32::from_rgb(255, 200, 60));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+                    } else if hat == 1 {
                         // A pumpkin, with its stalk.
                         let orange = Color32::from_rgb(242, 140, 40);
                         hp.add(egui::Shape::ellipse_filled(top, Vec2::new(5.5, 4.2), orange));
@@ -1924,7 +2783,7 @@ impl MoosikApp {
                 let left = match self.sleep_deadline {
                     Some(dl) => Some(dl.saturating_duration_since(Instant::now())),
                     None if self.sleep_end_of_track && self.play_state == PlayState::Playing =>
-                        self.current_duration().map(|d| d.saturating_sub(self.elapsed())),
+                        self.current_duration().map(|d| d.saturating_sub(self.elapsed_display())),
                     None => None,
                 };
                 if self.toy("yawn") && left.is_some_and(|l| l.as_secs_f32() < 10.0) {
@@ -1939,8 +2798,8 @@ impl MoosikApp {
                     for k in 0..3 {
                         let f = (t * 0.5 + k as f32 / 3.0).fract();
                         let q = sleep.rect.center_top() + Vec2::new(6.0 + 8.0 * f + 2.0 * (f * 9.0).sin(), -4.0 - 26.0 * f);
-                        zp.text(q, egui::Align2::CENTER_CENTER, "z", egui::FontId::proportional(9.0 + 6.0 * f),
-                            with_alpha(accent, (1.0 - f) * (f * 6.0).min(1.0)));
+                        scaled_text(&zp, q, egui::Align2::CENTER_CENTER, "z", egui::FontId::proportional(15.0),
+                            with_alpha(accent, (1.0 - f) * (f * 6.0).min(1.0)), (9.0 + 6.0 * f) / 15.0);
                     }
                     self.shell.animating = true;
                 }
@@ -1996,6 +2855,24 @@ impl MoosikApp {
                         self.shell.ab_dizzy = None;
                     }
                 }
+                let shuffle = self.fx_round(ui, "shuffle", Icon::Shuffle, "Shuffle", 34.0, Color32::TRANSPARENT, hover, tok.ink, self.playlist.len() > 1)
+                    .on_hover_text("Shuffle the queue (the playing song stays first)");
+                if shuffle.clicked() {
+                    self.shuffle_playlist();
+                    if self.toy("dice") {
+                        self.found("dice");
+                        let face = 1 + (ui.input(|i| i.time) * 1000.0) as u32 % 6;
+                        self.shell.dice = Some((Instant::now(), shuffle.rect.center(), face));
+                    }
+                }
+                if let Some((at, from, face)) = self.shell.dice {
+                    if paint_dice(&ui.ctx().layer_painter(LayerId::new(egui::Order::Foreground, Id::new("dice"))),
+                        from, at.elapsed().as_secs_f32(), face, tok.ink, tok.bg) {
+                        self.shell.animating = true;
+                    } else {
+                        self.shell.dice = None;
+                    }
+                }
                 let (icon, tip, lit) = match self.loop_mode {
                     LoopMode::Sequential => (Icon::Sequential, "In order, stop at the end (click: repeat all)", false),
                     LoopMode::RepeatAll => (Icon::Repeat, "Repeat all (click: repeat one)", true),
@@ -2040,7 +2917,7 @@ impl MoosikApp {
         ui.painter().rect(card, 20, tok.scrim, Stroke::new(1.0, tok.line), egui::StrokeKind::Inside);
         let inner = card.shrink2(Vec2::new(36.0, 28.0));
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-        let pos = self.elapsed();
+        let pos = self.elapsed_display();
         if let Some(i) = self.current_index {
             let t = &self.playlist[i];
             let tref = lyrics::ui::TrackRef { path: &t.path, title: &t.title, artist: &t.artist, album: &t.album, duration: t.duration };
@@ -2224,7 +3101,7 @@ impl MoosikApp {
         let Some(i) = self.current_index else { return };
         let t = &self.playlist[i];
         let tref = lyrics::ui::TrackRef { path: &t.path, title: &t.title, artist: &t.artist, album: &t.album, duration: t.duration };
-        let pos = self.elapsed();
+        let pos = self.elapsed_display();
         let lines = self.lyrics_window.nearby_lines(tref, pos, 0, 0);
         let Some((_, text, translation, _)) = lines.into_iter().find(|l| l.0 == 0) else { return };
         let now = Instant::now();
@@ -2280,8 +3157,11 @@ impl MoosikApp {
     fn library_ui(&mut self, ui: &mut egui::Ui, tok: &Tokens, accent: Color32) {
         let area = ui.max_rect().shrink2(Vec2::new(20.0, 16.0));
         // A narrow window drops the inspector first, then the sidebar.
-        let side_w = if area.width() < 980.0 { 0.0 } else { 210.0 };
-        let inspector_w = if area.width() < 760.0 { 0.0 } else { 300.0 };
+        let v = &self.appearance.visual;
+        let (sw, iw) = (v.sidebar_w.clamp(170.0, 340.0), v.inspector_w.clamp(240.0, 520.0));
+        // The list keeps at least 400 points; the panels give way first.
+        let side_w = if area.width() < 980.0 - 210.0 + sw - 300.0 + iw { 0.0 } else { sw };
+        let inspector_w = if area.width() < 760.0 - 300.0 + iw { 0.0 } else { iw };
         let gap = 16.0;
         let side = Rect::from_min_size(area.min, Vec2::new(side_w, area.height()));
         let left = if side_w > 0.0 { side.right() + gap } else { area.left() };
@@ -2292,6 +3172,7 @@ impl MoosikApp {
         if side_w > 0.0 {
             ui.painter().rect(side, 18, tok.scrim, Stroke::new(1.0, tok.line), egui::StrokeKind::Inside);
             let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink(12.0)));
+            self.library_sidebar(&mut sui, tok, accent);
             self.playlist_sidebar(&mut sui, tok, accent);
             self.sources_sidebar(&mut sui, tok, accent);
         }
@@ -2300,24 +3181,33 @@ impl MoosikApp {
         // Without the sidebar, its Sources move into a switch above the list.
         if side_w == 0.0 {
             pui.horizontal(|ui| {
-                if ui.selectable_label(!self.shell.yt.open, "Queue").clicked() {
+                let (lib, yt) = (self.shell.lib.view.is_some(), self.shell.yt.open);
+                if ui.selectable_label(!lib && !yt, "Queue").clicked() {
                     self.shell.yt.open = false;
+                    self.shell.lib.view = None;
                 }
-                if ui.selectable_label(self.shell.yt.open, "YouTube").clicked() {
+                if ui.selectable_label(lib, "Albums").clicked() {
+                    self.shell.yt.open = false;
+                    self.shell.lib.view = Some(library_ui::View::Albums);
+                }
+                if ui.selectable_label(yt, "YouTube").clicked() {
                     self.shell.yt.open = true;
+                    self.shell.lib.view = None;
                 }
             });
             pui.add_space(4.0);
         }
         // With the sidebar, the saved playlists live there, not above the list.
-        if self.shell.yt.open {
+        if self.shell.lib.view.is_some() {
+            self.music_library_ui(&mut pui, tok, accent);
+        } else if self.shell.yt.open {
             self.youtube_ui(&mut pui, tok, accent);
         } else if side_w > 0.0 {
             self.playlist_list_ui(&mut pui);
         } else {
             self.playlist_ui(&mut pui);
         }
-        if self.playlist.is_empty() && !self.shell.yt.open {
+        if self.playlist.is_empty() && !self.shell.yt.open && self.shell.lib.view.is_none() {
             self.empty_box(ui, list, tok, accent);
         }
         if self.play_state == PlayState::Playing && self.toy("row_eq") {
@@ -2373,6 +3263,7 @@ impl MoosikApp {
                     }
                     if resp.clicked() {
                         self.shell.yt.open = false;
+                        self.shell.lib.view = None;
                         if !active {
                             pick = Some(idx);
                         }
@@ -2394,6 +3285,9 @@ impl MoosikApp {
                 if self.show_save_playlist_input && self.playlist_name_buf.is_empty() {
                     self.playlist_name_buf = "My Playlist".to_string();
                 }
+            }
+            if !self.playlist.is_empty() && ui.button("Export…").on_hover_text("Save the queue as an M3U8 file other players can open").clicked() {
+                self.export_m3u();
             }
             if let Some(idx) = self.active_saved_playlist {
                 if !self.playlist.is_empty() && ui.button("Update").on_hover_text("Overwrite it with the queue").clicked() {
@@ -2851,8 +3745,8 @@ impl MoosikApp {
                 self.found("mono_nap");
                 for i in 0..3 {
                     let ph = (t * 0.5 + i as f32 / 3.0).fract();
-                    p.text(sq.center_top() + Vec2::new(8.0 + 14.0 * ph, 16.0 - 14.0 * ph), egui::Align2::CENTER_CENTER, "z",
-                        egui::FontId::proportional(9.0 + 5.0 * ph), with_alpha(tok.dim, 1.0 - ph));
+                    scaled_text(&p, sq.center_top() + Vec2::new(8.0 + 14.0 * ph, 16.0 - 14.0 * ph), egui::Align2::CENTER_CENTER, "z",
+                        egui::FontId::proportional(14.0), with_alpha(tok.dim, 1.0 - ph), (9.0 + 5.0 * ph) / 14.0);
                 }
             }
         } else {
@@ -2873,7 +3767,7 @@ impl MoosikApp {
         let rumble = live.bands[0].level.is_finite() && live.bands[0].level >= top - 1.5 && self.toy("rumble");
         if rumble {
             self.found("rumble");
-            self.shell.animating = true;
+            self.shell.ambient = true;
         }
         let t = ui.input(|i| i.time) as f32;
         let live = &self.shell.live;
@@ -2962,6 +3856,26 @@ impl MoosikApp {
             });
             ai.beats_job = Some((path, rx));
         }
+    }
+
+    /// Hand the whole-track view the current song's key, parts and chords,
+    /// once each time they change.
+    fn sync_spectrum_marks(&mut self) {
+        let here = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
+        let ai = &self.shell.chord_ai;
+        let chords = ai.track.as_ref().filter(|(p, _)| Some(p) == here.as_ref()).and_then(|(_, r)| r.as_ref().ok());
+        let parts = ai.beats.as_ref().filter(|(p, _)| Some(p) == here.as_ref()).and_then(|(_, b)| b.as_ref()).map(|b| &b.sections);
+        let sent = here.clone().map(|p| (p, chords.map_or(0, Vec::len), parts.map_or(0, Vec::len)));
+        if sent == ai.marks_sent {
+            return;
+        }
+        let marks = crate::spectrum::wholetrack_marks::Marks {
+            key: chords.and_then(|c| crate::chords::song_key(c)),
+            chords: std::sync::Arc::new(chords.map(|c| c.iter().map(|s| (s.start, s.end, crate::chords::display(s.name))).collect()).unwrap_or_default()),
+            sections: std::sync::Arc::new(parts.map(|s| s.iter().map(|x| (x.start, x.end, x.label)).collect()).unwrap_or_default()),
+        };
+        self.spectrum_window.whole_track.marks = marks;
+        self.shell.chord_ai.marks_sent = sent;
     }
 
     fn tick_chords(&mut self) {
@@ -3053,7 +3967,7 @@ impl MoosikApp {
         if let Some((_, Some(b))) = self.shell.chord_ai.beats.as_ref().filter(|(p, _)| Some(p) == here.as_ref()) {
             let x = title.right() + 34.0;
             let g = p.text(Pos2::new(x + 10.0, title.center().y), egui::Align2::LEFT_CENTER, format!("{:.0} BPM", b.bpm), egui::FontId::proportional(11.0), tok.dim);
-            let pulse = crate::beats::last_beat(&b.at, self.elapsed().as_secs_f32())
+            let pulse = crate::beats::last_beat(&b.at, self.elapsed_display().as_secs_f32())
                 .filter(|_| self.play_state == PlayState::Playing)
                 .map_or(0.0, |(_, since)| (-since / 0.12).exp());
             let c = Pos2::new(x + 2.0, g.center().y);
@@ -3061,8 +3975,8 @@ impl MoosikApp {
             let playing = self.play_state == PlayState::Playing;
             if playing && (118.0..=130.0).contains(&b.bpm) && self.toy("disco") {
                 self.found("disco");
-                self.shell.animating = true;
-                let t = self.elapsed().as_secs_f32();
+                self.shell.ambient = true;
+                let t = self.elapsed_display().as_secs_f32();
                 let r = 5.0 + 1.0 * pulse;
                 p.circle_filled(c, r, Color32::from_rgb(0xc8, 0xcc, 0xd8));
                 // Mirror tiles: a few glints that turn with the ball.
@@ -3144,7 +4058,7 @@ impl MoosikApp {
         }
         // The chord, popping in when it changes: the model's when it has
         // worked the track out, otherwise the live guess.
-        let elapsed = self.elapsed().as_secs_f32();
+        let elapsed = self.elapsed_display().as_secs_f32();
         let path = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
         let segs: Option<Vec<crate::chords::Segment>> = self.shell.chord_ai.track.as_ref()
             .filter(|(p, _)| Some(p) == path.as_ref()).and_then(|(_, r)| r.as_ref().ok()).cloned();
@@ -3220,9 +4134,8 @@ impl MoosikApp {
                 } else {
                     Vec2::ZERO
                 };
-                let g = p.layout_no_wrap(shown, egui::FontId::proportional(40.0 * s), ink);
-                let gr = egui::Align2::CENTER_CENTER.anchor_size(cc + wob, g.size());
-                p.galley(gr.min, g, ink);
+                // Laid out at its full size and scaled while it pops.
+                let gr = scaled_text(&p, cc + wob, egui::Align2::CENTER_CENTER, shown, egui::FontId::proportional(40.0), ink, s);
                 if rush && age < 1.2 {
                     p.text(gr.right_top() + Vec2::new(4.0, 2.0), egui::Align2::LEFT_TOP, "!!", small.clone(), with_alpha(accent, 1.0 - age / 1.2));
                 }
@@ -3240,20 +4153,27 @@ impl MoosikApp {
                             with_alpha(Color32::from_rgb(0xe0, 0x4a, 0x4a), 0.85), Stroke::NONE));
                     }
                 }
+                // The toys that keep moving on their own (suspense, bow,
+                // sparkle, chord_nap) run only while music is actually
+                // playing; paused, they would ask for frames forever.
+                #[cfg(test)]
+                let active_play = self.play_state == PlayState::Playing || crate::v163r2_piece3_legacy();
+                #[cfg(not(test))]
+                let active_play = self.play_state == PlayState::Playing;
                 // Suspended: it waits to resolve, and so do the dots.
-                if ch.contains("sus") && self.toy("suspense") {
+                if active_play && ch.contains("sus") && self.toy("suspense") {
                     self.found("suspense");
-                    self.shell.animating = true;
+                    self.shell.ambient = true;
                     let n = ((age * 2.5) as usize % 3) + 1;
                     p.text(gr.right_center() + Vec2::new(4.0, 6.0), egui::Align2::LEFT_CENTER, ".".repeat(n), egui::FontId::proportional(18.0), tok.dim);
                 }
                 // The song's last chord takes a bow.
                 let left_s = self.current_duration().map_or(f32::MAX, |d| d.as_secs_f32() - elapsed);
-                if segs.is_some() && next.is_none() && left_s < 8.0 && self.toy("bow") {
+                if active_play && segs.is_some() && next.is_none() && left_s < 8.0 && self.toy("bow") {
                     self.found("bow");
                     self.shell.animating = true;
                     let q = (1.0 - left_s / 8.0).clamp(0.0, 1.0);
-                    p.text(gr.center_bottom() + Vec2::new(0.0, 4.0), egui::Align2::CENTER_TOP, "fin.", egui::FontId::proportional(11.0 + 3.0 * q), with_alpha(accent, q));
+                    scaled_text(&p, gr.center_bottom() + Vec2::new(0.0, 4.0), egui::Align2::CENTER_TOP, "fin.", egui::FontId::proportional(14.0), with_alpha(accent, q), (11.0 + 3.0 * q) / 14.0);
                 }
                 // The key's own chord: home.
                 let key = self.shell.live.key.filter(|k| k.fit > 0.6);
@@ -3299,9 +4219,9 @@ impl MoosikApp {
                     p.add(egui::Shape::closed_line(pts, Stroke::new(1.5, with_alpha(Color32::from_rgb(0xff, 0xd8, 0x6a), 0.85))));
                 }
                 // Augmented: a little extra sparkle.
-                if ch.contains("aug") && self.toy("sparkle") {
+                if active_play && ch.contains("aug") && self.toy("sparkle") {
                     self.found("sparkle");
-                    self.shell.animating = true;
+                    self.shell.ambient = true;
                     let t = ui.input(|i| i.time) as f32;
                     for (k, d) in [Vec2::new(-0.55, -0.45), Vec2::new(0.6, -0.35), Vec2::new(0.5, 0.5), Vec2::new(-0.6, 0.4)].into_iter().enumerate() {
                         let a = ((t * 3.0 + k as f32 * 1.7).sin() * 0.5 + 0.5).powi(2);
@@ -3312,15 +4232,15 @@ impl MoosikApp {
                         p.line_segment([c - Vec2::Y * s, c + Vec2::Y * s], Stroke::new(1.0, col));
                     }
                 }
-                // One chord for ages: it nods off.
-                if age > 12.0 && self.toy("chord_nap") {
+                // One chord for ages: it nods off (only while music is actually playing).
+                if active_play && age > 12.0 && self.toy("chord_nap") {
                     self.found("chord_nap");
-                    self.shell.animating = true;
+                    self.shell.ambient = true;
                     let t = ui.input(|i| i.time) as f32;
                     for k in 0..3 {
                         let q = (t * 0.5 + k as f32 / 3.0).fract();
                         let at = gr.right_top() + Vec2::new(6.0 + 14.0 * q, 10.0 - 22.0 * q);
-                        p.text(at, egui::Align2::CENTER_CENTER, "z", egui::FontId::proportional(9.0 + 6.0 * q), with_alpha(tok.dim, 1.0 - q));
+                        scaled_text(&p, at, egui::Align2::CENTER_CENTER, "z", egui::FontId::proportional(15.0), with_alpha(tok.dim, 1.0 - q), (9.0 + 6.0 * q) / 15.0);
                     }
                 }
                 if pop && age < 0.9 {
@@ -3329,12 +4249,21 @@ impl MoosikApp {
                 }
             }
             None => {
-                let since = *self.shell.nc_since.get_or_insert(now);
+                #[cfg(test)]
+                let active_play = self.play_state == PlayState::Playing || crate::v163r2_piece3_legacy();
+                #[cfg(not(test))]
+                let active_play = self.play_state == PlayState::Playing;
+                let since = if active_play {
+                    *self.shell.nc_since.get_or_insert(now)
+                } else {
+                    self.shell.nc_since = None;
+                    now
+                };
                 let quiet = now.duration_since(since).as_secs_f32();
                 // A long stretch with no chord: a tumbleweed rolls through.
-                if quiet > 6.0 && self.toy("tumbleweed") {
+                if active_play && quiet > 6.0 && self.toy("tumbleweed") {
                     self.found("tumbleweed");
-                    self.shell.animating = true;
+                    self.shell.ambient = true;
                     let q = ((quiet - 6.0) / 5.0).fract();
                     let x = left.left() + (left.width() + 20.0) * q - 10.0;
                     let y = cc.y + 16.0 - ((q * 9.0 * std::f32::consts::PI).sin().abs() * 8.0);
@@ -3451,8 +4380,8 @@ impl MoosikApp {
             let col = if on { accent } else { tok.dim };
             p.line_segment([wc + d * r0, wc + d * (r0 + (r1 - r0) * v)], Stroke::new(if on { 4.0 } else { 3.0 }, with_alpha(col, 0.35 + 0.65 * v)));
             let tonic = live.key.is_some_and(|k| k.root == pc);
-            let ink = if on { tok.ink } else if tonic { accent } else { tok.faint };
-            p.text(wc + d * (r1 + 9.0), egui::Align2::CENTER_CENTER, crate::spectrum::NOTE_NAMES[pc], egui::FontId::proportional(10.0), ink);
+            let ink = if on { tok.ink } else if tonic { accent } else { tok.dim };
+            p.text(wc + d * (r1 + 10.0), egui::Align2::CENTER_CENTER, crate::spectrum::NOTE_NAMES[pc], egui::FontId::proportional(if on { 14.0 } else { 12.0 }), ink);
         }
     }
 
@@ -3662,8 +4591,11 @@ impl MoosikApp {
         let amp = ding.map_or(0.0, |t| 2.2 * (1.0 - t / 1.4)) + if playing { 1.4 * self.shell.energy } else { 0.0 };
         let t = ui.input(|i| i.time) as f32;
         let buzz = amp * (t * 70.0).sin();
-        if amp > 0.01 {
+        // Struck, it rings for a moment; humming along, it moves with the music.
+        if ding.is_some() {
             self.shell.animating = true;
+        } else if amp > 0.01 {
+            self.shell.ambient = true;
         }
         let col = if ding.is_some() { accent } else { tok.dim };
         let st = Stroke::new(1.8, col);
@@ -3689,7 +4621,7 @@ impl MoosikApp {
         let Some(i) = self.current_index else { return };
         let t = &self.playlist[i];
         let tref = lyrics::ui::TrackRef { path: &t.path, title: &t.title, artist: &t.artist, album: &t.album, duration: t.duration };
-        let pos = self.elapsed();
+        let pos = self.elapsed_display();
         let lines = self.lyrics_window.nearby_lines(tref, pos, 1, 2);
         let Some(cur) = lines.iter().find(|l| l.0 == 0) else { return };
         let now = Instant::now();
@@ -3741,31 +4673,37 @@ impl MoosikApp {
             let font = crate::name_font(text, size);
             let lit = with_alpha(lerp_color(accent, Color32::WHITE, 0.4), a);
             let base = with_alpha(ink, a);
-            let mut job = egui::text::LayoutJob::default();
+            // Laid out colourless, so the fade and the karaoke split leave
+            // the galley cache alone: the colour comes at paint time, and the
+            // sung part is the same galley again, lit and clipped at the split.
+            let mut job = egui::text::LayoutJob::simple_singleline(text.clone(), font, Color32::PLACEHOLDER);
             job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
             job.halign = egui::Align::Center;
-            let fmt = |c| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
-            match upto {
-                Some(u) => {
-                    job.append(&text[..*u], 0.0, fmt(lit));
-                    job.append(&text[*u..], 0.0, fmt(base));
-                }
-                None => job.append(text, 0.0, fmt(base)),
-            }
             let g = ctx.fonts(|f| f.layout_job(job));
             let at = Pos2::new(canvas.center().x, y);
             outline(&painter, at, &g, shadow);
-            painter.galley(at, g.clone(), base);
+            match upto {
+                Some(u) => {
+                    // Left of the split lit, right of it plain; never both.
+                    let split = at.x + g.pos_from_ccursor(egui::text::CCursor::new(text[..*u].chars().count())).min.x;
+                    let c = painter.clip_rect();
+                    let (sung, rest) = (Rect::from_min_max(c.min, Pos2::new(split.min(c.max.x), c.max.y)),
+                        Rect::from_min_max(Pos2::new(split.max(c.min.x), c.min.y), c.max));
+                    painter.with_clip_rect(sung).galley(at, g.clone(), lit);
+                    painter.with_clip_rect(rest).galley(at, g.clone(), base);
+                }
+                None => painter.galley(at, g.clone(), base),
+            }
             y += g.size().y + 2.0;
             if let Some(tr) = translation {
                 let tf = crate::name_font(tr, size * 0.72);
-                let mut job = egui::text::LayoutJob::simple_singleline(tr.clone(), tf, with_alpha(ink, a * 0.8));
+                let mut job = egui::text::LayoutJob::simple_singleline(tr.clone(), tf, Color32::PLACEHOLDER);
                 job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
                 job.halign = egui::Align::Center;
                 let g = ctx.fonts(|f| f.layout_job(job));
                 let at = Pos2::new(canvas.center().x, y);
                 outline(&painter, at, &g, shadow);
-                painter.galley(at, g.clone(), base);
+                painter.galley(at, g.clone(), with_alpha(ink, a * 0.8));
                 y += g.size().y;
             }
             y += 6.0;
@@ -3777,6 +4715,14 @@ impl MoosikApp {
     #[allow(clippy::too_many_arguments)]
     fn fx_round(&mut self, ui: &mut egui::Ui, key: &'static str, icon: Icon, label: &str, size: f32,
                 fill: Color32, hover: Color32, ink: Color32, enabled: bool) -> egui::Response {
+        self.fx_round_with(ui, key, label, size, fill, hover, ink, enabled, |p, c, s, ink, ang| paint_icon(p, c, s, icon, ink, ang))
+    }
+
+    /// `fx_round` with its own glyph: `glyph(painter, centre, size, ink, angle)`.
+    #[allow(clippy::too_many_arguments)]
+    fn fx_round_with(&mut self, ui: &mut egui::Ui, key: &'static str, label: &str, size: f32,
+                fill: Color32, hover: Color32, ink: Color32, enabled: bool,
+                glyph: impl FnOnce(&egui::Painter, Pos2, f32, Color32, f32)) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), if enabled { Sense::click() } else { Sense::hover() });
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
         let lift = ui.ctx().animate_bool_with_time(resp.id, enabled && resp.hovered(), self.shell_secs(140.0));
@@ -3818,7 +4764,7 @@ impl MoosikApp {
             painter.circle_filled(rect.center(), r, bg);
         }
         let ink = if enabled { ink } else { with_alpha(ink, 0.35) };
-        paint_icon(painter, rect.center(), size * 0.5 * scale, icon, ink, ang);
+        glyph(painter, rect.center(), size * 0.5 * scale, ink, ang);
         if enabled {
             resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         } else {
@@ -3836,6 +4782,306 @@ impl MoosikApp {
         }
         let close = if close_on_pick { egui::PopupCloseBehavior::CloseOnClick } else { egui::PopupCloseBehavior::CloseOnClickOutside };
         egui::popup_above_or_below_widget(ui, id, resp, egui::AboveOrBelow::Above, close, |ui| body(self, ui));
+    }
+
+    /// A row taken away tumbles off the bottom of the window.
+    pub(crate) fn tumble(&mut self, r: Rect, name: String) {
+        if self.toy("falling") {
+            self.found("falling");
+            self.shell.falling.push((r, name, Instant::now()));
+        }
+    }
+
+    pub(crate) fn welcome_back(&mut self) {
+        if self.toy("welcome") {
+            self.found("welcome");
+            self.shell.welcome = Some(Instant::now());
+        }
+    }
+
+    /// 1.6.3: keys for the modes, Shuffle, the loop, the mini player and full
+    /// screen, and `?` for the list of them all. Not while typing.
+    fn shell_keys(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        if self.shell.keys_open {
+            self.keys_sheet(ctx);
+        }
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let pressed = |k: Key| ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(k));
+        let help = ctx.input(|i| i.key_pressed(Key::Questionmark) || (i.modifiers.shift && i.key_pressed(Key::Slash)));
+        if help {
+            self.shell.keys_open = !self.shell.keys_open;
+        }
+        for (k, mode) in [(Key::Num1, UiMode::Listen), (Key::Num2, UiMode::Library), (Key::Num3, UiMode::Analyze)] {
+            if pressed(k) && self.shell.mini.is_none() {
+                self.set_mode(mode);
+            }
+        }
+        if pressed(Key::S) && self.playlist.len() > 1 {
+            self.shuffle_playlist();
+        }
+        if pressed(Key::L) {
+            self.cycle_loop_mode();
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Z)) {
+            self.undo_queue();
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::M)) {
+            self.set_mini(ctx, self.shell.mini.is_none());
+        }
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
+    }
+
+    /// Every shortcut, as keycaps that light while their key is held.
+    fn keys_sheet(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        // Each keycap and the key that lights it (Ctrl lights with the modifier).
+        const ROWS: &[(&[(&str, Option<Key>)], &str)] = &[
+            (&[("Space", Some(Key::Space))], "Play or pause"),
+            (&[("←", Some(Key::ArrowLeft)), ("→", Some(Key::ArrowRight))], "Back or ahead 5 seconds"),
+            (&[("Ctrl", None), ("←", Some(Key::ArrowLeft)), ("→", Some(Key::ArrowRight))], "Previous or next song"),
+            (&[("↑", Some(Key::ArrowUp)), ("↓", Some(Key::ArrowDown))], "Volume"),
+            (&[("1", Some(Key::Num1)), ("2", Some(Key::Num2)), ("3", Some(Key::Num3))], "Listen, Library, Analyze"),
+            (&[("S", Some(Key::S))], "Shuffle the queue"),
+            (&[("L", Some(Key::L))], "Loop mode"),
+            (&[("Ctrl", None), ("M", Some(Key::M))], "Mini player"),
+            (&[("F11", Some(Key::F11))], "Full screen"),
+            (&[("Ctrl", None), ("F", Some(Key::F))], "Find in the queue"),
+            (&[("Ctrl", None), ("Z", Some(Key::Z))], "Undo Clear All or a removal"),
+            (&[("?", None)], "This list"),
+        ];
+        let dark = self.appearance.theme.is_dark();
+        let tok = Tokens::new(dark);
+        let accent = self.track_accent;
+        let screen = ctx.screen_rect();
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let shade = egui::Area::new(Id::new("keys_shade")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let r = ui.allocate_rect(screen, Sense::click());
+            ui.painter().rect_filled(screen, 0, Color32::from_black_alpha(120));
+            r
+        }).inner;
+        close |= shade.clicked();
+        egui::Area::new(Id::new("keys_sheet")).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            egui::Frame::NONE.fill(tok.bg).stroke(Stroke::new(1.0, tok.line)).corner_radius(18).inner_margin(Margin::same(22)).show(ui, |ui| {
+                ui.label(RichText::new("Keyboard shortcuts").size(18.0).strong().color(tok.ink));
+                ui.add_space(10.0);
+                let down = ui.input(|i| i.keys_down.clone());
+                let ctrl = ui.input(|i| i.modifiers.ctrl);
+                egui::Grid::new("keys_grid").spacing(Vec2::new(18.0, 8.0)).show(ui, |ui| {
+                    for (caps, what) in ROWS {
+                        ui.horizontal(|ui| {
+                            for (cap, key) in caps.iter() {
+                                let lit = match key {
+                                    Some(k) => down.contains(k),
+                                    None => *cap == "Ctrl" && ctrl,
+                                };
+                                keycap(ui, cap, lit, &tok, accent);
+                            }
+                        });
+                        ui.label(RichText::new(*what).size(13.0).color(tok.ink));
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Not while typing in a box. Esc closes.").size(11.0).color(tok.faint));
+            });
+        });
+        if close {
+            self.shell.keys_open = false;
+            ctx.request_repaint();
+        }
+    }
+
+    /// 1.6.3: the mini player, a small window kept above the others; off
+    /// puts the window back as it was.
+    pub(crate) fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
+        use egui::ViewportCommand as V;
+        if on == self.shell.mini.is_some() {
+            return;
+        }
+        if on {
+            let size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size())).unwrap_or(Vec2::new(1300.0, 860.0));
+            self.shell.mini = Some(size);
+            ctx.send_viewport_cmd(V::MinInnerSize(Vec2::new(300.0, 110.0)));
+            ctx.send_viewport_cmd(V::InnerSize(Vec2::new(380.0, 128.0)));
+            ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        } else if let Some(size) = self.shell.mini.take() {
+            ctx.send_viewport_cmd(V::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(V::MinInnerSize(Vec2::new(720.0, 540.0)));
+            ctx.send_viewport_cmd(V::InnerSize(size));
+        }
+    }
+
+    fn mini_ui(&mut self, ctx: &egui::Context, tok: &Tokens, accent: Color32) {
+        let playing = self.play_state == PlayState::Playing;
+        let track = self.current_index.and_then(|i| self.playlist.get(i))
+            .map(|t| (t.path.clone(), t.title.clone(), t.artist.clone(), t.duration));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(tok.bg).inner_margin(Margin::same(10))).show(ctx, |ui| {
+            let full = ui.max_rect();
+            let mut cover = Rect::from_min_size(full.min, Vec2::splat(full.height().min(108.0)));
+            // A little bounce to the beat.
+            if playing && self.toy("mini_bob") {
+                self.found("mini_bob");
+                cover = cover.translate(Vec2::new(0.0, -4.0 * self.shell.energy));
+                self.shell.ambient = true;
+            }
+            ui.painter().rect_filled(cover, 10, tok.chip);
+            match track.as_ref().and_then(|t| self.art_cache.get_or_load(&t.0, ctx)) {
+                Some((tex, w, h)) => {
+                    ui.painter().image(tex, crate::fit_rect_preserve(cover, w, h), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
+                None => paint_note(ui.painter(), cover.center(), 10.0, tok.faint),
+            }
+            let right = Rect::from_min_max(Pos2::new(cover.right() + 12.0, full.top()), full.max);
+            let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right));
+            let (title, artist) = track.as_ref().map_or(("Nothing playing".to_string(), String::new()), |t| (t.1.clone(), t.2.clone()));
+            r.add(egui::Label::new(RichText::new(&title).font(crate::name_font(&title, 15.0)).strong().color(tok.ink)).truncate());
+            r.add(egui::Label::new(RichText::new(&artist).size(12.0).color(tok.dim)).truncate());
+            r.add_space(4.0);
+            r.horizontal(|ui| {
+                let hover = tok.chip;
+                if self.fx_round(ui, "mini_prev", Icon::Prev, "Previous", 30.0, Color32::TRANSPARENT, hover, tok.ink, true).clicked() {
+                    self.prev_track();
+                }
+                let (icon, name) = if playing { (Icon::Pause, "Pause") } else { (Icon::Play, "Play") };
+                if self.fx_round(ui, "mini_play", icon, name, 34.0, tok.ink, tok.ink, tok.bg, true).clicked() {
+                    self.toggle_play_pause();
+                }
+                if self.fx_round(ui, "mini_next", Icon::Next, "Next", 30.0, Color32::TRANSPARENT, hover, tok.ink, true).clicked() {
+                    self.skip_next();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.fx_round(ui, "mini_exit", Icon::Mini, "Full player", 28.0, Color32::TRANSPARENT, hover, tok.dim, true)
+                        .on_hover_text("Back to the full player").clicked() {
+                        self.set_mini(ui.ctx(), false);
+                    }
+                });
+            });
+            let total = track.as_ref().and_then(|t| t.3).map_or(0.0, |d| d.as_secs_f32());
+            let k = if total > 0.0 { (self.elapsed_display().as_secs_f32() / total).clamp(0.0, 1.0) } else { 0.0 };
+            let bar = Rect::from_min_max(Pos2::new(right.left(), right.bottom() - 3.0), right.max);
+            ui.painter().rect_filled(bar, 2, tok.line);
+            ui.painter().rect_filled(Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * k, bar.bottom())), 2, accent);
+        });
+        if playing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// 1.6.3: a box opens under music dragged over the window and pops when
+    /// it is dropped; a sent listen flies off as a paper plane.
+    fn together_toys(&mut self, ctx: &egui::Context) {
+        let accent = self.track_accent;
+        let screen = ctx.screen_rect();
+        let (hovering, dropped) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), !i.raw.dropped_files.is_empty()));
+        if hovering && self.toy("catch") {
+            let p = ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("catch_box")));
+            let t = ctx.input(|i| i.time) as f32;
+            let c = screen.center() + Vec2::new(0.0, 40.0);
+            let ink = Color32::from_gray(230);
+            p.rect_filled(screen, 0, Color32::from_black_alpha(90));
+            let body = Rect::from_center_size(c, Vec2::new(120.0, 80.0));
+            p.rect_stroke(body, 8, Stroke::new(3.0, ink), egui::StrokeKind::Inside);
+            // The flaps, open and flapping a little.
+            let flap = 0.5 + 0.12 * (t * 6.0).sin();
+            for (corner, dir) in [(body.left_top(), -1.0f32), (body.right_top(), 1.0)] {
+                p.line_segment([corner, corner + Vec2::angled(-std::f32::consts::FRAC_PI_2 + dir * flap) * 46.0 + Vec2::new(dir * 10.0, 0.0)],
+                    Stroke::new(3.0, ink));
+            }
+            paint_note(&p, Pos2::new(c.x - 8.0, body.top() - 30.0 + 8.0 * (t * 4.0).sin()), 9.0, accent);
+            p.text(Pos2::new(c.x, body.bottom() + 24.0), egui::Align2::CENTER_TOP, "Drop it in!",
+                egui::FontId::proportional(18.0), ink);
+            ctx.request_repaint();
+        }
+        if dropped && self.toy("catch") {
+            self.found("catch");
+            self.burst(screen.center() + Vec2::new(0.0, 40.0), accent, 24, 0.8, None);
+        }
+        if self.scrobble.sent > self.shell.planes_seen {
+            self.shell.planes_seen = self.scrobble.sent;
+            if self.toy("plane") {
+                self.found("plane");
+                self.shell.plane = Some(Instant::now());
+            }
+        }
+        // A sleep timer's fade dims the room, and the stars come out.
+        let fade = self.sleep_fade();
+        if fade < 1.0 && self.toy("lights_out") {
+            self.found("lights_out");
+            let night = 1.0 - fade;
+            let p = ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("lights_out")));
+            p.rect_filled(screen, 0, Color32::from_black_alpha((night * 110.0) as u8));
+            let t = ctx.input(|i| i.time) as f32;
+            for k in 0..14 {
+                let x = screen.left() + screen.width() * ((k as f32 * 0.618_034).fract());
+                let y = screen.top() + 80.0 + (screen.height() * 0.5) * ((k as f32 * 0.414_213 + 0.1).fract());
+                let tw = 0.5 + 0.5 * (t * 2.0 + k as f32 * 1.7).sin();
+                p.circle_filled(Pos2::new(x, y), 1.2 + tw, Color32::from_white_alpha((night * tw * 220.0) as u8));
+            }
+        }
+        if let Some(at) = self.shell.welcome {
+            let t = at.elapsed().as_secs_f32();
+            if t > 2.5 {
+                self.shell.welcome = None;
+            } else {
+                let p = ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("welcome_back")));
+                let a = if t < 0.3 { t / 0.3 } else { (1.0 - (t - 1.5) / 1.0).clamp(0.0, 1.0) };
+                let pos = Pos2::new(screen.center().x, screen.bottom() - 110.0 - 40.0 * t);
+                p.text(pos, egui::Align2::CENTER_CENTER, "Welcome back", egui::FontId::proportional(18.0), with_alpha(accent, a));
+                for k in 0..5 {
+                    let ang = k as f32 * 1.256 + t * 2.0;
+                    p.circle_filled(pos + Vec2::angled(ang) * (70.0 + 6.0 * (t * 5.0 + k as f32).sin()), 2.2, with_alpha(accent, a * 0.8));
+                }
+                ctx.request_repaint();
+            }
+        }
+        if let Some(at) = self.shell.radio {
+            let t = at.elapsed().as_secs_f32();
+            if t > 3.0 {
+                self.shell.radio = None;
+            } else {
+                let p = ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("radio_tower")));
+                let base = Pos2::new(screen.center().x + 230.0, screen.top() + 46.0);
+                let ink = Color32::from_gray(225);
+                let top = base - Vec2::new(0.0, 26.0);
+                p.line_segment([base + Vec2::new(-9.0, 0.0), top], Stroke::new(2.0, ink));
+                p.line_segment([base + Vec2::new(9.0, 0.0), top], Stroke::new(2.0, ink));
+                p.line_segment([base + Vec2::new(-5.0, -10.0), base + Vec2::new(5.0, -10.0)], Stroke::new(1.5, ink));
+                p.circle_filled(top, 3.0, accent);
+                // Rings going out, fading as they grow.
+                for k in 0..3 {
+                    let r = ((t * 1.4 + k as f32 / 3.0).fract()) * 16.0 + 4.0;
+                    let a = 1.0 - (r - 4.0) / 16.0;
+                    for side in [-1.0f32, 1.0] {
+                        let mid = if side < 0.0 { std::f32::consts::PI } else { 0.0 };
+                        p.add(egui::Shape::line(arc(top, r, mid - 0.6, mid + 0.6, 10), Stroke::new(1.6, with_alpha(accent, a))));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+        if let Some(at) = self.shell.plane {
+            let k = at.elapsed().as_secs_f32() / 3.0;
+            if k >= 1.0 {
+                self.shell.plane = None;
+            } else {
+                let p = ctx.layer_painter(LayerId::new(egui::Order::Foreground, Id::new("paper_plane")));
+                let pos = Pos2::new(screen.left() - 30.0 + k * (screen.width() + 60.0), screen.top() + 70.0 - 40.0 * (k * 3.0).sin().abs());
+                let ink = Color32::from_gray(240);
+                // Two wings, each convex.
+                for tip in [Vec2::new(-10.0, -8.0), Vec2::new(-10.0, 7.0)] {
+                    let pts = vec![pos + Vec2::new(14.0, 0.0), pos + tip, pos + Vec2::new(-4.0, 0.0)];
+                    p.add(egui::Shape::convex_polygon(pts, ink, Stroke::new(1.0, Color32::from_gray(150))));
+                }
+                p.line_segment([pos + Vec2::new(-4.0, 0.0), pos + Vec2::new(14.0, 0.0)], Stroke::new(1.0, Color32::from_gray(150)));
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn burst_at_pointer(&mut self, ctx: &egui::Context, accent: Color32, n: usize, power: f32, dir: Option<f32>) {
@@ -4146,6 +5392,7 @@ impl MoosikApp {
         if !self.shell.particles.is_empty() || !self.shell.ripples.is_empty() {
             self.shell.animating = true;
         }
+        self.paint_pro_toys(ctx);
     }
 
     /// Stroked gently back and forth, the cover gives off hearts.
@@ -4261,7 +5508,8 @@ impl MoosikApp {
         let vinyl = self.shell.tween("vinyl", if self.shell.vinyl && self.toy("vinyl") { 1.0 } else { 0.0 }, self.shell_secs(500.0), ease_out_quart);
         if vinyl > 0.0 && self.play_state == PlayState::Playing {
             self.shell.vinyl_ang = (self.shell.vinyl_ang + dt * 3.5 * vinyl) % std::f32::consts::TAU;
-            self.shell.animating = true;
+            // It turns for as long as the music plays: the playing rate will do.
+            self.shell.ambient = true;
         } else if vinyl < 1.0 && self.shell.vinyl_ang != 0.0 {
             // Off again, it turns back upright.
             let a = self.shell.vinyl_ang;
@@ -4380,8 +5628,8 @@ impl MoosikApp {
                     }
                     None => {
                         ui.painter().add(rounded_quad(rect, radius, None, with_alpha(accent, 0.35), &xf));
-                        ui.painter().text(xf(rect.center()), egui::Align2::CENTER_CENTER, "♪",
-                            egui::FontId::proportional(rect.height() * 0.4 * lift * pulse), tok.ink);
+                        scaled_text(ui.painter(), xf(rect.center()), egui::Align2::CENTER_CENTER, "♪",
+                            egui::FontId::proportional(rect.height() * 0.4), tok.ink, lift * pulse);
                     }
                 }
                 if vinyl > 0.0 {
@@ -4399,8 +5647,8 @@ impl MoosikApp {
                     for i in 0..3 {
                         let f = (now_t * 0.45 + i as f32 / 3.0).fract();
                         let at = xf(rect.right_top()) + Vec2::new(4.0 + f * 22.0, -f * 46.0);
-                        ui.painter().text(at, egui::Align2::CENTER_CENTER, if i % 2 == 0 { "z" } else { "Z" },
-                            egui::FontId::proportional(13.0 + f * 12.0), with_alpha(tok.ink, (f * std::f32::consts::PI).sin()));
+                        scaled_text(ui.painter(), at, egui::Align2::CENTER_CENTER, if i % 2 == 0 { "z" } else { "Z" },
+                            egui::FontId::proportional(25.0), with_alpha(tok.ink, (f * std::f32::consts::PI).sin()), (13.0 + f * 12.0) / 25.0);
                     }
                 }
                 if let Some((plays, at)) = medal {
@@ -4415,10 +5663,10 @@ impl MoosikApp {
                             m + Vec2::new(s * 16.0, 40.0) * pop, m + Vec2::new(s * 6.0, 34.0) * pop], with_alpha(accent, pop.min(1.0)), Stroke::NONE));
                     }
                     ui.painter().circle(m, rr, gold, Stroke::new(2.5 * pop, lerp_color(gold, Color32::BLACK, 0.3)));
-                    ui.painter().text(m - Vec2::new(0.0, 4.0 * pop), egui::Align2::CENTER_CENTER, plays.to_string(),
-                        egui::FontId::proportional((17.0 * pop).max(1.0)), Color32::from_rgb(70, 45, 0));
-                    ui.painter().text(m + Vec2::new(0.0, 11.0 * pop), egui::Align2::CENTER_CENTER, "plays",
-                        egui::FontId::proportional((8.0 * pop).max(1.0)), Color32::from_rgb(70, 45, 0));
+                    scaled_text(ui.painter(), m - Vec2::new(0.0, 4.0 * pop), egui::Align2::CENTER_CENTER, plays,
+                        egui::FontId::proportional(17.0), Color32::from_rgb(70, 45, 0), pop);
+                    scaled_text(ui.painter(), m + Vec2::new(0.0, 11.0 * pop), egui::Align2::CENTER_CENTER, "plays",
+                        egui::FontId::proportional(8.0), Color32::from_rgb(70, 45, 0), pop);
                 }
             });
         if toy_on {
@@ -4643,13 +5891,13 @@ fn paint_meme(p: &egui::Painter, c: Pos2, t: f32, meme: u8, ink: Color32, accent
     if meme == 1 {
         // "bye~", drifting off to the right with a little wave.
         let q = c + Vec2::new(30.0 * t, -14.0 * t + 3.0 * (t * 12.0).sin());
-        p.text(q, egui::Align2::CENTER_CENTER, "bye~", egui::FontId::proportional(14.0 * pop), with_alpha(ink, a));
+        scaled_text(p, q, egui::Align2::CENTER_CENTER, "bye~", egui::FontId::proportional(14.0), with_alpha(ink, a), pop);
         paint_hand(p, q + Vec2::new(-30.0, 9.0), -std::f32::consts::FRAC_PI_2 + (t * 12.0).sin() * 0.45, with_alpha(accent, a));
         return true;
     }
     if meme == 69 {
         let q = c - Vec2::new(0.0, 10.0 * t.min(1.0));
-        p.text(q, egui::Align2::CENTER_BOTTOM, "nice.", egui::FontId::proportional(14.0 * pop), with_alpha(ink, a));
+        scaled_text(p, q, egui::Align2::CENTER_BOTTOM, "nice.", egui::FontId::proportional(14.0), with_alpha(ink, a), pop);
         for k in 0..3 {
             let ang = t * 2.0 + k as f32 * std::f32::consts::TAU / 3.0;
             let s = q + Vec2::new(26.0 * ang.cos(), -10.0 + 8.0 * ang.sin());
@@ -4666,8 +5914,8 @@ fn paint_meme(p: &egui::Painter, c: Pos2, t: f32, meme: u8, ink: Color32, accent
         // A palm, face up, and its thumb.
         p.add(egui::Shape::ellipse_filled(h, Vec2::new(7.0, 3.0) * pop, col));
         p.line_segment([h + Vec2::new(5.0 * side, -1.0), h + Vec2::new(8.0 * side, -5.0)], Stroke::new(2.0, col));
-        p.text(h - Vec2::new(0.0, 6.0), egui::Align2::CENTER_BOTTOM, label,
-            egui::FontId::proportional(13.0 * pop), with_alpha(accent, a));
+        scaled_text(p, h - Vec2::new(0.0, 6.0), egui::Align2::CENTER_BOTTOM, label,
+            egui::FontId::proportional(13.0), with_alpha(accent, a), pop);
     }
     true
 }
@@ -4689,16 +5937,47 @@ fn cassette(p: &egui::Painter, c: Pos2, col: Color32, spin: Option<f32>) {
         Stroke::new(1.0, col));
 }
 
-/// A titled card in the settings drawer.
-fn settings_section(ui: &mut egui::Ui, tok: &Tokens, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    ui.label(RichText::new(title.to_uppercase()).size(11.0).strong().color(tok.dim).extra_letter_spacing(0.8));
-    ui.add_space(4.0);
-    egui::Frame::NONE.fill(tok.scrim).stroke(Stroke::new(1.0, tok.line)).corner_radius(12)
-        .inner_margin(Margin::same(12)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            body(ui);
-        });
-    ui.add_space(14.0);
+/// The settings drawer's tabs.
+const SETTINGS_TABS: [&str; 4] = ["Sound", "Look", "Library", "Tools"];
+
+/// The settings drawer's cards in the order they show: each one's title, its
+/// tab, and other words a search finds it by. Playback (compact windows
+/// only) sits above every tab; Labs shows only when the drawer is given it.
+const SETTINGS_SECTIONS: &[(&str, usize, &str)] = &[
+    ("Playback", 0, "play pause stop next previous transport a-b loop bookmarks sleep timer"),
+    ("Output", 0, "bit-perfect exclusive wasapi device dac sample rate upsample upsampling resample oversampling filter"),
+    ("Loudness", 0, "replaygain replay gain normalization normalisation lufs volume clipping peak"),
+    ("Headphones", 0, "headphone eq autoeq equalizer equaliser crossfeed room correction impulse response convolution minimum phase"),
+    ("Practice", 0, "tempo speed key pitch transpose loop a part slow down"),
+    ("Labs", 0, "labs experimental experiments"),
+    ("Visuals and motion", 1, "animations duration intensity backdrop ambient cover glow beat pulse ribbon lyrics overlay opacity buttons spring ripple confetti album tiles cover size list text column panel"),
+    ("Appearance", 1, "theme dark light font text size palette accent colour color"),
+    ("Silly extras", 1, "toys easter eggs fun secrets konami vinyl record"),
+    ("Library", 2, "music folders scan rescan add folder songs albums"),
+    ("YouTube", 2, "downloads account sign in cookies video behind listen spectrum brightness cache"),
+    ("Scrobbling", 2, "last.fm lastfm listenbrainz scrobble listens"),
+    ("Files", 2, "add files load folder open playlist"),
+    ("Storage", 2, "disk space cache size clear clean up"),
+    ("Pro tools", 3, "measure bpm beats sections tempo autoeq check library analysis"),
+    ("Track", 3, "windows log shortcuts keyboard lyrics find lyrics automatically lrclib"),
+    ("Signal", 3, "format codec bit depth sample rate lufs loudness"),
+];
+
+/// Every word of the (lowercased) query is in the title or the keywords.
+fn settings_match(query: &str, title: &str, words: &str) -> bool {
+    let hay = format!("{} {}", title.to_lowercase(), words);
+    query.split_whitespace().all(|w| hay.contains(w))
+}
+
+/// The widest the settings drawer may be dragged in a window this wide.
+fn settings_max_w(screen_w: f32) -> f32 {
+    (screen_w * 0.7).min(900.0).max(300.0)
+}
+
+/// The settings drawer's width: as dragged, or 0 for the usual 40% of the
+/// window, 300 to 380 wide.
+fn settings_width(saved: f32, screen_w: f32) -> f32 {
+    if saved > 0.0 { saved.clamp(300.0, settings_max_w(screen_w)) } else { (screen_w * 0.4).clamp(300.0, 380.0) }
 }
 
 /// A secondary window's main area: the page colour with room round the
@@ -4761,6 +6040,8 @@ enum Icon {
     More,
     Sun,
     Moon,
+    Mini,
+    Shuffle,
 }
 
 fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
@@ -4771,6 +6052,25 @@ fn arc(c: Pos2, r: f32, a0: f32, a1: f32, n: usize) -> Vec<Pos2> {
 }
 
 /// `icon` centred on `c`, `size` across, on a 24-unit grid.
+/// Play (`t` 0) folding into pause (`t` 1): the triangle's two halves become
+/// the two bars, corner by corner, on `paint_icon`'s 24-unit grid.
+fn paint_play_morph(p: &egui::Painter, c: Pos2, size: f32, t: f32, ink: Color32, ang: f32) {
+    let u = size / 24.0;
+    let (sn, cs) = ang.sin_cos();
+    let pt = |a: (f32, f32), b: (f32, f32)| {
+        let v = Vec2::new((lerp(a.0, b.0, t) - 12.0) * u, (lerp(a.1, b.1, t) - 12.0) * u);
+        c + Vec2::new(v.x * cs - v.y * sn, v.x * sn + v.y * cs)
+    };
+    // Left half of the triangle -> left bar; right half (its tip kept a hair open) -> right bar.
+    let halves = [
+        [((8.0, 5.0), (6.5, 5.0)), ((13.75, 8.5), (10.0, 5.0)), ((13.75, 15.5), (10.0, 19.0)), ((8.0, 19.0), (6.5, 19.0))],
+        [((13.75, 8.5), (14.0, 5.0)), ((19.5, 11.95), (17.5, 5.0)), ((19.5, 12.05), (17.5, 19.0)), ((13.75, 15.5), (14.0, 19.0))],
+    ];
+    for h in halves {
+        p.add(egui::Shape::convex_polygon(h.iter().map(|&(a, b)| pt(a, b)).collect(), ink, Stroke::NONE));
+    }
+}
+
 fn paint_icon(p: &egui::Painter, c: Pos2, size: f32, icon: Icon, ink: Color32, ang: f32) {
     use egui::Shape;
     let u = size / 24.0;
@@ -4796,6 +6096,10 @@ fn paint_icon(p: &egui::Painter, c: Pos2, size: f32, icon: Icon, ink: Color32, a
         Icon::Prev => vec![bar(5.0, 6.0, 7.5, 18.0), fill(vec![pt(19.0, 6.0), pt(19.0, 18.0), pt(8.5, 12.0)])],
         Icon::Next => vec![bar(16.5, 6.0, 19.0, 18.0), fill(vec![pt(5.0, 6.0), pt(15.5, 12.0), pt(5.0, 18.0)])],
         Icon::Stop => vec![bar(6.5, 6.5, 17.5, 17.5)],
+        Icon::Mini => vec![
+            line(vec![pt(3.5, 5.5), pt(20.5, 5.5), pt(20.5, 18.5), pt(3.5, 18.5), pt(3.5, 5.5)]),
+            bar(11.5, 11.5, 18.0, 16.0),
+        ],
         Icon::Repeat | Icon::RepeatOne => {
             let mut v = vec![
                 line(vec![pt(4.5, 13.0), pt(4.5, 10.0), pt(7.5, 7.0), pt(18.5, 7.0)]),
@@ -4808,6 +6112,12 @@ fn paint_icon(p: &egui::Painter, c: Pos2, size: f32, icon: Icon, ink: Color32, a
             }
             v
         }
+        Icon::Shuffle => vec![
+            line(vec![pt(4.0, 7.0), pt(8.0, 7.0), pt(15.0, 17.0), pt(20.0, 17.0)]),
+            line(vec![pt(17.0, 14.0), pt(20.0, 17.0), pt(17.0, 20.0)]),
+            line(vec![pt(4.0, 17.0), pt(8.0, 17.0), pt(15.0, 7.0), pt(20.0, 7.0)]),
+            line(vec![pt(17.0, 4.0), pt(20.0, 7.0), pt(17.0, 10.0)]),
+        ],
         Icon::Sequential => vec![
             line(vec![pt(4.0, 12.0), pt(19.0, 12.0)]),
             line(vec![pt(14.0, 7.0), pt(19.0, 12.0), pt(14.0, 17.0)]),
@@ -4953,6 +6263,24 @@ fn paint_speaker(p: &egui::Painter, c: Pos2, size: f32, vol: f32, face: bool, sh
     }
 }
 
+/// A cow's head, front on, about 60 points wide.
+fn paint_cow(p: &egui::Painter, c: Pos2) {
+    let white = Color32::from_rgb(248, 246, 240);
+    let ink = Color32::from_rgb(30, 28, 32);
+    let pink = Color32::from_rgb(244, 170, 175);
+    for dx in [-1.0f32, 1.0] {
+        p.add(egui::Shape::convex_polygon(vec![c + Vec2::new(dx * 16.0, -20.0), c + Vec2::new(dx * 22.0, -34.0), c + Vec2::new(dx * 25.0, -22.0)], Color32::from_rgb(230, 220, 190), Stroke::NONE));
+        p.add(egui::Shape::ellipse_filled(c + Vec2::new(dx * 30.0, -12.0), Vec2::new(10.0, 5.0), white));
+    }
+    p.add(egui::Shape::ellipse_filled(c + Vec2::new(0.0, -10.0), Vec2::new(24.0, 22.0), white));
+    p.add(egui::Shape::ellipse_filled(c + Vec2::new(-9.0, -18.0), Vec2::new(8.0, 6.0), ink));
+    p.add(egui::Shape::ellipse_filled(c + Vec2::new(0.0, 6.0), Vec2::new(19.0, 11.0), pink));
+    for dx in [-7.0f32, 7.0] {
+        p.circle_filled(c + Vec2::new(dx, -14.0), 2.6, ink);
+        p.circle_filled(c + Vec2::new(dx * 0.8, 6.0), 2.4, Color32::from_rgb(170, 90, 100));
+    }
+}
+
 /// After this long without input the cover nods off.
 const DOZE_SECS: f32 = 600.0;
 
@@ -4963,21 +6291,54 @@ fn local_hour() -> u16 {
 
 /// Month, day and hour, local.
 fn local_time() -> (u16, u16, u16) {
-    #[cfg(windows)]
-    {
-        // SAFETY: GetLocalTime only writes the struct it is given.
-        unsafe {
-            let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
-            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
-            (st.wMonth, st.wDay, st.wHour)
+    let (_, m, d, h) = crate::wrapped::local_now();
+    (m, d, h)
+}
+
+/// A key drawn as a keycap; lit while it is held.
+fn keycap(ui: &mut egui::Ui, text: &str, lit: bool, tok: &Tokens, accent: Color32) {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::monospace(12.0), if lit { tok.bg } else { tok.ink });
+    let size = Vec2::new((galley.size().x + 14.0).max(26.0), 24.0);
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    let press = if lit { 2.0 } else { 0.0 };
+    let face = r.translate(Vec2::new(0.0, press));
+    if !lit {
+        ui.painter().rect_filled(r.translate(Vec2::new(0.0, 2.0)), 6, tok.line);
+    }
+    ui.painter().rect(face, 6, if lit { accent } else { tok.chip }, Stroke::new(1.0, tok.line), egui::StrokeKind::Inside);
+    ui.painter().galley(face.center() - galley.size() / 2.0, galley, tok.ink);
+}
+
+/// A die thrown up from `from`, tumbling, landing beside it on `face`, then
+/// fading. False once it is gone.
+fn paint_dice(p: &egui::Painter, from: Pos2, t: f32, face: u32, ink: Color32, paper: Color32) -> bool {
+    const FLY: f32 = 0.8;
+    if t > FLY + 1.0 {
+        return false;
+    }
+    let k = (t / FLY).min(1.0);
+    let c = from + Vec2::new(-46.0 * k, -70.0 * (k * std::f32::consts::PI).sin() - 26.0 * k);
+    let fade = if t > FLY + 0.6 { 1.0 - (t - FLY - 0.6) / 0.4 } else { 1.0 };
+    let (ink, paper) = (with_alpha(ink, fade), with_alpha(paper, fade));
+    let ang = (1.0 - k) * 4.0 * std::f32::consts::TAU;
+    let h = 9.0;
+    let corners: Vec<Pos2> = [(-h, -h), (h, -h), (h, h), (-h, h)].iter()
+        .map(|&(x, y)| c + Vec2::angled(ang) * x + Vec2::angled(ang + std::f32::consts::FRAC_PI_2) * y).collect();
+    p.add(egui::Shape::convex_polygon(corners, paper, Stroke::new(1.5, ink)));
+    if k >= 1.0 {
+        let pips: &[(f32, f32)] = match face {
+            1 => &[(0.0, 0.0)],
+            2 => &[(-1.0, -1.0), (1.0, 1.0)],
+            3 => &[(-1.0, -1.0), (0.0, 0.0), (1.0, 1.0)],
+            4 => &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)],
+            5 => &[(-1.0, -1.0), (1.0, -1.0), (0.0, 0.0), (-1.0, 1.0), (1.0, 1.0)],
+            _ => &[(-1.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (1.0, 1.0)],
+        };
+        for &(x, y) in pips {
+            p.circle_filled(c + Vec2::new(x, y) * 4.5, 1.6, ink);
         }
     }
-    #[cfg(not(windows))]
-    {
-        // ponytail: UTC hour and no date off Windows; the holiday hats stay home.
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        (0, 0, (secs / 3600 % 24) as u16)
-    }
+    true
 }
 
 /// Stars going round a head for four seconds; false once they are gone.
@@ -5072,7 +6433,7 @@ mod tests {
     /// A key misspelt at a call site would leave that extra off for good.
     #[test]
     fn every_extra_asked_for_is_in_the_table() {
-        let src = include_str!("shell.rs");
+        let src = [include_str!("shell.rs"), include_str!("shell_pro_toys.rs"), include_str!("shell_youtube.rs"), include_str!("shell_autoeq.rs")].concat();
         let keys: Vec<&str> = super::TOYS.iter().map(|t| t.key).collect();
         for (i, k) in keys.iter().enumerate() {
             assert!(!keys[..i].contains(k), "{k} is listed twice");

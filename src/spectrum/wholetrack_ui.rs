@@ -91,6 +91,8 @@ pub enum Action {
     AnalyseChannels,
     /// The existing Re-analyze.
     Reanalyze,
+    /// Play this box of the song (1.6.3).
+    Audition(crate::audition::Region),
 }
 
 /// A raster on the screen: its codes, kept for recolouring, and its texture.
@@ -177,6 +179,41 @@ pub struct WholeTrackView {
     readout: String,
     /// The gesture list is expanded.
     show_help: bool,
+    /// 1.6.3: the song's key, parts and chords, handed in by the shell.
+    pub marks: super::wholetrack_marks::Marks,
+    /// The harmonic ruler's fundamental, while one is set (right drag).
+    ruler: Option<f32>,
+    /// Lines at the key's notes; the parts and chords band.
+    pub key_lines: bool,
+    pub hide_band: bool,
+    /// The file playing, set by the window each frame (for the lanes).
+    pub path: Option<std::path::PathBuf>,
+    /// The lanes shown under the plot, the file's lanes once worked out,
+    /// and the job working them out.
+    pub lanes_shown: Vec<super::wholetrack_marks::Lane>,
+    /// 1.6.3 silly extras here: their switches, and the keys of those shown.
+    pub ant: bool,
+    pub tuner: bool,
+    pub toys_found: Vec<&'static str>,
+    lanes: Option<(std::path::PathBuf, Result<Arc<crate::lanes::Lanes>, String>)>,
+    /// The box drawn with Ctrl + drag (seconds, Hz) and where the drag began.
+    pub sel: Option<crate::audition::Region>,
+    sel_from: Option<(f64, f32)>,
+    /// The song's notes (for the file they were read for), and one being written.
+    notes: Option<(std::path::PathBuf, Vec<super::wholetrack_marks::Note>)>,
+    note_draft: Option<(f64, f32, String)>,
+    /// A picture being saved: where to, and which part of the window; and
+    /// what became of the last one.
+    shot: Option<(std::path::PathBuf, Rect)>,
+    shot_msg: Option<String>,
+    /// Another version of the song (1.6.3): its difference from this one
+    /// (for this file and that one), as a picture; the job working it out;
+    /// whether it is shown.
+    versions: Option<(std::path::PathBuf, std::path::PathBuf, Result<Arc<crate::versions::Diff>, String>)>,
+    versions_tex: Option<egui::TextureHandle>,
+    versions_job: Option<(std::path::PathBuf, std::path::PathBuf, Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<Result<crate::versions::Diff, String>>)>,
+    pub hide_versions: bool,
+    lanes_job: Option<(std::path::PathBuf, Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Receiver<Result<Arc<crate::lanes::Lanes>, String>>)>,
     /// Where the plot was last laid out, for the gesture tests.
     #[cfg(test)]
     pub(crate) plot_for_test: Option<Rect>,
@@ -196,19 +233,29 @@ pub struct WholeTrackView {
 
 /// The plot's gestures, as the hint and the help list them. The input code
 /// in `ui` is the authority; this is kept beside it so the two say the same.
-pub(crate) const GESTURES: [(&str, &str); 6] = [
+pub(crate) const GESTURES: [(&str, &str); 10] = [
     ("Wheel", "zoom time: around the playhead while following (and it keeps following), around the pointer otherwise"),
     ("Shift + wheel", "zoom frequency, around the pointer (following carries on)"),
     ("Drag", "pan (does not seek; sets following aside until Resume follow)"),
     ("Click", "seek playback to that time (paused stays paused)"),
     ("Middle click", "fit the whole track (does not seek)"),
     ("Overview strip", "click or drag to move the time window"),
+    ("Right drag", "a harmonic ruler: the fundamental under the pointer and its harmonics up to ×16"),
+    ("Right click", "put the ruler away"),
+    ("Ctrl + drag", "draw a box of time and frequency, to listen to on its own"),
+    ("Alt + click", "pin a note there (kept in Moosik's folder, not beside the music)"),
 ];
 
 const AXIS_W: f32 = 52.0;
 const LEGEND_W: f32 = 64.0;
 const TIME_H: f32 = 16.0;
 const STRIP_H: f32 = 40.0;
+/// The parts and chords band under the strip (1.6.3).
+const BAND_H: f32 = 20.0;
+/// Each lane under the plot (1.6.3).
+const LANE_H: f32 = 34.0;
+/// The versions' difference under the lanes (1.6.3).
+const VERSIONS_H: f32 = 72.0;
 /// Smallest span the view zooms to, in frames and in bars.
 const MIN_FRAMES: f64 = 8.0;
 const MIN_BARS: f64 = 4.0;
@@ -265,6 +312,10 @@ impl WholeTrackView {
     #[cfg(test)]
     pub(crate) fn holds_anything(&self) -> bool {
         self.snapshot.is_some() || !self.rings.is_empty() || self.overview.is_some() || self.worker.busy()
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        self.worker.busy() || self.presented.is_some()
     }
 
     fn drop_state(&mut self) {
@@ -385,6 +436,140 @@ impl WholeTrackView {
                 }
             }
             ui.separator();
+            let key = self.marks.key;
+            ui.add_enabled(key.is_some(), egui::Checkbox::new(&mut self.key_lines, "Key lines"))
+                .on_hover_text(match key {
+                    Some((root, minor)) => format!("Thin lines at every note of {} {} (the tonic named)", super::NOTE_NAMES[root], if minor { "minor" } else { "major" }),
+                    None => "The key appears once the Harmony panel has heard enough of the song".to_string(),
+                });
+            self.tick_lanes(ui.ctx());
+            for lane in super::wholetrack_marks::Lane::ALL {
+                let mut on = self.lanes_shown.contains(&lane);
+                if ui.toggle_value(&mut on, lane.label()).on_hover_text(lane.tip()).changed() {
+                    self.lanes_shown.retain(|l| *l != lane);
+                    if on {
+                        self.lanes_shown.push(lane);
+                        self.lanes_shown.sort_by_key(|l| super::wholetrack_marks::Lane::ALL.iter().position(|x| x == l));
+                    }
+                }
+            }
+            match self.lanes.as_ref().map(|(_, l)| l) {
+                Some(Ok(l)) => {
+                    if let Some(a4) = l.a4 {
+                        let spread = l.drift.iter().map(|d| d.1).fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), c| (a.min(c), b.max(c)));
+                        let wander = if l.drift.len() > 1 { format!(", wandering {:.0}¢ over the song", spread.1 - spread.0) } else { String::new() };
+                        if self.tuner && format!("{a4:.1}") == "440.0" {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            let t = ui.input(|i| i.time) as f32;
+                            let nod = (t * 5.0).sin().max(0.0) * 2.5;
+                            let p = ui.painter();
+                            let c = r.center() + egui::vec2(0.0, nod);
+                            p.circle_filled(c, 6.0, Color32::from_rgb(255, 214, 102));
+                            p.circle_filled(c + egui::vec2(-2.0, -1.0), 0.9, Color32::BLACK);
+                            p.circle_filled(c + egui::vec2(2.0, -1.0), 0.9, Color32::BLACK);
+                            p.line_segment([c + egui::vec2(-2.0, 2.0), c + egui::vec2(2.0, 2.0)], Stroke::new(1.0, Color32::BLACK));
+                            ui.ctx().request_repaint();
+                            if !self.toys_found.contains(&"tuner") {
+                                self.toys_found.push("tuner");
+                            }
+                        }
+                        ui.label(egui::RichText::new(format!("A4 ≈ {a4:.1} Hz{wander}")).size(11.0))
+                            .on_hover_text("Where the song's notes sit against equal temperament: the strongest partials from 100 Hz to 2 kHz, voted by their offset from the 440 Hz grid (a song tuned to A4 = 440 reads 440.0)");
+                    }
+                }
+                Some(Err(e)) => { ui.label(egui::RichText::new(format!("Lanes: {e}")).size(11.0)); }
+                None if self.lanes_job.is_some() => { ui.label(egui::RichText::new("Working out the lanes…").size(11.0)); }
+                None => {}
+            }
+            if let Some(b) = self.sel {
+                ui.separator();
+                ui.label(egui::RichText::new(format!("Box {:.1}–{:.1} s, {:.0}–{:.0} Hz", b.t0, b.t1, b.f0.min(b.f1), b.f0.max(b.f1))).size(11.0));
+                if ui.small_button("Listen to the box").on_hover_text(format!("Play only that stretch (up to {:.0} s) and only those frequencies. The song pauses; this never goes through bit-perfect output", crate::audition::MAX_SECONDS)).clicked() {
+                    action = Some(Action::Audition(b));
+                }
+                if ui.small_button("Clear box").clicked() {
+                    self.sel = None;
+                }
+            }
+            let shown_notes = self.notes.as_ref().filter(|(p, _)| Some(p) == self.path.as_ref()).map_or(0, |(_, n)| n.len());
+            if shown_notes > 0 {
+                ui.menu_button(format!("Notes ({shown_notes})"), |ui| {
+                    let mut remove = None;
+                    let mut go = None;
+                    if let Some((_, notes)) = &self.notes {
+                        for (i, n) in notes.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui.small_button(format!("{:.1} s · {:.0} Hz · {}", n.t, n.f, n.text)).on_hover_text("Seek there").clicked() {
+                                    go = Some(n.t);
+                                }
+                                if ui.small_button("✕").on_hover_text("Remove this note").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        }
+                    }
+                    if let Some(t) = go {
+                        action = Some(Action::Seek(t));
+                    }
+                    if let Some(i) = remove {
+                        self.edit_notes(|n| { n.remove(i); });
+                    }
+                });
+            }
+            match &self.versions {
+                _ if self.versions_job.is_some() => {
+                    ui.label(egui::RichText::new("Comparing the versions…").size(11.0));
+                }
+                Some((_, other, Ok(d))) => {
+                    let mut on = !self.hide_versions;
+                    let name = other.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    if ui.toggle_value(&mut on, "Versions").on_hover_text(format!(
+                        "{name} against this song, a sixth of an octave a row: red where it is louder, blue where quieter (±6 dB), \
+                         after sliding it {:+.1} s to line up and taking {:+.1} dB off its overall level", d.lag_s, d.level_db)).changed()
+                    {
+                        self.hide_versions = !on;
+                    }
+                    if ui.small_button("✕").on_hover_text("Stop comparing with the other version").clicked() {
+                        self.versions = None;
+                        self.versions_tex = None;
+                    }
+                }
+                Some((_, _, Err(e))) => {
+                    ui.label(egui::RichText::new(format!("Versions: {e}")).size(11.0));
+                }
+                None => {}
+            }
+            if self.versions_job.is_none()
+                && let Some(this) = self.path.clone()
+                && ui.small_button("Compare with another version…").on_hover_text("Another master or edit of this song: where its tone differs, moment by moment").clicked()
+                && let Some(other) = rfd::FileDialog::new().set_title("Another version of this song").pick_file()
+            {
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (a, b, s) = (this.clone(), other.clone(), stop.clone());
+                let _ = std::thread::Builder::new().name("versions".into()).spawn(move || {
+                    let r = crate::versions::spectrum(&a, &s).and_then(|x| crate::versions::spectrum(&b, &s).map(|y| crate::versions::diff(&x, &y)));
+                    let _ = tx.send(r);
+                });
+                self.versions_job = Some((this, other, stop, rx));
+                self.versions = None;
+                self.versions_tex = None;
+            }
+            if ui.small_button("Save picture…").on_hover_text("Save what this view shows, axes and lanes included, as a PNG (Fit track first for the whole song)").clicked()
+                && let Some(to) = rfd::FileDialog::new().set_title("Save the picture").add_filter("PNG", &["png"]).set_file_name("spectrum.png").save_file()
+            {
+                self.shot = Some((to, Rect::NOTHING));
+            }
+            if let Some(m) = &self.shot_msg {
+                ui.label(egui::RichText::new(m.as_str()).size(11.0));
+            }
+            if self.marks.has_band() {
+                let mut band = !self.hide_band;
+                if ui.checkbox(&mut band, "Parts and chords").on_hover_text("A band under the overview with the song's parts (A, B…) and its chords").changed() {
+                    self.hide_band = !band;
+                }
+            }
+            ui.separator();
             ui.toggle_value(&mut self.show_help, "Mouse help")
                 .on_hover_text("List what the mouse does on the plot");
             ui.separator();
@@ -404,6 +589,29 @@ impl WholeTrackView {
                 self.follow_suspended = false;
             }
         });
+        if let Some((t, f, text)) = &mut self.note_draft {
+            let (t, f) = (*t, *f);
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("A note at {t:.1} s, {f:.0} Hz:")).size(11.0));
+                let e = ui.add(egui::TextEdit::singleline(text).desired_width(220.0).hint_text("what is here"));
+                e.request_focus();
+                if (ui.small_button("Add").clicked() || (e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && !text.trim().is_empty() {
+                    done = Some(Some(text.trim().to_string()));
+                }
+                if ui.small_button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(None);
+                }
+            });
+            match done {
+                Some(Some(words)) => {
+                    self.note_draft = None;
+                    self.edit_notes(|n| n.push(super::wholetrack_marks::Note { t, f, text: words }));
+                }
+                Some(None) => self.note_draft = None,
+                None => {}
+            }
+        }
         if self.show_help {
             egui::Grid::new("wholetrack_gestures").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
                 for (what, does) in GESTURES {
@@ -415,9 +623,9 @@ impl WholeTrackView {
         } else {
             ui.label(
                 egui::RichText::new(if self.follow && !self.follow_suspended {
-                    "Wheel: time zoom (keeps following) · Shift+wheel: frequency zoom · Drag: pan · Click: seek · Middle click: fit"
+                    "Wheel: time zoom (keeps following) · Shift+wheel: frequency zoom · Drag: pan · Click: seek · Middle click: fit · Right drag: harmonics"
                 } else {
-                    "Wheel: time zoom · Shift+wheel: frequency zoom · Drag: pan · Click: seek · Middle click: fit"
+                    "Wheel: time zoom · Shift+wheel: frequency zoom · Drag: pan · Click: seek · Middle click: fit · Right drag: harmonics"
                 })
                     .color(super::txt_dim(dark)),
             );
@@ -519,7 +727,7 @@ impl WholeTrackView {
         };
 
         // ── layout ──────────────────────────────────────────────────────────
-        let readout_h = 14.0;
+        let readout_h = 17.0;
         let avail = ui.available_size();
         let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
         if !ui.is_rect_visible(rect) {
@@ -531,9 +739,17 @@ impl WholeTrackView {
             Pos2::new(rect.left() + AXIS_W, rect.top() + 2.0),
             Pos2::new(rect.right() - LEGEND_W, rect.top() + STRIP_H),
         );
+        let band = (self.marks.has_band() && !self.hide_band).then(|| Rect::from_min_max(
+            Pos2::new(strip.left(), strip.bottom() + 3.0),
+            Pos2::new(strip.right(), strip.bottom() + 3.0 + BAND_H),
+        ));
+        let lanes_ok = self.lanes.as_ref().and_then(|(_, l)| l.as_ref().ok()).cloned();
+        let versions_on = self.versions_tex.is_some() && !self.hide_versions;
+        let lanes_h = if lanes_ok.is_some() { self.lanes_shown.len() as f32 * (LANE_H + 3.0) } else { 0.0 }
+            + if versions_on { VERSIONS_H + 3.0 } else { 0.0 };
         let plot = Rect::from_min_max(
-            Pos2::new(rect.left() + AXIS_W, strip.bottom() + 6.0),
-            Pos2::new(rect.right() - LEGEND_W, rect.bottom() - TIME_H - readout_h),
+            Pos2::new(rect.left() + AXIS_W, band.map_or(strip.bottom(), |b| b.bottom()) + 6.0),
+            Pos2::new(rect.right() - LEGEND_W, rect.bottom() - TIME_H - readout_h - lanes_h),
         );
         if plot.width() < 40.0 || plot.height() < 40.0 {
             return action;
@@ -615,7 +831,23 @@ impl WholeTrackView {
         // The gestures (see `GESTURES`): a primary drag pans, a primary click
         // seeks, a middle click fits. Each is decided on its own release, so a
         // click is never held back waiting to see whether a second follows.
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        let ctrl = ui.input(|i| i.modifiers.ctrl);
+        let data_at = |p: Pos2| -> Option<(f64, f32)> {
+            let sr = sub.iter().find(|r| r.contains(p)).copied()?;
+            let t = g.frame_time(to_data(&drawn, sr, p).0.clamp(0.0, frames));
+            let f = super::wholetrack_marks::freq_at(sr, &drawn, &g, p.y).clamp(g.lo, g.axis_hi.min(g.sample_rate as f32 / 2.0));
+            Some((t, f))
+        };
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            self.sel_from = if ctrl { resp.interact_pointer_pos().and_then(data_at) } else { None };
+        }
+        if let Some((t0, f0)) = self.sel_from
+            && resp.dragged_by(egui::PointerButton::Primary)
+        {
+            if let Some((t1, f1)) = resp.interact_pointer_pos().and_then(data_at) {
+                self.sel = Some(crate::audition::Region { t0: t0.min(t1), t1: t0.max(t1), f0: f0.min(f1), f1: f0.max(f1) });
+            }
+        } else if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
             let sr = sub[0];
             let dt = -(d.x as f64) / sr.width() as f64 * (view.t1 - view.t0);
@@ -625,6 +857,11 @@ impl WholeTrackView {
         }
         if resp.middle_clicked() {
             view = View::full(snap.frames(), g.bars);
+        } else if resp.clicked_by(egui::PointerButton::Primary)
+            && ui.input(|i| i.modifiers.alt)
+            && let Some((t, f)) = resp.interact_pointer_pos().and_then(data_at)
+        {
+            self.note_draft = Some((t, f, String::new()));
         } else if resp.clicked_by(egui::PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos()
             // egui's touch slop extends the hit area a few points past the
@@ -642,6 +879,17 @@ impl WholeTrackView {
             let half = (view.t1 - view.t0) * 0.5;
             view = clamp_view(View { t0: c - half, t1: c + half, ..view }, frames, g.bars as f64);
             manual = true;
+        }
+        // The harmonic ruler: a right drag sets its fundamental where the
+        // pointer is; a right click without a drag puts it away.
+        if resp.dragged_by(egui::PointerButton::Secondary)
+            && let Some(p) = resp.interact_pointer_pos()
+            && let Some(sr) = sub.iter().find(|r| r.contains(p))
+        {
+            let f = super::wholetrack_marks::freq_at(*sr, &drawn, &g, p.y);
+            self.ruler = (f.is_finite() && f > 0.0).then_some(f);
+        } else if resp.clicked_by(egui::PointerButton::Secondary) {
+            self.ruler = None;
         }
         if manual && self.follow {
             self.follow_suspended = true;
@@ -817,6 +1065,11 @@ impl WholeTrackView {
         }
         super::text_inside(&painter, Pos2::new(rect.left() + 4.0, strip.center().y), egui::Align2::LEFT_CENTER,
             "Track".into(), egui::FontId::monospace(9.0), grey);
+        if let Some(b) = band {
+            super::wholetrack_marks::draw_band(&painter.with_clip_rect(b), b, &view, &g, &self.marks);
+            super::text_inside(&painter, Pos2::new(rect.left() + 4.0, b.center().y), egui::Align2::LEFT_CENTER,
+                "Parts".into(), egui::FontId::monospace(9.0), grey);
+        }
 
         for (i, (r, (name, _))) in sub.iter().zip(&planes).enumerate() {
             let pp = painter.with_clip_rect(*r);
@@ -831,6 +1084,20 @@ impl WholeTrackView {
             if (r.left()..=r.right()).contains(&x) {
                 pp.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.bottom())], Stroke::new(1.5, Color32::WHITE));
             }
+            if self.key_lines && let Some(k) = self.marks.key {
+                super::wholetrack_marks::draw_key(&pp, *r, &view, &g, k);
+            }
+            if let Some(f0) = self.ruler {
+                super::wholetrack_marks::draw_ruler(&pp, *r, &view, &g, f0);
+            }
+            if let Some(b) = &self.sel {
+                super::wholetrack_marks::draw_box(&pp, *r, &view, &g, b);
+            }
+            if let Some((p, notes)) = &self.notes
+                && Some(p) == self.path.as_ref()
+            {
+                super::wholetrack_marks::draw_notes(&pp, *r, &view, &g, notes);
+            }
             freq_axis(&painter, *r, &view, &g);
             if n > 1 {
                 super::text_inside(&painter, Pos2::new(r.left() + 4.0, r.top() + 2.0), egui::Align2::LEFT_TOP,
@@ -838,6 +1105,51 @@ impl WholeTrackView {
             }
         }
         time_axis(&painter, plot, &view, &g);
+        // An ant strolls across the picture at the deepest zoom.
+        if self.ant && view.t1 - view.t0 <= MIN_FRAMES * 1.5 && view.b1 - view.b0 <= MIN_BARS * 1.5 {
+            let t = ui.input(|i| i.time) as f32;
+            let r = sub[0];
+            let x = r.left() + (t * 18.0) % (r.width() + 40.0) - 20.0;
+            let y = r.bottom() - 10.0;
+            let ink = Color32::from_rgb(30, 20, 16);
+            for k in 0..3 {
+                painter.circle_filled(Pos2::new(x + k as f32 * 4.5, y), if k == 1 { 2.0 } else { 2.6 }, ink);
+            }
+            let step = (t * 12.0).sin() * 1.5;
+            for k in 0..3 {
+                let lx = x + 3.0 + k as f32 * 2.0;
+                painter.line_segment([Pos2::new(lx, y), Pos2::new(lx - 2.0 + if k % 2 == 0 { step } else { -step }, y + 4.0)], Stroke::new(0.8, ink));
+            }
+            painter.line_segment([Pos2::new(x + 10.0, y - 1.0), Pos2::new(x + 13.0, y - 5.0)], Stroke::new(0.7, ink));
+            ui.ctx().request_repaint();
+            if !self.toys_found.contains(&"ant") {
+                self.toys_found.push("ant");
+            }
+        }
+        if versions_on
+            && let (Some(tex), Some((_, _, Ok(d)))) = (&self.versions_tex, &self.versions)
+        {
+            let top = plot.bottom() + TIME_H + lanes_h - VERSIONS_H - 3.0;
+            let vr = Rect::from_min_max(Pos2::new(plot.left(), top), Pos2::new(plot.right(), top + VERSIONS_H));
+            painter.image(tex.id(), vr, super::wholetrack_marks::versions_uv(&view, &g, d.cols.len()), Color32::WHITE);
+            super::text_inside(&painter, Pos2::new(vr.left() + 3.0, vr.top() + 1.0), egui::Align2::LEFT_TOP, "Versions".into(),
+                egui::FontId::monospace(9.0), Color32::from_gray(170));
+            let x = vr.left() + ((ph_frame - view.t0) / (view.t1 - view.t0)) as f32 * vr.width();
+            if (vr.left()..=vr.right()).contains(&x) {
+                painter.line_segment([Pos2::new(x, vr.top()), Pos2::new(x, vr.bottom())], Stroke::new(1.0, Color32::from_white_alpha(160)));
+            }
+        }
+        if let Some(l) = &lanes_ok {
+            for (i, lane) in self.lanes_shown.iter().enumerate() {
+                let top = plot.bottom() + TIME_H + i as f32 * (LANE_H + 3.0);
+                let lr = Rect::from_min_max(Pos2::new(plot.left(), top), Pos2::new(plot.right(), top + LANE_H));
+                super::wholetrack_marks::draw_lane(&painter.with_clip_rect(lr), lr, &view, &g, l, *lane);
+                let x = lr.left() + ((ph_frame - view.t0) / (view.t1 - view.t0)) as f32 * lr.width();
+                if (lr.left()..=lr.right()).contains(&x) {
+                    painter.line_segment([Pos2::new(x, lr.top()), Pos2::new(x, lr.bottom())], Stroke::new(1.0, Color32::from_white_alpha(160)));
+                }
+            }
+        }
         legend(&painter, Rect::from_min_max(Pos2::new(plot.right() + 6.0, plot.top()), Pos2::new(rect.right() - 2.0, plot.bottom())), pal);
 
         // ── what the pixels are ─────────────────────────────────────────────
@@ -869,9 +1181,33 @@ impl WholeTrackView {
             let y = (((p.y - r.top()) / r.height()) * h as f32) as usize;
             let plane = &planes[i].1;
             self.readout = hover(plane, &view, (w, h), (x.min(w - 1), y.min(h - 1)), snap, planes[i].0);
+            // 1.6.3: the frequency under the pointer itself, and its note.
+            let f = super::wholetrack_marks::freq_at(r, &view, &g, p.y);
+            if f.is_finite() && f > 0.0 && f <= g.sample_rate as f32 / 2.0 {
+                self.readout = format!("{} · pointer {f:.1} Hz ≈ {}", self.readout, super::wholetrack_marks::note_of(f));
+            }
         }
         super::text_inside(&painter, Pos2::new(plot.left(), rect.bottom() - 1.0), egui::Align2::LEFT_BOTTOM,
-            self.readout.clone(), egui::FontId::monospace(10.0), Color32::from_gray(170));
+            self.readout.clone(), egui::FontId::monospace(12.0), Color32::from_gray(215));
+        // A picture asked for: this frame's whole-track area, then the reply.
+        if let Some((to, at)) = &mut self.shot {
+            if *at == Rect::NOTHING {
+                *at = rect;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            } else if let Some(img) = ui.input(|i| i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })) {
+                let ppp = ui.ctx().pixels_per_point();
+                self.shot_msg = Some(match save_png(&img, *at, ppp, to) {
+                    Ok(()) => format!("Saved {}", to.display()),
+                    Err(e) => format!("The picture was not saved: {e}"),
+                });
+                self.shot = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
         // F3: what this view holds and costs, measured here, for the record.
         if debug {
             let u = self.usage;
@@ -887,6 +1223,9 @@ impl WholeTrackView {
             );
             super::text_inside(&painter, Pos2::new(plot.left(), plot.top() + 2.0), egui::Align2::LEFT_TOP,
                 line, egui::FontId::monospace(10.0), Color32::from_rgb(255, 220, 80));
+        }
+        if self.worker.busy() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
         action
     }
@@ -915,6 +1254,96 @@ fn accel_for(store: &mut Vec<(Arc<PreFrames>, Arc<Accel>)>, planes: &[(&'static 
 }
 
 impl WholeTrackView {
+    /// The lanes of the file playing: worked out once per file, in the
+    /// background, while the whole-track view is open; another file drops
+    /// them (and stops a job still working on the old one). A job that dies
+    /// without answering is kept as an error, so it is tried once per file,
+    /// not again every frame.
+    /// Whether the lanes are still being worked out (tests wait for them:
+    /// a result kept from an earlier view changes the labels' height).
+    #[cfg(test)]
+    pub(crate) fn lanes_pending(&self) -> bool {
+        self.lanes_job.is_some()
+    }
+
+    fn tick_lanes(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        let Some(path) = self.path.clone() else { return };
+        if self.notes.as_ref().is_none_or(|(p, _)| *p != path) {
+            let notes = super::wholetrack_marks::load_notes(&super::wholetrack_marks::notes_file(&crate::moosik_dir(), &path));
+            self.notes = Some((path.clone(), notes));
+            self.sel = None;
+            self.note_draft = None;
+        }
+        if self.lanes.as_ref().is_some_and(|(p, _)| *p != path) {
+            self.lanes = None;
+        }
+        if let Some((p, stop, rx)) = &self.lanes_job {
+            if *p != path {
+                stop.store(true, Ordering::Relaxed);
+                self.lanes_job = None;
+            } else {
+                match rx.try_recv() {
+                    Ok(r) => {
+                        self.lanes = Some((path.clone(), r));
+                        self.lanes_job = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.lanes = Some((path.clone(), Err("the lanes stopped unexpectedly".into())));
+                        self.lanes_job = None;
+                    }
+                }
+            }
+        }
+        if self.versions.as_ref().is_some_and(|(p, _, _)| *p != path) {
+            self.versions = None;
+            self.versions_tex = None;
+        }
+        if let Some((p, other, stop, rx)) = &self.versions_job {
+            if *p != path {
+                stop.store(true, Ordering::Relaxed);
+                self.versions_job = None;
+            } else {
+                match rx.try_recv() {
+                    Ok(r) => {
+                        if let Ok(d) = &r {
+                            self.versions_tex = Some(ctx.load_texture("moosik_versions", super::wholetrack_marks::versions_image(d), egui::TextureOptions::NEAREST));
+                        }
+                        self.versions = Some((path.clone(), other.clone(), r.map(Arc::new)));
+                        self.versions_job = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.versions_job = None,
+                }
+            }
+        }
+        if self.lanes.is_none() && self.lanes_job.is_none() {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (p, s) = (path.clone(), stop.clone());
+            let _ = std::thread::Builder::new().name("lanes".into()).spawn(move || {
+                let _ = tx.send(crate::lanes::analyze_cached(&p, &s));
+            });
+            self.lanes_job = Some((path, stop, rx));
+        }
+    }
+
+    /// A word beside the view's buttons (a box that could not play).
+    pub fn say(&mut self, msg: String) {
+        self.shot_msg = Some(msg);
+    }
+
+    /// Change the song's notes and keep them.
+    fn edit_notes(&mut self, f: impl FnOnce(&mut Vec<super::wholetrack_marks::Note>)) {
+        let Some((path, notes)) = &mut self.notes else { return };
+        f(notes);
+        notes.sort_by(|a, b| a.t.total_cmp(&b.t));
+        if let Err(e) = super::wholetrack_marks::save_notes(&super::wholetrack_marks::notes_file(&crate::moosik_dir(), path), notes) {
+            self.shot_msg = Some(format!("The notes were not saved: {e}"));
+        }
+    }
+
     /// Whether the camera follows the playhead now: on, not set aside, and
     /// zoomed in (the whole track has nowhere to scroll).
     fn following(&self, view: &View) -> bool {
@@ -1159,8 +1588,12 @@ pub(crate) fn zoom_view(v: View, at: (f64, f64), kt: f64, kf: f64, frames: f64, 
     let span_b = (z.b1 - z.b0).clamp(MIN_BARS.min(bars), bars);
     let ft = (t - v.t0) / (v.t1 - v.t0);
     let fb = (b - v.b0) / (v.b1 - v.b0);
+    // An axis not zoomed is left exactly as it was: b − fb·span can land an
+    // ulp away from where it started.
+    let (t0, t1) = if kt == 1.0 { (v.t0, v.t1) } else { (t - ft * span_t, t - ft * span_t + span_t) };
+    let (b0, b1) = if kf == 1.0 { (v.b0, v.b1) } else { (b - fb * span_b, b - fb * span_b + span_b) };
     clamp_view(
-        View { t0: t - ft * span_t, t1: t - ft * span_t + span_t, b0: b - fb * span_b, b1: b - fb * span_b + span_b },
+        View { t0, t1, b0, b1 },
         frames,
         bars,
     )
@@ -1356,6 +1789,28 @@ pub(crate) fn hover(
 }
 
 #[cfg(test)]
+mod lanes_job_tests {
+    use super::*;
+
+    #[test]
+    fn a_lanes_job_that_dies_is_an_error_and_not_started_again() {
+        let mut v = WholeTrackView::new();
+        let path = std::path::PathBuf::from("C:/synthetic/lanes.flac");
+        v.path = Some(path.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        v.lanes_job = Some((path.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), rx));
+        let ctx = egui::Context::default();
+        v.tick_lanes(&ctx);
+        assert!(matches!(&v.lanes, Some((p, Err(_))) if *p == path));
+        assert!(v.lanes_job.is_none(), "no new job for the same file");
+        v.tick_lanes(&ctx);
+        assert!(v.lanes_job.is_none(), "still none on the next frame");
+        assert!(matches!(&v.lanes, Some((_, Err(e))) if e == "the lanes stopped unexpectedly"));
+    }
+}
+
+#[cfg(test)]
 mod true_cqt_provenance_tests {
     use super::*;
 
@@ -1389,4 +1844,23 @@ mod true_cqt_provenance_tests {
         assert!(text.contains("variable sample spacing") && text.contains("floor(k·sr/fps)"), "{text}");
         assert!(!text.contains("hop 0"), "{text}");
     }
+}
+
+/// The part `at` (points) of a window screenshot, as a PNG at `to`.
+fn save_png(img: &egui::ColorImage, at: Rect, ppp: f32, to: &std::path::Path) -> Result<(), String> {
+    let [w, h] = img.size;
+    let x0 = ((at.left() * ppp).round().max(0.0) as usize).min(w);
+    let y0 = ((at.top() * ppp).round().max(0.0) as usize).min(h);
+    let x1 = ((at.right() * ppp).round().max(0.0) as usize).clamp(x0, w);
+    let y1 = ((at.bottom() * ppp).round().max(0.0) as usize).clamp(y0, h);
+    if x1 == x0 || y1 == y0 {
+        return Err("nothing on screen to save".into());
+    }
+    let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+    for y in y0..y1 {
+        for c in &img.pixels[y * w + x0..y * w + x1] {
+            rgba.extend_from_slice(&c.to_srgba_unmultiplied());
+        }
+    }
+    image::save_buffer(to, &rgba, (x1 - x0) as u32, (y1 - y0) as u32, image::ColorType::Rgba8).map_err(|e| e.to_string())
 }

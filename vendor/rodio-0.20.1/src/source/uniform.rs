@@ -102,10 +102,29 @@ where
             .into_inner()
             .iter;
 
+        let mut format = (input.channels(), input.sample_rate());
         let mut input =
             UniformSourceIterator::bootstrap(input, self.target_channels, self.target_sample_rate);
 
-        let value = input.next();
+        let mut value = input.next();
+        // Moosik: a queue gives None where the format changes, until the
+        // format is read again. Met at a frame's start, the format is read
+        // again; only a None with no change of format is the end. Each
+        // retry follows a change (the queue moved on to another sound).
+        // ponytail: capped so a source flipping its format without samples
+        // cannot hold the audio thread; past the cap it reads as the end.
+        let mut tries = 0;
+        while value.is_none() && tries < 4096 {
+            tries += 1;
+            let inner = input.into_inner().into_inner().into_inner().iter;
+            let now = (inner.channels(), inner.sample_rate());
+            input = UniformSourceIterator::bootstrap(inner, self.target_channels, self.target_sample_rate);
+            if now == format {
+                break;
+            }
+            format = now;
+            value = input.next();
+        }
         self.inner = Some(input);
         value
     }

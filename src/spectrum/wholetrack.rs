@@ -403,15 +403,14 @@ pub fn column_max(plane: &PreFrames, (f0, f1): (usize, usize), out: &mut [u16]) 
         out.fill(0);
         return;
     };
+    let n = out.len();
     // Magnified columns are a single stored row: copy it, rather than clear
     // the destination and run a maximum against zero for every bar.
-    out.copy_from_slice(&first[..out.len()]);
+    out.copy_from_slice(&first[..n]);
     for f in f0 + 1..f1 {
         let Some(row) = plane.row(f) else { break };
-        for (m, &c) in out.iter_mut().zip(row) {
-            if c > *m {
-                *m = c;
-            }
+        for (m, &c) in out.iter_mut().zip(&row[..n]) {
+            *m = (*m).max(c);
         }
     }
 }
@@ -460,9 +459,7 @@ impl Pyramid {
                 out.copy_from_slice(&prev[2 * b * db..(2 * b + 1) * db]);
                 if 2 * b + 1 < rows {
                     for (m, &c) in out.iter_mut().zip(&prev[(2 * b + 1) * db..(2 * b + 2) * db]) {
-                        if c > *m {
-                            *m = c;
-                        }
+                        *m = (*m).max(c);
                     }
                 }
             }
@@ -502,10 +499,24 @@ impl Pyramid {
     /// that fit wholly inside, and single frames where none does.
     pub fn column_max(&self, plane: &PreFrames, (f0, f1): (usize, usize), out: &mut [u16]) {
         let db = self.bars;
-        out.fill(0);
-        let take = |m: &mut [u16], src: &[u16]| {
-            for (a, &c) in m.iter_mut().zip(src) {
-                if c > *a { *a = c; }
+        let n = out.len().min(db);
+        if f0 >= f1 {
+            out.fill(0);
+            return;
+        }
+        if n < out.len() {
+            out[n..].fill(0);
+        }
+        let mut first = true;
+        let mut take = |m: &mut [u16], src: &[u16]| {
+            let s = &src[..n];
+            if first {
+                m[..n].copy_from_slice(s);
+                first = false;
+            } else {
+                for (a, &c) in m[..n].iter_mut().zip(s) {
+                    *a = (*a).max(c);
+                }
             }
         };
         let mut f = f0;
@@ -522,6 +533,9 @@ impl Pyramid {
                     f += 1;
                 }
             }
+        }
+        if first {
+            out[..n].fill(0);
         }
     }
 }
@@ -871,16 +885,17 @@ pub fn rasterize(
             continue;
         }
         max_block.0 = max_block.0.max(f1 - f0);
-        colmax.iter_mut().for_each(|v| *v = 0);
         if g_hi > g_lo {
-            for f in f0..f1 {
+            let first = &plane.row(f0)?[g_lo..g_hi];
+            colmax.copy_from_slice(first);
+            for f in f0 + 1..f1 {
                 let row = &plane.row(f)?[g_lo..g_hi];
                 for (m, &c) in colmax.iter_mut().zip(row) {
-                    if c > *m {
-                        *m = c;
-                    }
+                    *m = (*m).max(c);
                 }
             }
+        } else {
+            colmax.fill(0);
         }
         for (y, &(r0, r1)) in rows.iter().enumerate() {
             if r1 <= r0 {
@@ -1401,5 +1416,339 @@ mod true_cqt_geometry_tests {
             a.pre_frame_rate = f64::from(sr) / (f64::from(sr) / f64::from(fps)).floor();
             assert!(matches!(Snapshot::capture(&a, false), Err(Unavailable::Inconsistent(_))), "a rounded-hop cache rate was accepted at {sr}");
         }
+    }
+
+    fn v162_column_max(plane: &PreFrames, (f0, f1): (usize, usize), out: &mut [u16]) {
+        let Some(first) = (f0 < f1).then(|| plane.row(f0)).flatten() else {
+            out.fill(0);
+            return;
+        };
+        out.copy_from_slice(&first[..out.len()]);
+        for f in f0 + 1..f1 {
+            let Some(row) = plane.row(f) else { break };
+            for (m, &c) in out.iter_mut().zip(row) {
+                if c > *m {
+                    *m = c;
+                }
+            }
+        }
+    }
+
+    fn v162_pyramid_build(plane: &PreFrames, data_bars: usize, cancel: &AtomicBool) -> Option<Pyramid> {
+        let (frames, db) = (plane.len(), data_bars.min(plane.bars()));
+        let mut levels: Vec<Vec<u16>> = Vec::new();
+        let first = 1usize << PYRAMID_FROM;
+        let n = frames.div_ceil(first);
+        let mut l0 = vec![0u16; n * db];
+        for b in 0..n {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            v162_column_max(plane, (b * first, ((b + 1) * first).min(frames)), &mut l0[b * db..(b + 1) * db]);
+        }
+        levels.push(l0);
+        loop {
+            let prev = levels.last().unwrap();
+            let rows = prev.len() / db.max(1);
+            if rows <= 1 {
+                break;
+            }
+            let n = rows.div_ceil(2);
+            let mut next = vec![0u16; n * db];
+            for b in 0..n {
+                let out = &mut next[b * db..(b + 1) * db];
+                out.copy_from_slice(&prev[2 * b * db..(2 * b + 1) * db]);
+                if 2 * b + 1 < rows {
+                    for (m, &c) in out.iter_mut().zip(&prev[(2 * b + 1) * db..(2 * b + 2) * db]) {
+                        if c > *m {
+                            *m = c;
+                        }
+                    }
+                }
+            }
+            levels.push(next);
+        }
+        Some(Pyramid { bars: db, levels })
+    }
+
+    fn v162_rasterize(
+        plane: &PreFrames,
+        view: View,
+        w: usize,
+        h: usize,
+        data_bars: usize,
+        cancel: &AtomicBool,
+    ) -> Option<Raster> {
+        let (frames, bars) = (plane.len(), plane.bars());
+        let data_bars = data_bars.min(bars);
+        let cols = spans(view.t0, view.t1, w, frames);
+        let rows: Vec<(usize, usize)> = (0..h).map(|y| row_span(&view, h, y, bars)).collect();
+        let (g_lo, g_hi) = rows.iter().filter(|r| r.1 > r.0).fold((bars, 0), |(a, b), r| (a.min(r.0), b.max(r.1)));
+        let g_hi = g_hi.min(data_bars);
+        let mut codes = vec![OUTSIDE; w * h];
+        let mut colmax = vec![0u16; g_hi.saturating_sub(g_lo)];
+        let mut max_block = (0, 0);
+        for &(r0, r1) in &rows {
+            max_block.1 = max_block.1.max(r1 - r0);
+        }
+        for (x, &(f0, f1)) in cols.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if f1 <= f0 {
+                continue;
+            }
+            max_block.0 = max_block.0.max(f1 - f0);
+            colmax.iter_mut().for_each(|v| *v = 0);
+            if g_hi > g_lo {
+                for f in f0..f1 {
+                    let row = &plane.row(f)?[g_lo..g_hi];
+                    for (m, &c) in colmax.iter_mut().zip(row) {
+                        if c > *m {
+                            *m = c;
+                        }
+                    }
+                }
+            }
+            for (y, &(r0, r1)) in rows.iter().enumerate() {
+                if r1 <= r0 {
+                    continue;
+                }
+                let px = &mut codes[y * w + x];
+                if r0 >= data_bars {
+                    *px = NO_DATA;
+                    continue;
+                }
+                let (a, b) = (r0 - g_lo, r1.min(data_bars) - g_lo);
+                *px = colmax[a..b].iter().copied().max().unwrap_or(0) as u32;
+            }
+        }
+        Some(Raster { w, h, view, codes, max_block })
+    }
+
+    #[test]
+    fn wholetrack_pyramid_and_rasterize_match_v162_bit_for_bit() {
+        let frames = 2048usize;
+        let bars = 256usize;
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let codes: Vec<u16> = (0..frames * bars)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((state >> 52) as u16) & 4095
+            })
+            .collect();
+        let plane = PreFrames::from_v4_codes(codes, frames, bars);
+        let cancel = AtomicBool::new(false);
+
+        let p_old = v162_pyramid_build(&plane, bars, &cancel).unwrap();
+        let p_new = Pyramid::build(&plane, bars, &cancel).unwrap();
+        assert_eq!(p_old.levels, p_new.levels);
+
+        for &(f0, f1) in &[(0, frames), (13, 1999), (500, 501), (77, 77)] {
+            let mut c_old = vec![0u16; bars];
+            let mut c_new = vec![0u16; bars];
+            v162_column_max(&plane, (f0, f1), &mut c_old);
+            column_max(&plane, (f0, f1), &mut c_new);
+            assert_eq!(c_old, c_new);
+            let mut pc_new = vec![0u16; bars];
+            p_new.column_max(&plane, (f0, f1), &mut pc_new);
+            assert_eq!(c_old, pc_new);
+        }
+
+        let r_old = v162_rasterize(&plane, View::full(frames, bars), 512, 128, bars, &cancel).unwrap();
+        let r_new = rasterize(&plane, View::full(frames, bars), 512, 128, bars, &cancel).unwrap();
+        assert_eq!(r_old, r_new);
+    }
+
+    fn v162_pyramid_column_max(p: &Pyramid, plane: &PreFrames, (f0, f1): (usize, usize), out: &mut [u16]) {
+        let db = p.bars;
+        out.fill(0);
+        let take = |m: &mut [u16], src: &[u16]| {
+            for (a, &c) in m.iter_mut().zip(src) {
+                if c > *a { *a = c; }
+            }
+        };
+        let mut f = f0;
+        while f < f1 {
+            match p.block_at(f, f1) {
+                Some((k, size)) => {
+                    let b = f / size;
+                    take(out, &p.levels[k][b * db..(b + 1) * db]);
+                    f += size;
+                }
+                None => {
+                    let Some(row) = plane.row(f) else { break };
+                    take(out, row);
+                    f += 1;
+                }
+            }
+        }
+    }
+
+    /// The edges the synthetic benchmark plane does not reach: a frame count
+    /// that is not a multiple of any pyramid block, data bars below the plane
+    /// (the blank band above Nyquist), empty and past-the-end spans, the
+    /// extreme codes, and views zoomed, magnified and hanging off the track.
+    #[test]
+    fn wholetrack_edges_match_v162_bit_for_bit() {
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        let no = AtomicBool::new(false);
+        for &(frames, bars, data_bars) in &[(2051usize, 300usize, 211usize), (1usize, 7, 7), (37, 64, 64), (999, 129, 200), (514, 96, 0)] {
+            let codes: Vec<u16> = (0..frames * bars)
+                .map(|_| match next() % 8 {
+                    0 => 0,
+                    1 => 4095,
+                    r => (r * 0x9E37 % 4096) as u16 ^ (next() as u16 & 4095),
+                } & 4095)
+                .collect();
+            let plane = PreFrames::from_v4_codes(codes, frames, bars);
+            let (old, new) = (v162_pyramid_build(&plane, data_bars, &no).unwrap(), Pyramid::build(&plane, data_bars, &no).unwrap());
+            assert_eq!(old.levels, new.levels, "pyramid {frames}x{bars}/{data_bars}");
+            let db = data_bars.min(bars);
+            let mut spans: Vec<(usize, usize)> = vec![(0, 0), (0, frames), (frames, frames), (frames - 1, frames), (0, frames + 9), (frames / 2, frames / 2)];
+            for _ in 0..400 {
+                let a = next() as usize % (frames + 3);
+                spans.push((a, a + next() as usize % (frames + 3)));
+            }
+            for &sp in &spans {
+                // Callers pass the data bars the pyramid was built with. A
+                // longer `out` over a plane wider than that is the one shape
+                // that differs: 1.6.2 let single rows write past the data bars
+                // where pyramid blocks did not; now nothing does.
+                // Spans reach the pyramid clipped to the track (1.6.2's reader
+                // indexes past its last block otherwise); only the plain
+                // column_max below is given ones that run off the end.
+                for len in [db, bars.max(db)].into_iter().filter(|_| sp.1 <= frames) {
+                    let (mut a, mut b) = (vec![7u16; len], vec![7u16; len]);
+                    v162_pyramid_column_max(&old, &plane, sp, &mut a);
+                    new.column_max(&plane, sp, &mut b);
+                    assert_eq!(a[..db], b[..db], "pyramid column {sp:?} len {len}");
+                    assert!(b[db..].iter().all(|&c| c == 0), "pyramid column {sp:?} len {len} past the data bars");
+                    if len == db || db == bars {
+                        assert_eq!(a, b, "pyramid column {sp:?} len {len}");
+                    }
+                }
+                if sp.0 < frames {
+                    let (mut a, mut b) = (vec![7u16; db], vec![7u16; db]);
+                    v162_column_max(&plane, sp, &mut a);
+                    column_max(&plane, sp, &mut b);
+                    assert_eq!(a, b, "column {sp:?}");
+                }
+            }
+            let (f, b) = (frames as f64, bars as f64);
+            let views = [
+                View::full(frames, bars),
+                View { t0: f * 0.13 + 0.3, t1: f * 0.61, b0: b * 0.07 + 0.5, b1: b * 0.9 },
+                View { t0: 1.25, t1: 4.75, b0: 2.5, b1: 9.5 },
+                View { t0: -f * 0.2, t1: f * 1.3, b0: -3.0, b1: b + 11.0 },
+            ];
+            for v in views {
+                for &(w, h) in &[(1usize, 1usize), (17, 9), (640, 33), (frames * 3 + 1, 5)] {
+                    let (a, c) = (v162_rasterize(&plane, v, w, h, data_bars, &no), rasterize(&plane, v, w, h, data_bars, &no));
+                    assert_eq!(a, c, "raster {v:?} {w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "same-binary 5-pair alternating A/B benchmark for v1.6.2 vs new wholetrack Pyramid::build and rasterize on song1 dimensions (38896 x 1024)"]
+    fn v162_wholetrack_bit_identical_and_ab_bench() {
+        let frames = 38_896usize;
+        let bars = 1024usize;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let codes: Vec<u16> = (0..frames * bars)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 52) as u16) & 4095
+            })
+            .collect();
+        let plane = PreFrames::from_v4_codes(codes, frames, bars);
+        let cancel = AtomicBool::new(false);
+        let view = View::full(frames, bars);
+
+        println!(
+            "\n=== Wholetrack Pyramid::build & Overview Rasterize A/B Benchmark ({} x {} = {} cells) ===",
+            frames, bars, frames * bars
+        );
+
+        let mut pyr_old_ms = Vec::with_capacity(5);
+        let mut pyr_new_ms = Vec::with_capacity(5);
+        let mut ras_old_ms = Vec::with_capacity(5);
+        let mut ras_new_ms = Vec::with_capacity(5);
+
+        for pair in 0..5 {
+            if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let po = v162_pyramid_build(&plane, bars, &cancel).unwrap();
+                let to_p = t0.elapsed().as_secs_f64() * 1e3;
+
+                let t1 = Instant::now();
+                let pn = Pyramid::build(&plane, bars, &cancel).unwrap();
+                let tn_p = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(po.levels, pn.levels);
+
+                let t2 = Instant::now();
+                let ro = v162_rasterize(&plane, view, 4096, 48, bars, &cancel).unwrap();
+                let to_r = t2.elapsed().as_secs_f64() * 1e3;
+
+                let t3 = Instant::now();
+                let rn = rasterize(&plane, view, 4096, 48, bars, &cancel).unwrap();
+                let tn_r = t3.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(ro.codes, rn.codes);
+
+                pyr_old_ms.push(to_p);
+                pyr_new_ms.push(tn_p);
+                ras_old_ms.push(to_r);
+                ras_new_ms.push(tn_r);
+                println!(
+                    "  pair {} (v162->new): Pyramid v162={to_p:.2}ms new={tn_p:.2}ms ({:.2}x) | Rasterize v162={to_r:.2}ms new={tn_r:.2}ms ({:.2}x) [bit_diffs=0]",
+                    pair + 1, to_p / tn_p, to_r / tn_r
+                );
+            } else {
+                let t1 = Instant::now();
+                let pn = Pyramid::build(&plane, bars, &cancel).unwrap();
+                let tn_p = t1.elapsed().as_secs_f64() * 1e3;
+
+                let t0 = Instant::now();
+                let po = v162_pyramid_build(&plane, bars, &cancel).unwrap();
+                let to_p = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(po.levels, pn.levels);
+
+                let t3 = Instant::now();
+                let rn = rasterize(&plane, view, 4096, 48, bars, &cancel).unwrap();
+                let tn_r = t3.elapsed().as_secs_f64() * 1e3;
+
+                let t2 = Instant::now();
+                let ro = v162_rasterize(&plane, view, 4096, 48, bars, &cancel).unwrap();
+                let to_r = t2.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(ro.codes, rn.codes);
+
+                pyr_old_ms.push(to_p);
+                pyr_new_ms.push(tn_p);
+                ras_old_ms.push(to_r);
+                ras_new_ms.push(tn_r);
+                println!(
+                    "  pair {} (new->v162): Pyramid v162={to_p:.2}ms new={tn_p:.2}ms ({:.2}x) | Rasterize v162={to_r:.2}ms new={tn_r:.2}ms ({:.2}x) [bit_diffs=0]",
+                    pair + 1, to_p / tn_p, to_r / tn_r
+                );
+            }
+        }
+        pyr_old_ms.sort_by(f64::total_cmp);
+        pyr_new_ms.sort_by(f64::total_cmp);
+        ras_old_ms.sort_by(f64::total_cmp);
+        ras_new_ms.sort_by(f64::total_cmp);
+        println!(
+            "  [Pyramid::build MEDIAN] v162={:.2}ms -> new={:.2}ms ({:.2}x speedup, -{:.1}%)",
+            pyr_old_ms[2], pyr_new_ms[2], pyr_old_ms[2] / pyr_new_ms[2], (1.0 - pyr_new_ms[2] / pyr_old_ms[2]) * 100.0
+        );
+        println!(
+            "  [rasterize MEDIAN]      v162={:.2}ms -> new={:.2}ms ({:.2}x speedup, -{:.1}%)",
+            ras_old_ms[2], ras_new_ms[2], ras_old_ms[2] / ras_new_ms[2], (1.0 - ras_new_ms[2] / ras_old_ms[2]) * 100.0
+        );
     }
 }

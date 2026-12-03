@@ -226,6 +226,10 @@ seek bar shows a reminder ("80% +2") while either is changed. It lasts for the
 session, counts as processing in the signal-path report, and is never in
 bit-perfect output. The spectrum shows the recording as it is.
 
+**Loop a part** (1.6.3) lists the sections Harmony found; choosing one sets
+the A-B repeat to that part and jumps to its start, so a verse or a chorus can
+be practised over and over (choose it again to stop).
+
 Checked: at 100 % output equals input exactly; at 50 % a 440 Hz tone lasts
 twice as long and stays 440 Hz; at 125 % it lasts 0.8 as long at 440 Hz;
 +12 semitones gives 880 Hz at the same length.

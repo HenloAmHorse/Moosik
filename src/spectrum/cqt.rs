@@ -465,8 +465,11 @@ fn kernel(
             if i % 4096 == 0 {
                 poll(should_continue)?;
             }
-            let j = i as f64 - bin.half as f64;
-            let w = window.at(PI * j / bin.half as f64);
+            // The window is symmetric: for `i = bin.half + k` (`k in 1..=bin.half`),
+            // `j = +k` is the exact negation of `j_mirror = -k` at `i_mirror = bin.half - k`,
+            // whose window value `window.at(PI * j_mirror / bin.half)` is already stored
+            // at `spectrum[bin.half - i_mirror].re == spectrum[i - bin.half].re`.
+            let w = spectrum[i - bin.half].re;
             sum += w;
             spectrum[n + bin.half - i].re = w;
         }
@@ -486,12 +489,11 @@ fn kernel(
             if i % 4096 == 0 {
                 poll(should_continue)?;
             }
-            let j = i as f64 - bin.half as f64;
-            let at = n + bin.half - i;
-            let amplitude = gain * spectrum[at].re;
-            let angle = -TAU * bin.frequency * j / f64::from(sr);
-            // Reverse centred correlation kernel for circular convolution.
-            spectrum[at] = Complex::new(amplitude * angle.cos(), amplitude * angle.sin());
+            // Conjugate symmetry: for `i = bin.half + k`, `j = +k = -j_mirror`, so
+            // `angle = -angle_mirror`, `cos(angle) == cos(angle_mirror)`, and
+            // `sin(angle) == -sin(angle_mirror)`.
+            let c = spectrum[i - bin.half];
+            spectrum[n + bin.half - i] = Complex::new(c.re, -c.im);
         }
     } else {
         for i in 0..=2 * bin.half {

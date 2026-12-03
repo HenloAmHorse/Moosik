@@ -21,11 +21,17 @@ professional-grade spectrum analyzer, and a parametric EQ, built in Rust.
 
 ## Build
 
-**Current release: [1.6.2](https://github.com/HenloAmHorse/Moosik-Player/releases/tag/v1.6.2).**
+**Current release: [1.6.3](https://github.com/HenloAmHorse/Moosik-Player/releases/tag/v1.6.3).**
 Download the Windows x86_64 `.exe` and the accompanying notices. There is no
 installer; local translation models are optional, separate downloads.
 
-1.6.2 adds [pro audio tools](docs/PRO_AUDIO.md): measure a file's loudness,
+1.6.3 makes the Library a [music library](docs/LIBRARY.md): music folders,
+an album wall, artists, genres and smart lists, Your year, playlists in and
+out, a mini player, Shuffle and Undo. It adds
+[upsampling with every bound proven](docs/UPSAMPLING.md), to a file or
+straight to the DAC at a rate you pick; more to read in the whole-track
+view; settings in tabs; and audio Labs prototypes.
+1.6.2 added [pro audio tools](docs/PRO_AUDIO.md): measure a file's loudness,
 true peak, DR and clipping, tell a fake lossless or padded file, compare two
 masters, ABX, crossfeed and room correction, and a headphone EQ that searches
 AutoEq's measurements. The analysis is faster with the same results, an
@@ -124,6 +130,13 @@ first build so the compiled dictionary is kept there, and later build with
   higher-precision reference ([docs/HIGH_ACCURACY_GPU.md](docs/HIGH_ACCURACY_GPU.md))
 - **Storage** (1.6.2) — what Moosik keeps on the computer, part by part, and
   removing what is not needed; optionally smaller, lossless cache files
+- **Library** (1.6.3) — music folders read in the background, an album
+  wall, artists, genres, songs, smart lists, Your year, Play songs like
+  this, and each song's key and tempo ([docs/LIBRARY.md](docs/LIBRARY.md))
+- **Upsampling** (1.6.3) — to a file, or played straight to the DAC at ×2,
+  the highest rate or one you pick, through filters whose passband and
+  150 dB stopband are proven on their actual coefficients
+  ([docs/UPSAMPLING.md](docs/UPSAMPLING.md))
 - **Lyrics** — synced `.lrc`, read from the file or looked up online, with a
   tap-along editor and karaoke highlighting where the sheet times its words.
   Japanese lyrics can be shown in romaji, with furigana, or both, word by word.
@@ -168,7 +181,7 @@ describes what the current release does.
 
 | | |
 |---|---|
-| **1.6.3** | A real library: watched folders, albums, artists and genres, smart playlists (proposed; the owner has not chosen yet). See [docs/ROADMAP.md](docs/ROADMAP.md). |
+| **Next** | Not chosen yet. See [docs/ROADMAP.md](docs/ROADMAP.md). |
 
 Principles that work is meant to hold to:
 
@@ -201,6 +214,10 @@ Principles that work is meant to hold to:
 | [docs/RELEASE_COMPARISON_153.md](docs/RELEASE_COMPARISON_153.md) | 1.5.3 measured against 1.5.2.1: pre-processing time, CPU, memory, and loading a saved analysis |
 | [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) | third-party licenses and notices for the Windows executable ([how they were assembled](docs/THIRD_PARTY_NOTICES.md)) |
 | [docs/FEATURES.md](docs/FEATURES.md) | album art, lyrics, tags, appearance, player |
+| [docs/YOUTUBE.md](docs/YOUTUBE.md) | YouTube and YouTube Music: what it needs, privacy, when it fails |
+| [docs/PRO_AUDIO.md](docs/PRO_AUDIO.md) | loudness, verification, ABX, crossfeed, room correction, tempo and practice |
+| [docs/LIBRARY.md](docs/LIBRARY.md) | music folders, browsing, smart lists, Your year, song menus |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | what Moosik costs to run, measured, and how to measure it |
 | [docs/ICON.md](docs/ICON.md) | what the icon is |
 | [CHANGELOG.md](CHANGELOG.md) | what changed, and why |
 

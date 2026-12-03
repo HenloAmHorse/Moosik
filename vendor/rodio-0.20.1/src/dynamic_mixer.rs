@@ -50,6 +50,11 @@ impl<S> DynamicMixerController<S>
 where
     S: Sample + Send + 'static,
 {
+    /// The rate the mixer runs at: the stream's own (Moosik patch, 1.6.3).
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     /// Adds a new source to mix to the existing ones.
     #[inline]
     pub fn add<T>(&self, source: T)

@@ -4589,3 +4589,842 @@ fn the_reopen_and_gapless_paths_share_one_compatibility_predicate() {
         );
     }
 }
+
+#[test]
+fn the_art_cache_forgets_old_covers_only_when_over_its_cap() {
+    let now = Instant::now();
+    let old = now - Duration::from_secs(60);
+    let mut c = ArtCache::new();
+    for i in 0..ART_CAP {
+        let p = PathBuf::from(format!("{i}.flac"));
+        c.used.insert(p.clone(), old);
+        c.entries.insert(p, ArtEntry::NoArt);
+    }
+    c.evict(now);
+    assert_eq!(c.entries.len(), ART_CAP, "at the cap nothing goes");
+    let fresh = PathBuf::from("fresh.flac");
+    c.used.insert(fresh.clone(), now);
+    c.entries.insert(fresh.clone(), ArtEntry::NoArt);
+    c.entries.insert(PathBuf::from("pending.flac"), ArtEntry::Pending);
+    c.evict(now);
+    assert!(c.entries.contains_key(&fresh));
+    assert!(c.entries.contains_key(Path::new("pending.flac")));
+    assert_eq!(c.entries.len(), 2);
+    assert_eq!(c.used.len(), 1);
+}
+
+#[test]
+fn a_shuffle_keeps_the_playing_song_first_and_one_artist_apart() {
+    let a = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+    for seed in 1..300u64 {
+        for (artists, first) in [(a("x x x y y y z z z"), None), (a("x x x x x y y y y"), None), (a("x y x y z z w"), Some(4))] {
+            let o = spread_shuffle(&artists, first, seed);
+            let mut sorted = o.clone();
+            sorted.sort();
+            assert_eq!(sorted, (0..artists.len()).collect::<Vec<_>>(), "not a permutation");
+            if let Some(f) = first {
+                assert_eq!(o[0], f);
+            }
+            assert!(o.windows(2).all(|w| artists[w[0]] != artists[w[1]]), "seed {seed}: {:?}", o.iter().map(|&i| &artists[i]).collect::<Vec<_>>());
+        }
+    }
+    // Not always the same order.
+    let six = a("p q r s t u");
+    assert_ne!(spread_shuffle(&six, None, 7), spread_shuffle(&six, None, 99));
+}
+
+#[test]
+fn v163r2_piece3_idle_minimized_and_lazy_yt_contracts() {
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    struct LegacyReset;
+    impl Drop for LegacyReset {
+        fn drop(&mut self) {
+            set_v163r2_piece3_legacy(false);
+        }
+    }
+    let _reset = LegacyReset;
+    set_v163r2_piece3_legacy(false);
+
+    let m = moosik_dir();
+    let _ = std::fs::create_dir_all(&m);
+    let _ = std::fs::remove_file(m.join("listens.jsonl"));
+    let year = wrapped::local_now().0;
+    for i in 0..20u16 {
+        wrapped::log(
+            &m,
+            &wrapped::Listen {
+                t: 0,
+                at: (year, 1 + i % 10, 1 + i % 27, 23),
+                artist: "Night Artist".into(),
+                title: "Midnight Song".into(),
+                album: "Nocturne".into(),
+                secs: 210.0,
+            },
+        );
+    }
+
+    let mut app_cfg = load_appearance(&m);
+    app_cfg
+        .visual
+        .toys_found
+        .extend(["owl", "collector", "zoomies", "night", "shades", "faint", "seasons", "gift"].map(String::from));
+    app_cfg.visual.toy_set.insert("zoomies".into(), false);
+    save_appearance(&m, &app_cfg);
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 860.0))
+        .with_step_dt(1.0 / 180.0)
+        .wgpu()
+        .build_eframe(|cc| MoosikApp::new(cc));
+    h.state_mut().refresh_hz = 180.0;
+    h.run_steps(5);
+
+    // 1. Startup does not probe yt-dlp / deno versions until YouTube UI/settings is opened:
+    assert_eq!(
+        h.state().yt_probe_state(),
+        (None, false),
+        "yt.installed & yt-versions subprocess must stay lazy before YouTube UI is opened"
+    );
+
+    // 2. Stopped Analyze (embedded modern) settles to idle (no continuous 30 FPS repaint; only the ~90s doze timer):
+    if let Some(node) = h.query_by_label("Analyze") {
+        node.click();
+    }
+    h.step();
+    // Now that the click has fired, let the click burst particles (life <= 1.3s),
+    // hover glow (0.14s), `pill`/`content` tweens (420ms), and `tools_w` drawer slide settle:
+    std::thread::sleep(Duration::from_millis(1350));
+    for step in 0..48 {
+        std::thread::sleep(Duration::from_millis(20));
+        h.input_mut().time = Some(10.0 + step as f64 * 0.020);
+        h.step();
+    }
+    assert!(!h.state().spectrum_window.has_pending_idle_work());
+    let analyze_delay = h
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::MAX, |v| v.repaint_delay);
+    assert!(
+        analyze_delay >= Duration::from_secs(30),
+        "idle embedded Analyze must not spin at 30 FPS (expected >=30s doze delay or MAX, got {analyze_delay:?})"
+    );
+    // Whereas legacy 3a03dc0 spun immediately (0ns) on the exact same idle state:
+    set_v163r2_piece3_legacy(true);
+    h.input_mut().time = Some(12.0);
+    h.step();
+    let legacy_analyze_delay = h
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::MAX, |v| v.repaint_delay);
+    assert_eq!(legacy_analyze_delay, Duration::ZERO);
+    set_v163r2_piece3_legacy(false);
+
+    // 3. Night Owl (`Your year`) schedules timed edge wakeups instead of 180 FPS immediate spin,
+    //    and renders pixel-identical frames to 3a03dc0 at both blink=true (t=30.05) and blink=false (t=31.0):
+    if let Some(node) = h.query_by_label("Library") {
+        node.click();
+    }
+    h.step();
+    std::thread::sleep(Duration::from_millis(500));
+    h.run_steps(5);
+    if let Some(node) = h.query_by_label("Your year") {
+        node.click();
+    }
+    h.step();
+    std::thread::sleep(Duration::from_millis(1500));
+    h.step(); // gift pops at k >= 1.0
+    std::thread::sleep(Duration::from_millis(1400)); // gift burst particles expire
+    for step in 0..16 {
+        std::thread::sleep(Duration::from_millis(16));
+        h.input_mut().time = Some(25.0 + step as f64 * 0.016);
+        h.step();
+    }
+    for &test_t in &[30.05f64, 31.0f64] {
+        set_v163r2_piece3_legacy(false);
+        for sub in 0..3 {
+            h.input_mut().predicted_dt = 1.0 / 60.0;
+            h.input_mut().time = Some(test_t - (2 - sub) as f64 * 0.005);
+            h.step();
+        }
+        let new_delay = h
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        assert!(
+            new_delay > Duration::from_millis(20) && new_delay < Duration::from_secs(4),
+            "expected timed blink edge delay at t={test_t}, got {new_delay:?}"
+        );
+        let img_new = h.render().expect("render new owl");
+
+        set_v163r2_piece3_legacy(true);
+        h.input_mut().time = Some(test_t);
+        h.step();
+        let img_old = h.render().expect("render old owl");
+        assert_eq!(img_new.as_raw(), img_old.as_raw(), "Night Owl pixels must match 3a03dc0 bit-for-bit at t={test_t}");
+    }
+    set_v163r2_piece3_legacy(false);
+
+    // 4. Minimized root window while playing uses 250ms housekeeping poll, EXCEPT when Classic detached
+    //    spectrum child viewport is open (preserving PATCH.md linked-viewport behavior):
+    h.state_mut().play_state = PlayState::Playing;
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    h.input_mut().time = Some(40.0);
+    h.step();
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    h.input_mut().time = Some(40.25);
+    h.step();
+    let min_delay = h
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::MAX, |v| v.repaint_delay);
+    assert!(
+        min_delay >= Duration::from_millis(230) && min_delay <= Duration::from_millis(255),
+        "minimized lone root while playing must poll at ~250ms (minus predicted_dt), got {min_delay:?}"
+    );
+
+    // Classic detached spectrum open while root minimized -> must NOT take minimized short-circuit:
+    h.state_mut().appearance.visual.modern = false;
+    h.state_mut().spectrum_window.embedded = false;
+    h.state_mut().spectrum_window.open = true;
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    h.input_mut().time = Some(40.5);
+    h.step();
+    let detached_delay = h
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::MAX, |v| v.repaint_delay);
+    assert_eq!(detached_delay, Duration::ZERO, "Classic detached spectrum child viewport must keep full-rate pacing");
+
+    // Restore modern & un-minimize -> resumes immediate frame rendering:
+    h.state_mut().appearance.visual.modern = true;
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(false);
+    h.input_mut().time = Some(41.0);
+    h.step();
+    let restored_delay = h
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::MAX, |v| v.repaint_delay);
+    assert_eq!(restored_delay, Duration::ZERO, "restored playing window must resume immediate pacing");
+
+    // 5. Opening Library -> YouTube populates `yt.installed` on demand:
+    h.state_mut().play_state = PlayState::Stopped;
+    if let Some(node) = h.query_by_label("Library") {
+        node.click();
+    }
+    h.run_steps(2);
+    if let Some(node) = h.query_by_label("YouTube") {
+        node.click();
+    }
+    h.run_steps(2);
+    assert!(h.state().yt_probe_state().0.is_some(), "opening YouTube tab must evaluate yt.installed");
+    let _ = std::fs::remove_file(m.join("listens.jsonl"));
+}
+
+#[test]
+#[ignore = "Piece 3 F3 same-executable alternating Old/New idle & minimized CPU benchmark"]
+fn v163r2_piece3_f3_ab_bench() {
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    struct LegacyReset;
+    impl Drop for LegacyReset {
+        fn drop(&mut self) {
+            set_v163r2_piece3_legacy(false);
+        }
+    }
+    let _reset = LegacyReset;
+
+    fn proc_cpu_ms() -> f64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut a, mut b, mut k, mut u) = (z, z, z, z);
+        unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
+        let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+        ft(k) + ft(u)
+    }
+
+    fn thread_cpu_ms() -> f64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut a, mut b, mut k, mut u) = (z, z, z, z);
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
+        let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
+        ft(k) + ft(u)
+    }
+
+    fn thread_mcycles() -> f64 {
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+        }
+        let mut c = 0u64;
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+        c as f64 / 1e6
+    }
+
+    fn try_click(h: &mut Harness<'_, MoosikApp>, label: &str) {
+        if let Some(n) = h.query_by_label(label) {
+            n.click();
+            h.step();
+        }
+    }
+
+    let song = r"C:\Users\PC\Documents\ASYN\Audio Archive\Vocaloid\01_02_退廃的人生讃歌.flac";
+    let tmp = std::env::temp_dir().join(format!("moosik_v163r2_p3_f3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cache_dir = tmp.join("spec_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let m = moosik_dir();
+    std::fs::create_dir_all(&m).unwrap();
+    std::fs::write(m.join("last_playlist.json"), serde_json::to_string(&[song]).unwrap()).unwrap();
+    std::fs::write(m.join("player.json"), r#"{"volume":0.0,"loop_mode":"RepeatOne"}"#).unwrap();
+    let _ = std::fs::remove_file(m.join("listens.jsonl"));
+    let year = wrapped::local_now().0;
+    for i in 0..40u16 {
+        wrapped::log(
+            &m,
+            &wrapped::Listen {
+                t: 0,
+                at: (year, 1 + i % 10, 1 + i % 27, 23),
+                artist: "Aimer".into(),
+                title: "Ref:rain".into(),
+                album: "Walpurgis".into(),
+                secs: 240.0,
+            },
+        );
+    }
+
+    // Seed spectrum cache for SONG_48K so playback doesn't launch Superlet analysis:
+    let raw_u16 = std::fs::read(r"C:\Users\PC\Programming\moosik-v160-home\notes-162-analysis\refs_r8t_N\G_mix.u16").unwrap();
+    let codes: Vec<u16> = raw_u16.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let nf = codes.len() / 1024;
+    let frames_seed = crate::spectrum::cache::PreFrames::from_v4_codes(codes, nf, 1024);
+    let aslt_cfg = crate::spectrum::aslt::AsltPreset::Standard.config();
+    {
+        let mut win_seed = crate::spectrum::SpectrumWindow::new_fresh_profile();
+        win_seed.analyzer.cache_dir_override = Some(cache_dir.clone());
+        win_seed.bar_mapping = crate::spectrum::BarMappingMode::Superlet;
+        win_seed.analyzer.bar_mapping = crate::spectrum::BarMappingMode::Superlet;
+        win_seed.analyzer.aslt_cfg = aslt_cfg.clone();
+        win_seed.analyzer.sample_rate = 48_000;
+        let settings = win_seed.analyzer.effective_settings(Path::new(song));
+        crate::spectrum::seed_generation(&cache_dir, &settings, 48_000, &frames_seed, None);
+    }
+    drop(frames_seed);
+
+    let mut app_cfg = load_appearance(&m);
+    app_cfg
+        .visual
+        .toys_found
+        .extend(["owl", "collector", "zoomies", "night", "shades", "faint", "seasons", "gift"].map(String::from));
+    app_cfg.visual.toy_set.insert("zoomies".into(), false);
+    save_appearance(&m, &app_cfg);
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 860.0))
+        .with_step_dt(1.0 / 180.0)
+        .build_eframe(|cc| MoosikApp::new(cc));
+    let songs: Vec<library::Song> = (0..10_000u32)
+        .map(|i| library::Song {
+            path: PathBuf::from(format!("Z:/none/{i}.flac")),
+            size: 1,
+            mtime: 1,
+            title: format!("Song {i}"),
+            artist: format!("Artist {}", i / 50),
+            album: format!("Album {}", i / 5),
+            album_artist: None,
+            year: Some(2000 + (i % 25)),
+            genre: Some(["Rock", "Electronic", "Classical", "Jazz", "Pop"][(i % 5) as usize].into()),
+            track: Some((i % 5) + 1),
+            seconds: Some(200.0),
+            added: i as u64,
+        })
+        .collect();
+    h.state_mut().use_library(library::Library { folders: vec![m.clone()], songs });
+    {
+        let st = h.state_mut();
+        st.spectrum_window.analyzer.cache_dir_override = Some(cache_dir.clone());
+        st.spectrum_window.bar_mapping = crate::spectrum::BarMappingMode::Superlet;
+        st.spectrum_window.analyzer.bar_mapping = crate::spectrum::BarMappingMode::Superlet;
+        st.spectrum_window.analyzer.aslt_preset = Some(crate::spectrum::aslt::AsltPreset::Standard);
+        st.spectrum_window.analyzer.aslt_cfg = aslt_cfg;
+        st.refresh_hz = 180.0;
+        st.spectrum_window.max_fps = 180.0;
+    }
+    h.run_steps(15);
+
+    let sim_clock = Instant::now();
+    let run_window = |h: &mut Harness<'_, MoosikApp>, legacy: bool, minimized: bool| -> (f64, f64, f64, f64) {
+        set_v163r2_piece3_legacy(legacy);
+        h.state_mut().last_frame = None;
+        for _ in 0..4 {
+            h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+            h.input_mut().time = Some(sim_clock.elapsed().as_secs_f64() + 10.0);
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut frames = 0u64;
+        let mut ui_cyc_total = 0.0f64;
+        let mut ui_cpu_total = 0.0f64;
+        let c0 = proc_cpu_ms();
+        let t0 = Instant::now();
+        let dur = Duration::from_millis(2000);
+
+        while t0.elapsed() < dur {
+            h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+            h.input_mut().time = Some(sim_clock.elapsed().as_secs_f64() + 10.0);
+            let tc0 = thread_cpu_ms();
+            let cy0 = thread_mcycles();
+            h.step();
+            ui_cyc_total += thread_mcycles() - cy0;
+            ui_cpu_total += thread_cpu_ms() - tc0;
+            frames += 1;
+
+            let delay = h
+                .output()
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(Duration::MAX, |v| v.repaint_delay);
+            if delay == Duration::MAX {
+                let left = dur.saturating_sub(t0.elapsed());
+                if !left.is_zero() {
+                    std::thread::sleep(left);
+                }
+                break;
+            } else if delay > Duration::ZERO {
+                let wait = delay.min(dur.saturating_sub(t0.elapsed()));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            } else if h.state().last_frame.is_none() {
+                std::thread::sleep(Duration::from_micros(5555));
+            }
+        }
+        let wall_s = t0.elapsed().as_secs_f64();
+        let proc_ms = (proc_cpu_ms() - c0).max(0.0);
+        let cpu_ms_per_s = proc_ms / wall_s;
+        let last_delay = h
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        let fps = if frames <= 1 && last_delay >= Duration::from_secs(5) { 0.0 } else { frames as f64 / wall_s };
+        let ms_pf = ui_cpu_total / frames.max(1) as f64;
+        let cyc_pf = ui_cyc_total / frames.max(1) as f64;
+        (cpu_ms_per_s, ms_pf, cyc_pf, fps)
+    };
+
+    let measure_ab = |h: &mut Harness<'_, MoosikApp>, label: &str, minimized: bool| {
+        let mut old_cpu = Vec::new();
+        let mut new_cpu = Vec::new();
+        let mut old_fps = Vec::new();
+        let mut new_fps = Vec::new();
+        let mut old_cyc = Vec::new();
+        let mut new_cyc = Vec::new();
+
+        for pair in 0..3 {
+            let (ro, rn, order) = if pair % 2 == 0 {
+                let ro = run_window(h, true, minimized);
+                let rn = run_window(h, false, minimized);
+                (ro, rn, "old->new")
+            } else {
+                let rn = run_window(h, false, minimized);
+                let ro = run_window(h, true, minimized);
+                (ro, rn, "new->old")
+            };
+            println!(
+                "PIECE3_PAIR [{label:<32} min={minimized:<5} pair#{} {order}]: cpu {:.2}->{:.2} ms/s | fps {:.2}->{:.2} | Mcyc/f {:.2}->{:.2}",
+                pair + 1, ro.0, rn.0, ro.3, rn.3, ro.2, rn.2
+            );
+            old_cpu.push(ro.0);
+            new_cpu.push(rn.0);
+            old_fps.push(ro.3);
+            new_fps.push(rn.3);
+            old_cyc.push(ro.2);
+            new_cyc.push(rn.2);
+        }
+        let mw = |v: &mut [f64]| -> (f64, f64) {
+            v.sort_by(f64::total_cmp);
+            (v[v.len() / 2], *v.last().unwrap())
+        };
+        let (oc_m, oc_w) = mw(&mut old_cpu);
+        let (nc_m, nc_w) = mw(&mut new_cpu);
+        let (of_m, of_w) = mw(&mut old_fps);
+        let (nf_m, nf_w) = mw(&mut new_fps);
+        let (oy_m, _) = mw(&mut old_cyc);
+        let (ny_m, _) = mw(&mut new_cyc);
+        println!(
+            "PIECE3_SUMMARY [{label:<32} min={minimized:<5}]: cpu med={oc_m:6.2} worst={oc_w:6.2} -> med={nc_m:6.2} worst={nc_w:6.2} ms/s | fps med={of_m:6.2} worst={of_w:6.2} -> med={nf_m:6.2} worst={nf_w:6.2} | Mcyc/frame {oy_m:.2} -> {ny_m:.2}"
+        );
+    };
+
+    // 1. Stopped Your year (Night Owl)
+    try_click(&mut h, "Library");
+    h.run_steps(3);
+    try_click(&mut h, "Your year");
+    std::thread::sleep(Duration::from_millis(1500));
+    h.step();
+    std::thread::sleep(Duration::from_millis(1400));
+    for _ in 0..16 {
+        std::thread::sleep(Duration::from_millis(16));
+        h.input_mut().time = Some(sim_clock.elapsed().as_secs_f64() + 10.0);
+        h.step();
+    }
+    measure_ab(&mut h, "stopped_library_your_year_owl", false);
+
+    // 2. Stopped Analyze (Bars)
+    try_click(&mut h, "Analyze");
+    std::thread::sleep(Duration::from_millis(1350));
+    for _ in 0..48 {
+        std::thread::sleep(Duration::from_millis(20));
+        h.input_mut().time = Some(sim_clock.elapsed().as_secs_f64() + 10.0);
+        h.step();
+    }
+    measure_ab(&mut h, "stopped_analyze_bars", false);
+
+    // 3. Start playback of cached SONG_48K and wait past initial toast / bg_measure_lufs
+    try_click(&mut h, "Listen");
+    h.run_steps(3);
+    h.state_mut().play_index(0);
+    for _ in 0..60 {
+        h.input_mut().time = Some(sim_clock.elapsed().as_secs_f64() + 10.0);
+        h.step();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 4. Playing Library -> Albums (visible, 10k songs, collector vinyl)
+    try_click(&mut h, "Library");
+    h.run_steps(3);
+    try_click(&mut h, "Albums");
+    std::thread::sleep(Duration::from_millis(4100)); // past discovery toast fade so steady-state is measured
+    for _ in 0..10 {
+        h.input_mut().time = Some(sim_clock.elapsed().as_secs_f64() + 10.0);
+        h.step();
+    }
+    measure_ab(&mut h, "playing_library_albums", false);
+
+    // 5. Playing Listen (Window Minimized)
+    try_click(&mut h, "Listen");
+    std::thread::sleep(Duration::from_millis(1400));
+    h.run_steps(5);
+    measure_ab(&mut h, "playing_listen_minimized", true);
+
+    // 6. Playing Library -> Albums (Window Minimized)
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(false);
+    h.step();
+    try_click(&mut h, "Library");
+    h.run_steps(3);
+    try_click(&mut h, "Albums");
+    std::thread::sleep(Duration::from_millis(1400));
+    h.run_steps(5);
+    measure_ab(&mut h, "playing_library_albums_min", true);
+
+    // 7. Playing Analyze Bars (Window Minimized)
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(false);
+    h.step();
+    try_click(&mut h, "Analyze");
+    h.state_mut().appearance.visual.stereo_panel = false;
+    h.state_mut().appearance.visual.harmony_panel = false;
+    std::thread::sleep(Duration::from_millis(1400));
+    h.run_steps(5);
+    measure_ab(&mut h, "playing_analyze_bars_min", true);
+
+    h.state_mut().stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// -----------------------------------------------------------------------
+// Repaint plan: playing with nothing moving but the seek bar and the clock
+// -----------------------------------------------------------------------
+
+fn quiet_playing() -> RepaintState {
+    RepaintState {
+        playing: true,
+        max_fps: 144.0,
+        refresh_hz: 240.0,
+        pos: 10.0,
+        total: Some(240.0),
+        rate: 1.0,
+        bar_px: 1000.0,
+        ..Default::default()
+    }
+}
+
+fn after_secs(p: Plan) -> f64 {
+    match p {
+        Plan::After(d) => d.as_secs_f64(),
+        other => panic!("expected a timed wake-up, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_quiet_song_wakes_when_the_seek_bar_moves_a_pixel() {
+    // 240 s over 1000 px: a pixel every 0.24 s.
+    let d = after_secs(repaint_plan(&quiet_playing()));
+    assert!((0.2..=0.5).contains(&d), "{d}");
+    // A long song on a narrow bar still wakes at least twice a second.
+    let d = after_secs(repaint_plan(&RepaintState { total: Some(3600.0), bar_px: 300.0, ..quiet_playing() }));
+    assert!((0.2..=0.5).contains(&d), "{d}");
+    // A short song on a wide 4K bar never asks for more than 60 a second.
+    let d = after_secs(repaint_plan(&RepaintState { total: Some(30.0), bar_px: 3000.0, ..quiet_playing() }));
+    assert!(d >= 1.0 / 60.0 - 1e-9, "{d}");
+}
+
+#[test]
+fn a_quiet_song_wakes_for_the_clocks_next_second() {
+    // 0.1 s before the label turns over, it wakes just past it.
+    let d = after_secs(repaint_plan(&RepaintState { pos: 10.9, ..quiet_playing() }));
+    assert!(d >= 0.1 - 1e-6 && d <= 0.1 + 1.0 / 60.0 + 1e-6, "{d}");
+    // Twice the tempo, half the wait.
+    let d = after_secs(repaint_plan(&RepaintState { pos: 10.9, rate: 2.0, ..quiet_playing() }));
+    assert!(d >= 0.05 - 1e-6 && d <= 0.05 + 1.0 / 60.0 + 1e-6, "{d}");
+    // Karaoke filling a line: 33 ms.
+    let d = after_secs(repaint_plan(&RepaintState { lyrics_due: Some(Duration::from_millis(33)), ..quiet_playing() }));
+    assert!((d - 0.033).abs() < 1e-6, "{d}");
+}
+
+#[test]
+fn ambient_toys_keep_the_playing_rate_never_the_screens() {
+    let s = RepaintState { ambient: true, ..quiet_playing() };
+    assert_eq!(repaint_plan(&s), Plan::Paced(60.0));
+    // Paused, a toy still moving gets the same.
+    assert_eq!(repaint_plan(&RepaintState { playing: false, ..s }), Plan::Paced(60.0));
+}
+
+#[test]
+fn the_spectrum_seeking_analysis_and_tweens_keep_todays_rates() {
+    let open = RepaintState { spectrum_open: true, ..quiet_playing() };
+    assert_eq!(repaint_plan(&open), Plan::Paced(144.0));
+    assert_eq!(repaint_plan(&RepaintState { ambient: true, ..open }), Plan::Paced(144.0));
+    assert_eq!(repaint_plan(&RepaintState { playing: false, ..open }), Plan::Paced(30.0));
+    assert_eq!(repaint_plan(&RepaintState { busy: true, ..quiet_playing() }), Plan::Paced(60.0));
+    assert_eq!(repaint_plan(&RepaintState { tween: true, ..quiet_playing() }), Plan::Paced(240.0));
+    assert_eq!(repaint_plan(&RepaintState { tween: true, ..open }), Plan::Paced(240.0));
+}
+
+#[test]
+fn playing_with_animations_off_does_not_draw_every_frame() {
+    use egui_kittest::Harness;
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 860.0))
+        .with_step_dt(1.0 / 60.0)
+        .wgpu()
+        .build_eframe(|cc| MoosikApp::new(cc));
+    {
+        let app = h.state_mut();
+        let v = &mut app.appearance.visual;
+        v.modern = true;
+        v.mode = shell::UiMode::Listen;
+        v.animations = false;
+        v.beat_pulse = false;
+        v.ribbon = false;
+        v.toys = false;
+        // The harness's first frame ran with the profile's settings: a toy it
+        // set off then (zoomies on a fast screen, its "Found" note) would
+        // still be running for a few seconds.
+        app.shell.zoomies = None;
+        app.shell.found_toast = None;
+        app.spectrum_window.open = false;
+        app.info_open = false;
+        app.tag_window.open = false;
+        app.lyrics_window.set_open(false);
+        // No track: no lyrics to follow, and nothing for an engine to open.
+        app.current_index = None;
+        app.play_state = PlayState::Playing;
+    }
+    for step in 0..5 {
+        h.input_mut().time = Some(1.0 + step as f64 / 60.0);
+        h.step();
+    }
+    let delay = h
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::MAX, |v| v.repaint_delay);
+    assert!(delay >= Duration::from_millis(100), "playing with nothing moving must not pace every frame, got {delay:?}");
+    h.state_mut().play_state = PlayState::Stopped;
+}
+
+// -----------------------------------------------------------------------
+// Drag-to-reorder index math
+// -----------------------------------------------------------------------
+
+/// One row and blocks move up and down, the playing row follows its song,
+/// and drops that change nothing are recognised as such.
+#[test]
+fn a_dragged_block_lands_in_its_gap_and_the_playing_song_follows() {
+    // One row down: row 1 into the gap before row 4.
+    assert_eq!(move_block(5, &[1], 4, Some(1)), (vec![0, 2, 3, 1, 4], Some(3)));
+    // One row up: row 3 to the very top.
+    assert_eq!(move_block(5, &[3], 0, Some(0)), (vec![3, 0, 1, 2, 4], Some(1)));
+    // Edges: to the very end, and from the very end to the top.
+    assert_eq!(move_block(4, &[0], 4, None), (vec![1, 2, 3, 0], None));
+    assert_eq!(move_block(4, &[3], 0, Some(3)), (vec![3, 0, 1, 2], Some(0)));
+    // A gap past the end is the end.
+    assert_eq!(move_block(3, &[0], 9, None).0, vec![1, 2, 0]);
+
+    // A block [1, 2] moved down past row 4; current before, inside, after it.
+    let (order, _) = move_block(6, &[1, 2], 5, None);
+    assert_eq!(order, vec![0, 3, 4, 1, 2, 5]);
+    assert_eq!(move_block(6, &[1, 2], 5, Some(0)).1, Some(0));
+    assert_eq!(move_block(6, &[1, 2], 5, Some(2)).1, Some(4));
+    assert_eq!(move_block(6, &[1, 2], 5, Some(3)).1, Some(1));
+    assert_eq!(move_block(6, &[1, 2], 5, Some(5)).1, Some(5));
+    // The same block moved up to the top; current that was before it shifts down.
+    assert_eq!(move_block(6, &[3, 4], 0, Some(1)), (vec![3, 4, 0, 1, 2, 5], Some(3)));
+    // Rows apart close up into one block, in their old order.
+    assert_eq!(move_block(6, &[0, 3, 5], 2, Some(4)), (vec![1, 0, 3, 5, 2, 4], Some(5)));
+
+    // Onto itself: every gap from its top edge to its bottom edge is a no-op,
+    // and move_block agrees by giving back the same order.
+    for gap in 1..=3 {
+        assert!(block_move_is_noop(&[1, 2], gap));
+        assert_eq!(move_block(5, &[1, 2], gap, Some(2)), (vec![0, 1, 2, 3, 4], Some(2)));
+    }
+    assert!(!block_move_is_noop(&[1, 2], 0));
+    assert!(!block_move_is_noop(&[1, 2], 4));
+    // Rows apart are never a no-op (they gather), and nothing moves nothing.
+    assert!(!block_move_is_noop(&[1, 3], 2));
+    assert!(block_move_is_noop(&[], 0));
+}
+
+/// Undo puts the playing song back on its own row, not the first copy of
+/// the same file, and falls back to the first copy only when that row moved.
+#[test]
+fn undo_restores_the_playing_row_not_the_first_duplicate() {
+    let q: Vec<PathBuf> = ["a", "b", "a", "c"].iter().map(PathBuf::from).collect();
+    let a = Path::new("a");
+    let rc = |was, playing| restored_current(&q, |p: &PathBuf| p.as_path(), was, playing);
+    assert_eq!(rc(Some(2), Some(a)), Some(2), "the second copy stays the second copy");
+    assert_eq!(rc(Some(0), Some(a)), Some(0));
+    assert_eq!(rc(Some(1), Some(a)), Some(0), "row no longer holds it: first copy");
+    assert_eq!(rc(Some(9), Some(a)), Some(0), "row out of range: first copy");
+    assert_eq!(rc(Some(2), Some(Path::new("z"))), None, "not in the old queue");
+    assert_eq!(rc(Some(2), None), None, "nothing playing");
+}
+
+/// The drawn position runs on between device-buffer steps, never more than
+/// `POS_CARRY` past the count, never backwards while playing, and starts
+/// over on a seek back, a new track or a pause.
+#[test]
+fn the_drawn_position_is_smooth_capped_and_starts_over() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let mut s = ShownPos::default();
+    // A 40 ms device buffer, drawn every 4 ms: steady, never backwards.
+    let mut last = Duration::ZERO;
+    for f in 0..100u64 {
+        let raw = ms(f * 4 / 40 * 40);
+        let d = s.show(raw, t0 + ms(f * 4), true);
+        assert!(d >= last, "went back at frame {f}");
+        assert!(d >= raw && d <= raw + POS_CARRY);
+        last = d;
+    }
+    // Within a buffer it moves frame to frame (it did not before).
+    let a = s.show(ms(4000), t0 + ms(1000), true);
+    let b = s.show(ms(4000), t0 + ms(1010), true);
+    assert_eq!(b - a, ms(10));
+    // A stalled count is carried no further than the ceiling.
+    assert_eq!(s.show(ms(4000), t0 + ms(5000), true), ms(4000) + POS_CARRY);
+    // A seek back (or the next track) starts over at once.
+    assert_eq!(s.show(ms(1000), t0 + ms(5001), true), ms(1000));
+    // Paused, it shows the count itself.
+    s.show(ms(1000), t0 + ms(5030), true);
+    assert_eq!(s.show(ms(1000), t0 + ms(5031), false), ms(1000));
+    // Resumed: carried from the moment it plays again, not from before.
+    assert_eq!(s.show(ms(1000), t0 + ms(9000), true), ms(1000));
+}
+
+/// With vsync, a frame at the display's own rate is not held for a second
+/// refresh; a swap that did not wait, or a divided rate, is still paced.
+#[test]
+fn a_frame_at_the_refresh_rate_waits_for_vsync_once() {
+    let s = Duration::from_secs_f32;
+    let p = 1.0 / 240.0;
+    // 240 Hz: a light frame whose swap waited most of the refresh.
+    assert!(vsync_waited(1.0, s(0.8 * p), s(p), 240.0));
+    // The swap came straight back: still flush.
+    assert!(!vsync_waited(1.0, s(0.0002), s(0.0005), 240.0));
+    // 60 fps on 240 Hz: four refreshes a frame, paced as before.
+    assert!(!vsync_waited(4.0, s(0.8 * p), s(p), 240.0));
+    // The frame's own work took 60% of a refresh and the swap did not
+    // block: it used to skip pacing (unlimited); now it is paced.
+    assert!(!vsync_waited(1.0, s(0.0003), s(0.6 * p), 240.0));
+    // A heavy frame of about a whole refresh has nothing left to pace.
+    assert!(vsync_waited(1.0, s(0.0003), s(0.95 * p), 240.0));
+    // A swap that waited but a frame far too short (not a real vsync) is paced.
+    assert!(!vsync_waited(1.0, s(0.3 * p), s(0.5 * p), 240.0));
+}
+
+/// At most two covers are uploaded a frame; the next frame has room again.
+#[test]
+fn covers_upload_two_a_frame() {
+    let mut slot = (0u64, 0usize);
+    let mut took = 0;
+    while art_upload_room(&mut slot, 7) {
+        slot.1 += 1;
+        took += 1;
+    }
+    assert_eq!(took, ART_UPLOADS_PER_FRAME);
+    assert!(!art_upload_room(&mut slot, 7));
+    assert!(art_upload_room(&mut slot, 8));
+}
+
+/// A Labs slider writes appearance.json when let go, and while held at most
+/// every half second; nothing is written with nothing changed.
+#[test]
+fn a_held_slider_saves_when_let_go_or_twice_a_second() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    assert!(!appearance_save_due(false, true, None, t0));
+    assert!(appearance_save_due(true, false, None, t0));
+    assert!(!appearance_save_due(true, false, Some(t0), t0 + ms(100)));
+    assert!(appearance_save_due(true, false, Some(t0), t0 + ms(500)));
+    assert!(appearance_save_due(true, true, Some(t0), t0 + ms(1)));
+}
+
+/// "Mixes with" follows the key reader no more than 4 times a second, once
+/// more when it ends, and not at all with nothing new.
+#[test]
+fn mixes_with_follows_the_key_reader_in_steps() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    assert!(mix_rebuild_due(None, 0, true, t0));
+    assert!(!mix_rebuild_due(Some((10, t0)), 10, true, t0 + ms(900)));
+    assert!(!mix_rebuild_due(Some((10, t0)), 12, true, t0 + ms(100)));
+    assert!(mix_rebuild_due(Some((10, t0)), 12, true, t0 + ms(250)));
+    assert!(mix_rebuild_due(Some((10, t0)), 20, false, t0 + ms(1)));
+    assert!(!mix_rebuild_due(Some((20, t0)), 20, false, t0 + ms(9000)));
+}
+
+/// Problems read as warnings wherever the words sit; successes by prefix.
+#[test]
+fn status_toasts_are_classified() {
+    use crate::toast::ToastKind::{Info, Success, Warning};
+    let kind = |m: &str| toast_for(m).kind;
+    assert_eq!(kind("Saved playlist"), Success);
+    assert_eq!(kind("Exported 3 tracks"), Success);
+    assert_eq!(kind("Added 12 files"), Success);
+    for m in [
+        "Error opening device", "Could not read tags", "Couldn\u{2019}t load cover",
+        "Playback: seek failed", "Failed to save", "\u{26a0} Bit-perfect off",
+        "Device unavailable", "CAN'T write here", "Lyrics: could not fetch",
+    ] {
+        assert_eq!(kind(m), Warning, "{m}");
+    }
+    assert_eq!(kind("Shuffle on"), Info);
+}

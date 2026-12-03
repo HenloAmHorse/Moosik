@@ -135,16 +135,18 @@ impl Stage1 {
     }
 
     /// Push one newest byte and evaluate the 128-tap filter without shifting the
-    /// 16-byte ring (`pos` wraps modulo power-of-two `S1_BYTES`).
+    /// 16-byte ring (`pos` wraps modulo power-of-two `S1_BYTES`, mirrored across
+    /// `2 * S1_BYTES` so `&hist.bytes[p..p + S1_BYTES]` is always contiguous).
     #[inline]
     fn push_eval(&self, hist: &mut Stage1Ring, byte: u8) -> f32 {
-        hist.pos = hist.pos.wrapping_sub(1) & (S1_BYTES - 1);
-        hist.bytes[hist.pos] = byte;
-        let p = hist.pos;
-        let b = &hist.bytes;
+        let p = hist.pos.wrapping_sub(1) & (S1_BYTES - 1);
+        hist.pos = p;
+        hist.bytes[p] = byte;
+        hist.bytes[p + S1_BYTES] = byte;
+        let win = &hist.bytes[p..p + S1_BYTES];
         let mut acc = 0.0f32;
-        for g in 0..S1_BYTES {
-            acc += self.luts[g][b[(p + g) & (S1_BYTES - 1)] as usize];
+        for (lut, &b) in self.luts.iter().zip(win) {
+            acc += lut[b as usize];
         }
         acc
     }
@@ -152,17 +154,17 @@ impl Stage1 {
 
 #[derive(Clone)]
 struct Stage1Ring {
-    bytes: [u8; S1_BYTES],
+    bytes: [u8; 2 * S1_BYTES],
     pos: usize,
 }
 
 impl Stage1Ring {
     fn new_silenced() -> Self {
-        Stage1Ring { bytes: [DSD_SILENCE; S1_BYTES], pos: 0 }
+        Stage1Ring { bytes: [DSD_SILENCE; 2 * S1_BYTES], pos: 0 }
     }
 
     fn reset(&mut self) {
-        self.bytes = [DSD_SILENCE; S1_BYTES];
+        self.bytes = [DSD_SILENCE; 2 * S1_BYTES];
         self.pos = 0;
     }
 }
@@ -174,6 +176,15 @@ impl Stage1Ring {
 /// Half-band FIR length (odd). fc = 0.25 makes every even-offset tap zero
 /// except the centre, so only ~N/4 multiplies survive per output.
 const HB_TAPS: usize = 63;
+
+/// The 31 fixed nonzero tap indices of the 63-tap Blackman half-band filter
+/// (`fc = 0.25`): even indices `2, 4, ..., 30`, centre `31`, and even indices
+/// `32, 34, ..., 60`.
+const HB_NONZERO_INDICES: [usize; 31] = [
+    2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+    31,
+    32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60,
+];
 
 /// One ÷2 half-band decimator: mirrored double-length delay line eliminates
 /// modulo `% HB_TAPS` on every tap during convolution. `push` consumes one
@@ -187,19 +198,29 @@ struct Halfband {
 /// The nonzero (offset, coefficient) pairs of the half-band filter, shared
 /// by every instance.
 struct HalfbandCoeffs {
+    #[cfg(test)]
     pairs: Vec<(usize, f32)>,
+    taps31: [f32; 31],
 }
 
 impl HalfbandCoeffs {
     fn new() -> Self {
         let taps = design_lowpass(HB_TAPS, 0.25);
-        let pairs = taps
+        let pairs: Vec<(usize, f32)> = taps
             .iter()
             .enumerate()
             .filter(|&(_, &t)| t.abs() > 1e-9)
             .map(|(j, &t)| (j, t))
             .collect();
-        HalfbandCoeffs { pairs }
+        // `Halfband::push` reads these 31 positions unrolled: a filter whose
+        // nonzero taps sat anywhere else would be read wrong, not slowly.
+        assert_eq!(pairs.iter().map(|&(j, _)| j).collect::<Vec<_>>(), HB_NONZERO_INDICES, "half-band taps moved");
+        let taps31 = std::array::from_fn(|i| pairs[i].1);
+        HalfbandCoeffs {
+            #[cfg(test)]
+            pairs,
+            taps31,
+        }
     }
 }
 
@@ -229,10 +250,39 @@ impl Halfband {
         // `ring[pos..pos + HB_TAPS]` holds oldest-to-newest contiguously via
         // the double-buffered mirror; taps are symmetric so orientation matches.
         let win = &self.ring[self.pos..self.pos + HB_TAPS];
+        let c = &co.taps31;
         let mut acc = 0.0f32;
-        for &(j, t) in &co.pairs {
-            acc += t * win[j];
-        }
+        acc += c[0] * win[2];
+        acc += c[1] * win[4];
+        acc += c[2] * win[6];
+        acc += c[3] * win[8];
+        acc += c[4] * win[10];
+        acc += c[5] * win[12];
+        acc += c[6] * win[14];
+        acc += c[7] * win[16];
+        acc += c[8] * win[18];
+        acc += c[9] * win[20];
+        acc += c[10] * win[22];
+        acc += c[11] * win[24];
+        acc += c[12] * win[26];
+        acc += c[13] * win[28];
+        acc += c[14] * win[30];
+        acc += c[15] * win[31];
+        acc += c[16] * win[32];
+        acc += c[17] * win[34];
+        acc += c[18] * win[36];
+        acc += c[19] * win[38];
+        acc += c[20] * win[40];
+        acc += c[21] * win[42];
+        acc += c[22] * win[44];
+        acc += c[23] * win[46];
+        acc += c[24] * win[48];
+        acc += c[25] * win[50];
+        acc += c[26] * win[52];
+        acc += c[27] * win[54];
+        acc += c[28] * win[56];
+        acc += c[29] * win[58];
+        acc += c[30] * win[60];
         Some(acc)
     }
 }
@@ -363,24 +413,64 @@ impl<R: Read + Seek> DsdPcmSource<R> {
                 }
             }
             let ch = self.channels;
-            while self.in_pos + ch <= self.in_len {
-                let frame = &self.inbuf[self.in_pos..self.in_pos + ch];
-                self.in_pos += ch;
-                for (c, &byte) in frame.iter().enumerate() {
-                    let mut v = self.stage1.push_eval(&mut self.hist[c], byte);
-                    let mut alive = true;
-                    for stage in self.cascade.iter_mut() {
-                        match stage[c].push(v, &self.hb_coeffs) {
-                            Some(next) => v = next,
-                            None => { alive = false; break; }
-                        }
+            if ch == 2 && self.cascade.len() == 1 {
+                let [h0, h1] = &mut self.hist[0..2] else { unreachable!() };
+                let [s0_0, s0_1] = &mut self.cascade[0][0..2] else { unreachable!() };
+                while self.in_pos + 2 <= self.in_len {
+                    let b0 = self.inbuf[self.in_pos];
+                    let b1 = self.inbuf[self.in_pos + 1];
+                    self.in_pos += 2;
+                    let v0 = self.stage1.push_eval(h0, b0);
+                    if let Some(y0) = s0_0.push(v0, &self.hb_coeffs) {
+                        self.outbuf.push(y0);
                     }
-                    if alive {
-                        self.outbuf.push(v);
+                    let v1 = self.stage1.push_eval(h1, b1);
+                    if let Some(y1) = s0_1.push(v1, &self.hb_coeffs) {
+                        self.outbuf.push(y1);
                     }
                 }
-                if !self.outbuf.is_empty() && self.in_pos + ch > self.in_len {
-                    break;
+            } else if ch == 2 && self.cascade.len() == 2 {
+                let [h0, h1] = &mut self.hist[0..2] else { unreachable!() };
+                let [st0, st1] = &mut self.cascade[0..2] else { unreachable!() };
+                let [s0_0, s0_1] = &mut st0[0..2] else { unreachable!() };
+                let [s1_0, s1_1] = &mut st1[0..2] else { unreachable!() };
+                while self.in_pos + 2 <= self.in_len {
+                    let b0 = self.inbuf[self.in_pos];
+                    let b1 = self.inbuf[self.in_pos + 1];
+                    self.in_pos += 2;
+                    let v0 = self.stage1.push_eval(h0, b0);
+                    if let Some(m0) = s0_0.push(v0, &self.hb_coeffs)
+                        && let Some(y0) = s1_0.push(m0, &self.hb_coeffs)
+                    {
+                        self.outbuf.push(y0);
+                    }
+                    let v1 = self.stage1.push_eval(h1, b1);
+                    if let Some(m1) = s0_1.push(v1, &self.hb_coeffs)
+                        && let Some(y1) = s1_1.push(m1, &self.hb_coeffs)
+                    {
+                        self.outbuf.push(y1);
+                    }
+                }
+            } else {
+                while self.in_pos + ch <= self.in_len {
+                    let frame = &self.inbuf[self.in_pos..self.in_pos + ch];
+                    self.in_pos += ch;
+                    for (c, &byte) in frame.iter().enumerate() {
+                        let mut v = self.stage1.push_eval(&mut self.hist[c], byte);
+                        let mut alive = true;
+                        for stage in self.cascade.iter_mut() {
+                            match stage[c].push(v, &self.hb_coeffs) {
+                                Some(next) => v = next,
+                                None => { alive = false; break; }
+                            }
+                        }
+                        if alive {
+                            self.outbuf.push(v);
+                        }
+                    }
+                    if !self.outbuf.is_empty() && self.in_pos + ch > self.in_len {
+                        break;
+                    }
                 }
             }
             if !self.outbuf.is_empty() {
@@ -1006,6 +1096,286 @@ mod tests {
             println!(
                 "  Per 216s track: old={track216_old:.1}ms -> new={track216_new:.1}ms (saves {:.1}ms) | Playback 1-core CPU: {cpu_pct_old:.2}% -> {cpu_pct_new:.2}%",
                 track216_old - track216_new
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Verbatim v1.6.2 (bd6fe0e) implementation (oracle for v1.6.2 -> v1.6.3)
+    // -----------------------------------------------------------------------
+    #[derive(Clone)]
+    struct V162Stage1Ring {
+        bytes: [u8; S1_BYTES],
+        pos: usize,
+    }
+
+    impl V162Stage1Ring {
+        fn new_silenced() -> Self {
+            V162Stage1Ring { bytes: [DSD_SILENCE; S1_BYTES], pos: 0 }
+        }
+    }
+
+    impl Stage1 {
+        #[inline]
+        fn v162_push_eval(&self, hist: &mut V162Stage1Ring, byte: u8) -> f32 {
+            hist.pos = hist.pos.wrapping_sub(1) & (S1_BYTES - 1);
+            hist.bytes[hist.pos] = byte;
+            let p = hist.pos;
+            let b = &hist.bytes;
+            let mut acc = 0.0f32;
+            for g in 0..S1_BYTES {
+                acc += self.luts[g][b[(p + g) & (S1_BYTES - 1)] as usize];
+            }
+            acc
+        }
+    }
+
+    impl Halfband {
+        #[inline]
+        fn v162_push(&mut self, x: f32, co: &HalfbandCoeffs) -> Option<f32> {
+            self.ring[self.pos] = x;
+            self.ring[self.pos + HB_TAPS] = x;
+            self.pos += 1;
+            if self.pos == HB_TAPS {
+                self.pos = 0;
+            }
+            self.phase = !self.phase;
+            if self.phase {
+                return None;
+            }
+            let win = &self.ring[self.pos..self.pos + HB_TAPS];
+            let mut acc = 0.0f32;
+            for &(j, t) in &co.pairs {
+                acc += t * win[j];
+            }
+            Some(acc)
+        }
+    }
+
+    struct V162DsdPcmSource<R: Read + Seek> {
+        reader: DsdReader<R>,
+        stage1: Stage1,
+        hb_coeffs: HalfbandCoeffs,
+        hist: Vec<V162Stage1Ring>,
+        cascade: Vec<Vec<Halfband>>,
+        channels: usize,
+        inbuf: Vec<u8>,
+        in_pos: usize,
+        in_len: usize,
+        outbuf: Vec<f32>,
+        out_pos: usize,
+        eof: bool,
+    }
+
+    impl<R: Read + Seek> V162DsdPcmSource<R> {
+        fn new(reader: DsdReader<R>, target_rate: u32) -> Result<Self, String> {
+            let info = reader.info().clone();
+            let channels = info.channels as usize;
+            let halvings = halvings_for(info.sample_rate, target_rate);
+            let out_rate = info.sample_rate / (8 << halvings);
+            if out_rate == 0 {
+                return Err("DSD rate too low to decimate".into());
+            }
+            let hist = vec![V162Stage1Ring::new_silenced(); channels];
+            let cascade = (0..halvings)
+                .map(|_| (0..channels).map(|_| Halfband::new()).collect())
+                .collect();
+            Ok(V162DsdPcmSource {
+                reader,
+                stage1: Stage1::new(),
+                hb_coeffs: HalfbandCoeffs::new(),
+                hist,
+                cascade,
+                channels,
+                inbuf: vec![0u8; 4096 * channels],
+                in_pos: 0,
+                in_len: 0,
+                outbuf: Vec::with_capacity(4096 * channels),
+                out_pos: 0,
+                eof: false,
+            })
+        }
+
+        fn pump(&mut self) {
+            self.outbuf.clear();
+            self.out_pos = 0;
+            while self.outbuf.is_empty() {
+                if self.in_pos >= self.in_len {
+                    if self.eof {
+                        return;
+                    }
+                    match self.reader.read_frames(&mut self.inbuf) {
+                        Ok(0) | Err(_) => { self.eof = true; return; }
+                        Ok(n) => { self.in_len = n * self.channels; self.in_pos = 0; }
+                    }
+                }
+                let ch = self.channels;
+                while self.in_pos + ch <= self.in_len {
+                    let frame = &self.inbuf[self.in_pos..self.in_pos + ch];
+                    self.in_pos += ch;
+                    for (c, &byte) in frame.iter().enumerate() {
+                        let mut v = self.stage1.v162_push_eval(&mut self.hist[c], byte);
+                        let mut alive = true;
+                        for stage in self.cascade.iter_mut() {
+                            match stage[c].v162_push(v, &self.hb_coeffs) {
+                                Some(next) => v = next,
+                                None => { alive = false; break; }
+                            }
+                        }
+                        if alive {
+                            self.outbuf.push(v);
+                        }
+                    }
+                    if !self.outbuf.is_empty() && self.in_pos + ch > self.in_len {
+                        break;
+                    }
+                }
+                if !self.outbuf.is_empty() {
+                    return;
+                }
+            }
+        }
+    }
+
+    impl<R: Read + Seek> Iterator for V162DsdPcmSource<R> {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            if self.out_pos >= self.outbuf.len() {
+                self.pump();
+                if self.out_pos >= self.outbuf.len() {
+                    return None;
+                }
+            }
+            let v = self.outbuf[self.out_pos];
+            self.out_pos += 1;
+            Some(v)
+        }
+    }
+
+    #[test]
+    #[ignore = "same-binary 5-pair alternating A/B benchmark for v1.6.2 (bd6fe0e) vs new DSD decimator on real music"]
+    fn v162_dsd_decimate_bit_identical_and_ab_bench() {
+        use std::hint::black_box;
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        use std::time::Instant;
+
+        let track_path = std::path::Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\01 - Koi no Wana.flac");
+        let cancel = AtomicBool::new(false);
+        let prog = AtomicU32::new(0);
+        let mut pcm_l = Vec::new();
+        let mut pcm_r = Vec::new();
+        let mut pcm_sr = 44_100u32;
+        crate::measure::each_block(track_path, &cancel, &prog, |sr, ch, samples| {
+            pcm_sr = sr;
+            if pcm_l.len() < (sr as usize) * 10 {
+                for frame in samples.chunks(ch.max(1)) {
+                    if pcm_l.len() >= (sr as usize) * 10 {
+                        break;
+                    }
+                    pcm_l.push(frame[0]);
+                    pcm_r.push(if ch > 1 { frame[1] } else { frame[0] });
+                }
+            }
+        }).expect("read real music track");
+        let secs = pcm_l.len() as f64 / pcm_sr as f64;
+
+        let modulate_stereo = |os_factor: usize| -> Vec<Vec<u8>> {
+            let total_bits = pcm_l.len() * os_factor;
+            let n_bytes = total_bits / 8;
+            let mut out = vec![vec![0u8; n_bytes]; 2];
+            for (ch_idx, src_pcm) in [&pcm_l, &pcm_r].into_iter().enumerate() {
+                let mut acc = 0.0f64;
+                for (bi, slot) in out[ch_idx].iter_mut().enumerate() {
+                    let mut b = 0u8;
+                    for k in 0..8 {
+                        let bit_idx = bi * 8 + k;
+                        let pcm_pos = bit_idx / os_factor;
+                        let x = (src_pcm[pcm_pos.min(src_pcm.len() - 1)] as f64) * 0.5;
+                        let y = if acc + x >= 0.0 { 1.0 } else { -1.0 };
+                        acc += x - y;
+                        b = (b << 1) | ((y > 0.0) as u8);
+                    }
+                    *slot = b;
+                }
+            }
+            out
+        };
+
+        for (label, dsd_rate, os_factor, target) in [
+            ("DSD64->88.2k (default preprocess)", DSD64_RATE, 64usize, 88_200u32),
+            ("DSD64->176.4k (default fallback)", DSD64_RATE, 64usize, 176_400u32),
+            ("DSD128->176.4k", DSD64_RATE * 2, 128usize, 176_400u32),
+        ] {
+            let ch_bytes = modulate_stereo(os_factor);
+            let blk_sz = 4096usize;
+            let n_blks = ch_bytes[0].len() / blk_sz;
+            let total_bytes = n_blks * blk_sz;
+            let blocks: Vec<Vec<Vec<u8>>> = (0..n_blks)
+                .map(|bi| {
+                    let s = bi * blk_sz;
+                    ch_bytes
+                        .iter()
+                        .map(|b| b[s..s + blk_sz].iter().map(|x| x.reverse_bits()).collect())
+                        .collect()
+                })
+                .collect();
+            let dsf_bytes = make_dsf(
+                2, dsd_rate, 1,
+                (total_bytes * 8) as u64, blk_sz as u32, &blocks, None,
+            );
+
+            let run_v162 = || -> (f64, Vec<u32>) {
+                let info = parse_dsf(&mut Cursor::new(&dsf_bytes)).unwrap();
+                let r = DsdReader::new(Cursor::new(&dsf_bytes), info).unwrap();
+                let src = V162DsdPcmSource::new(r, target).unwrap();
+                let t0 = Instant::now();
+                let out: Vec<u32> = src.map(|s| black_box(s).to_bits()).collect();
+                (t0.elapsed().as_secs_f64() * 1e3, out)
+            };
+
+            let run_new = || -> (f64, Vec<u32>) {
+                let info = parse_dsf(&mut Cursor::new(&dsf_bytes)).unwrap();
+                let r = DsdReader::new(Cursor::new(&dsf_bytes), info).unwrap();
+                let src = DsdPcmSource::new(r, target).unwrap();
+                let t0 = Instant::now();
+                let out: Vec<u32> = src.map(|s| black_box(s).to_bits()).collect();
+                (t0.elapsed().as_secs_f64() * 1e3, out)
+            };
+
+            let (_, v0) = run_v162();
+            let (_, n0) = run_new();
+            assert_eq!(v0, n0, "{label}: warmup bit mismatch");
+            println!("\n=== [v1.6.2 -> new] {label}: {} samples ({:.2}s stereo), bit_diffs=0 ===", n0.len(), secs);
+
+            let mut old_ms = Vec::with_capacity(5);
+            let mut new_ms = Vec::with_capacity(5);
+            for pair in 0..5 {
+                let (to, tn) = if pair % 2 == 0 {
+                    let (to, vo) = run_v162();
+                    let (tn, vn) = run_new();
+                    assert_eq!(vo, vn, "{label}: pair {} bit mismatch", pair + 1);
+                    (to, tn)
+                } else {
+                    let (tn, vn) = run_new();
+                    let (to, vo) = run_v162();
+                    assert_eq!(vo, vn, "{label}: pair {} bit mismatch", pair + 1);
+                    (to, tn)
+                };
+                println!(
+                    "  pair {} ({}): v162={to:.2}ms, new={tn:.2}ms ({:.2}x, bit_diffs=0)",
+                    pair + 1,
+                    if pair % 2 == 0 { "v162->new" } else { "new->v162" },
+                    to / tn
+                );
+                old_ms.push(to);
+                new_ms.push(tn);
+            }
+            old_ms.sort_by(f64::total_cmp);
+            new_ms.sort_by(f64::total_cmp);
+            println!(
+                "  MEDIAN ({:.1}s audio): v162={:.2}ms -> new={:.2}ms ({:.2}x speedup, -{:.1}%)",
+                secs, old_ms[2], new_ms[2], old_ms[2] / new_ms[2], (1.0 - new_ms[2] / old_ms[2]) * 100.0
             );
         }
     }

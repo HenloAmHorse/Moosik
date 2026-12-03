@@ -35,9 +35,9 @@ use super::state::{EndpointIdentity, OutputFormat};
 use super::{fault, fmt_khz, render_frames, AudioPriority, DeviceCaps, Shared, SpectrumTap, PROBE_RATES};
 
 // HRESULTs from AUDCLNT_ERR (audioclient.h) we want to recognise.
-const E_BUFFER_SIZE_NOT_ALIGNED: i32 = 0x8889_0019u32 as i32;
-const E_DEVICE_IN_USE: i32 = 0x8889_000Au32 as i32;
-const E_EXCLUSIVE_MODE_NOT_ALLOWED: i32 = 0x8889_000Eu32 as i32;
+pub(super) const E_BUFFER_SIZE_NOT_ALIGNED: i32 = 0x8889_0019u32 as i32;
+pub(super) const E_DEVICE_IN_USE: i32 = 0x8889_000Au32 as i32;
+pub(super) const E_EXCLUSIVE_MODE_NOT_ALLOWED: i32 = 0x8889_000Eu32 as i32;
 
 fn tag(t: SampleTag) -> SampleType {
     match t {
@@ -58,7 +58,7 @@ fn tag(t: SampleTag) -> SampleType {
 /// A source that declares nothing keeps the positional default, and the
 /// validator treats an unnamed multichannel layout conservatively rather than
 /// inventing proof for it.
-fn wave_format(c: &Candidate, rate: u32, channels: u16, layout: ChannelLayout) -> WaveFormat {
+pub(super) fn wave_format(c: &Candidate, rate: u32, channels: u16, layout: ChannelLayout) -> WaveFormat {
     let mask = layout.is_specified().then_some(layout.0);
     WaveFormat::new(
         c.store_bits,
@@ -552,7 +552,7 @@ fn is_legacy_wfx(accepted: &WaveFormat) -> bool {
     accepted.get_dwchannelmask() == 0 && accepted.get_validbitspersample() == 0
 }
 
-fn validate_negotiated(
+pub(super) fn validate_negotiated(
     accepted: &WaveFormat,
     c: &Candidate,
     sample_rate: u32,

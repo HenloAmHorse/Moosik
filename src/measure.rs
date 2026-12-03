@@ -126,7 +126,13 @@ pub fn measure(path: &Path, cancel: &AtomicBool, progress: &AtomicU32) -> Result
 
 /// Every block of a file's audio as interleaved f32, with its rate and
 /// channel count. `progress` gets per-mille done; `cancel` stops it.
-pub(crate) fn each_block(path: &Path, cancel: &AtomicBool, progress: &AtomicU32, mut f: impl FnMut(u32, usize, &[f32])) -> Result<(), String> {
+pub(crate) fn each_block(path: &Path, cancel: &AtomicBool, progress: &AtomicU32, f: impl FnMut(u32, usize, &[f32])) -> Result<(), String> {
+    each_block_until(path, &[cancel], progress, f)
+}
+
+/// As `each_block`, stopped by any of `stops`, each looked at before every
+/// packet (skipped ones too).
+pub(crate) fn each_block_until(path: &Path, stops: &[&AtomicBool], progress: &AtomicU32, mut f: impl FnMut(u32, usize, &[f32])) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
@@ -144,7 +150,7 @@ pub(crate) fn each_block(path: &Path, cancel: &AtomicBool, progress: &AtomicU32,
     let mut buf: Option<SampleBuffer<f32>> = None;
     let mut frames = 0u64;
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        if stops.iter().any(|s| s.load(Ordering::Relaxed)) {
             return Err("cancelled".into());
         }
         let packet = match probed.format.next_packet() {
@@ -196,11 +202,22 @@ pub struct Ltas {
     pub integrated: Option<f64>,
 }
 
+/// A frame's channels averaged. Stereo is spelled out, without the generic
+/// sum; it starts from -0.0 as `Sum<f32>` does, so a `[-0.0, -0.0]` frame
+/// stays -0.0.
+fn mono_of(f: &[f32]) -> f32 {
+    match f {
+        &[l, r] => ((-0.0f32 + l) + r) * 0.5,
+        _ => f.iter().sum::<f32>() / f.len() as f32,
+    }
+}
+
 pub fn ltas(path: &Path, cancel: &AtomicBool, progress: &AtomicU32) -> Result<Ltas, String> {
     use rustfft::{num_complex::Complex, FftPlanner};
     const N: usize = 8192;
     let win: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()).collect();
     let fft = FftPlanner::<f32>::new().plan_fft_forward(N);
+    let mut scratch = vec![Complex::new(0f32, 0f32); fft.get_inplace_scratch_len()];
     let mut power = vec![0f64; N / 2 + 1];
     let (mut frames_done, mut rate) = (0usize, 0u32);
     let mut mono: Vec<f32> = Vec::new();
@@ -209,18 +226,22 @@ pub fn ltas(path: &Path, cancel: &AtomicBool, progress: &AtomicU32) -> Result<Lt
     each_block(path, cancel, progress, |r, ch, samples| {
         rate = r;
         meter.get_or_insert_with(|| IntegratedMeter::new(r, ch)).push(samples);
-        mono.extend(samples.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
+        mono.extend(samples.chunks_exact(ch).map(mono_of));
         // Hann windows, half overlapping, as they fill.
-        while mono.len() >= N {
-            for (b, (x, w)) in buf.iter_mut().zip(mono.iter().zip(&win)) {
+        let mut cur = 0usize;
+        while mono.len() - cur >= N {
+            for (b, (&x, &w)) in buf.iter_mut().zip(mono[cur..cur + N].iter().zip(&win)) {
                 *b = Complex::new(x * w, 0.0);
             }
-            fft.process(&mut buf);
+            fft.process_with_scratch(&mut buf, &mut scratch);
             for (p, c) in power.iter_mut().zip(&buf) {
                 *p += c.norm_sqr() as f64;
             }
             frames_done += 1;
-            mono.drain(..N / 2);
+            cur += N / 2;
+        }
+        if cur > 0 {
+            mono.drain(..cur);
         }
     })?;
     if frames_done == 0 || rate == 0 {
@@ -287,6 +308,17 @@ impl Job<Comparison> {
 
 impl Job<(crate::abx::Clip, crate::abx::Clip)> {
     /// Both files into memory for a blind test.
+    /// One song through two EQs, for a blind test between the EQs (1.6.3).
+    pub fn eq_abx(path: std::path::PathBuf, a: (Vec<crate::spectrum::eq::EqBand>, f32), b: (Vec<crate::spectrum::eq::EqBand>, f32)) -> Self {
+        let p = path.clone();
+        Job::spawn(path, move |c, g| {
+            let clip = crate::abx::load(&p, c, g)?;
+            // One clone for B, the original filtered in place for A: two copies at most, not three.
+            let cb = crate::abx::with_eq(clip.clone(), &b.0, b.1);
+            Ok((crate::abx::with_eq(clip, &a.0, a.1), cb))
+        })
+    }
+
     pub fn abx(a: std::path::PathBuf, b: std::path::PathBuf) -> Self {
         let a2 = a.clone();
         Job::spawn(a, move |c, g| {
@@ -330,6 +362,9 @@ pub struct State {
     pub abx_loading: Option<Job<(crate::abx::Clip, crate::abx::Clip)>>,
     pub abx: Option<crate::abx::Session>,
     pub abx_error: Option<String>,
+    /// Match EQ (1.6.3): a preset asked for, to go into the EQ: its name,
+    /// preamp and bands.
+    pub match_eq: Option<(String, f32, Vec<crate::spectrum::eq::EqBand>)>,
 }
 
 /// How much a finding matters.
@@ -393,7 +428,7 @@ fn or_bits<T>(planes: &[&[T]], f: impl Fn(&T) -> u32, acc: &mut u32) {
 
 /// A biquad, direct form I, in f64.
 #[derive(Clone, Copy)]
-struct Biquad {
+pub(crate) struct Biquad {
     b: [f64; 3],
     a: [f64; 3],
     x: [f64; 2],
@@ -401,7 +436,7 @@ struct Biquad {
 }
 
 impl Biquad {
-    fn run(&mut self, x: f64) -> f64 {
+    pub(crate) fn run(&mut self, x: f64) -> f64 {
         let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[1] * self.y[0] - self.a[2] * self.y[1];
         self.x = [x, self.x[0]];
         self.y = [y, self.y[0]];
@@ -410,7 +445,7 @@ impl Biquad {
 }
 
 /// BS.1770-4's K-weighting at any rate (the two stages as libebur128 designs them).
-fn k_weighting(rate: u32) -> [Biquad; 2] {
+pub(crate) fn k_weighting(rate: u32) -> [Biquad; 2] {
     let fs = rate as f64;
     let (f0, g, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
     let k = (std::f64::consts::PI * f0 / fs).tan();
@@ -540,6 +575,38 @@ impl IntegratedMeter {
     }
 
     fn push(&mut self, samples: &[f32]) {
+        if self.ch == 2 {
+            let mut k0 = self.k[0];
+            let mut k1 = self.k[1];
+            let mut seg = self.seg;
+            let mut seg_n = self.seg_n;
+            let seg_len = self.seg_len;
+            let mut rem = samples;
+            while rem.len() >= 2 {
+                let avail = rem.len() / 2;
+                let take = (seg_len - seg_n).min(avail);
+                let (chunk, rest) = rem.split_at(take * 2);
+                rem = rest;
+                for frame in chunk.chunks_exact(2) {
+                    let s0 = k0[0].run(frame[0] as f64);
+                    let y0 = k0[1].run(s0);
+                    let s1 = k1[0].run(frame[1] as f64);
+                    let y1 = k1[1].run(s1);
+                    seg += (0.0 + 1.0 * y0 * y0) + 1.0 * y1 * y1;
+                }
+                seg_n += take;
+                if seg_n == seg_len {
+                    self.segs.push(seg / seg_len as f64);
+                    seg = 0.0;
+                    seg_n = 0;
+                }
+            }
+            self.k[0] = k0;
+            self.k[1] = k1;
+            self.seg = seg;
+            self.seg_n = seg_n;
+            return;
+        }
         for frame in samples.chunks_exact(self.ch) {
             let mut e = 0.0;
             for (c, &s) in frame.iter().enumerate() {
@@ -600,6 +667,44 @@ impl Dr {
     }
 
     fn push(&mut self, samples: &[f32]) {
+        if self.sq.len() == 2 && self.len > 0 {
+            let mut sq0 = self.sq[0];
+            let mut sq1 = self.sq[1];
+            let mut pk0 = self.pk[0];
+            let mut pk1 = self.pk[1];
+            let mut rem = samples;
+            while rem.len() >= 2 {
+                let avail = rem.len() / 2;
+                let take = (self.len - self.n).min(avail);
+                let (chunk, rest) = rem.split_at(take * 2);
+                rem = rest;
+                for frame in chunk.chunks_exact(2) {
+                    let x0 = frame[0] as f64;
+                    let x1 = frame[1] as f64;
+                    sq0 += x0 * x0;
+                    pk0 = pk0.max(x0.abs());
+                    sq1 += x1 * x1;
+                    pk1 = pk1.max(x1.abs());
+                }
+                self.n += take;
+                if self.n == self.len {
+                    self.sq[0] = sq0;
+                    self.sq[1] = sq1;
+                    self.pk[0] = pk0;
+                    self.pk[1] = pk1;
+                    self.close();
+                    sq0 = 0.0;
+                    sq1 = 0.0;
+                    pk0 = 0.0;
+                    pk1 = 0.0;
+                }
+            }
+            self.sq[0] = sq0;
+            self.sq[1] = sq1;
+            self.pk[0] = pk0;
+            self.pk[1] = pk1;
+            return;
+        }
         for frame in samples.chunks_exact(self.sq.len()) {
             for (c, &s) in frame.iter().enumerate() {
                 let x = s as f64;
@@ -1005,6 +1110,22 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
+    /// The stereo shortcut against the generic mean it replaced, on the
+    /// values where the order of a float sum shows: signed zeros, infinities,
+    /// NaN, subnormals and the extremes.
+    #[test]
+    fn the_stereo_mean_matches_the_generic_one_bit_for_bit() {
+        let v = [0.0f32, -0.0, 1.0, -1.0, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1e-45, -1e-45, f32::MAX, -f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.1, -0.3, 3.0e38];
+        for &a in &v {
+            for &b in &v {
+                let old = [a, b].iter().sum::<f32>() / 2 as f32;
+                assert_eq!(super::mono_of(&[a, b]).to_bits(), old.to_bits(), "[{a:e}, {b:e}]");
+            }
+        }
+        assert_eq!(super::mono_of(&[-0.0, -0.0]).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(super::mono_of(&[1.0, 2.0, 6.0]), 3.0);
+    }
+
     use super::*;
 
     fn sine(rate: u32, f: f64, amp: f64, secs: f64, ch: usize) -> Vec<f32> {
@@ -1350,7 +1471,169 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Verbatim OldMeter from de4fcb3 (scalar polyphase loop oracle)
+    // Verbatim v1.6.2 (bd6fe0e) Dr, IntegratedMeter, and ltas oracles
+    // -----------------------------------------------------------------------
+    struct OldDr {
+        len: usize,
+        n: usize,
+        sq: Vec<f64>,
+        pk: Vec<f64>,
+        blocks: Vec<Vec<(f64, f64)>>,
+    }
+
+    impl OldDr {
+        fn new(rate: u32, ch: usize) -> Self {
+            OldDr { len: 3 * rate as usize, n: 0, sq: vec![0.0; ch], pk: vec![0.0; ch], blocks: vec![Vec::new(); ch] }
+        }
+
+        fn push(&mut self, samples: &[f32]) {
+            for frame in samples.chunks_exact(self.sq.len()) {
+                for (c, &s) in frame.iter().enumerate() {
+                    let x = s as f64;
+                    self.sq[c] += x * x;
+                    self.pk[c] = self.pk[c].max(x.abs());
+                }
+                self.n += 1;
+                if self.n == self.len {
+                    self.close();
+                }
+            }
+        }
+
+        fn close(&mut self) {
+            for c in 0..self.sq.len() {
+                self.blocks[c].push(((2.0 * self.sq[c] / self.n as f64).sqrt(), self.pk[c]));
+                self.sq[c] = 0.0;
+                self.pk[c] = 0.0;
+            }
+            self.n = 0;
+        }
+
+        fn finish(mut self) -> Option<f64> {
+            if self.n > 0 {
+                self.close();
+            }
+            let per: Vec<f64> = self.blocks.iter().filter(|b| !b.is_empty()).filter_map(|b| {
+                let (mut rms, mut pk): (Vec<f64>, Vec<f64>) = b.iter().copied().unzip();
+                rms.sort_by(|a, b| b.total_cmp(a));
+                pk.sort_by(|a, b| b.total_cmp(a));
+                let top = (b.len() / 5).max(1);
+                let r = (rms[..top].iter().map(|r| r * r).sum::<f64>() / top as f64).sqrt();
+                let p = pk[1.min(pk.len() - 1)];
+                (r > 0.0 && p > 0.0).then(|| 20.0 * (p / r).log10())
+            }).collect();
+            (!per.is_empty()).then(|| per.iter().sum::<f64>() / per.len() as f64)
+        }
+    }
+
+    struct OldIntegratedMeter {
+        ch: usize,
+        k: Vec<[Biquad; 2]>,
+        seg: f64,
+        seg_n: usize,
+        seg_len: usize,
+        segs: Vec<f64>,
+    }
+
+    impl OldIntegratedMeter {
+        fn new(rate: u32, ch: usize) -> Self {
+            OldIntegratedMeter {
+                ch,
+                k: vec![k_weighting(rate); ch],
+                seg: 0.0,
+                seg_n: 0,
+                seg_len: (rate as usize / 10).max(1),
+                segs: Vec::new(),
+            }
+        }
+
+        fn push(&mut self, samples: &[f32]) {
+            for frame in samples.chunks_exact(self.ch) {
+                let mut e = 0.0;
+                for (c, &s) in frame.iter().enumerate() {
+                    let shelf = self.k[c][0].run(s as f64);
+                    let y = self.k[c][1].run(shelf);
+                    e += weight(c, self.ch) * y * y;
+                }
+                self.seg += e;
+                self.seg_n += 1;
+                if self.seg_n == self.seg_len {
+                    self.segs.push(self.seg / self.seg_len as f64);
+                    self.seg = 0.0;
+                    self.seg_n = 0;
+                }
+            }
+        }
+
+        fn finish(self) -> Option<f64> {
+            if self.segs.len() < 4 { return None; }
+            let mut blocks = Vec::with_capacity(self.segs.len() - 4 + 1);
+            let mut acc: f64 = self.segs[..4].iter().sum();
+            blocks.push(acc / 4.0);
+            for i in 4..self.segs.len() {
+                acc += self.segs[i] - self.segs[i - 4];
+                blocks.push(acc / 4.0);
+            }
+            let abs_gate = 10f64.powf((-70.0 + 0.691) / 10.0);
+            let gated: Vec<f64> = blocks.iter().copied().filter(|&b| b > abs_gate).collect();
+            (!gated.is_empty()).then(|| {
+                let mean = gated.iter().sum::<f64>() / gated.len() as f64;
+                let rel = mean * 10f64.powf(-10.0 / 10.0);
+                let g: Vec<f64> = gated.iter().copied().filter(|&b| b > rel).collect();
+                -0.691 + 10.0 * (g.iter().sum::<f64>() / g.len().max(1) as f64).log10()
+            })
+        }
+    }
+
+    fn v162_ltas(
+        path: &Path,
+        cancel: &AtomicBool,
+        progress: &AtomicU32,
+    ) -> Result<Ltas, String> {
+        use rustfft::{num_complex::Complex, FftPlanner};
+        const N: usize = 8192;
+        let win: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()).collect();
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(N);
+        let mut power = vec![0f64; N / 2 + 1];
+        let (mut frames_done, mut rate) = (0usize, 0u32);
+        let mut mono: Vec<f32> = Vec::new();
+        let mut meter: Option<OldIntegratedMeter> = None;
+        let mut buf = vec![Complex::new(0f32, 0f32); N];
+        each_block(path, cancel, progress, |r, ch, samples| {
+            rate = r;
+            meter.get_or_insert_with(|| OldIntegratedMeter::new(r, ch)).push(samples);
+            mono.extend(samples.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
+            while mono.len() >= N {
+                for (b, (&x, &w)) in buf.iter_mut().zip(mono[..N].iter().zip(&win)) {
+                    *b = Complex::new(x * w, 0.0);
+                }
+                fft.process(&mut buf);
+                for (p, c) in power.iter_mut().zip(&buf) {
+                    *p += c.norm_sqr() as f64;
+                }
+                frames_done += 1;
+                mono.drain(..N / 2);
+            }
+        })?;
+        if frames_done == 0 || rate == 0 {
+            return Err("too short to compare".into());
+        }
+        let bin = rate as f32 / N as f32;
+        let bands = third_octaves()
+            .into_iter()
+            .filter(|&c| c * 2f32.powf(1.0 / 6.0) < rate as f32 / 2.0)
+            .map(|c| {
+                let (lo, hi) = (c / 2f32.powf(1.0 / 6.0), c * 2f32.powf(1.0 / 6.0));
+                let (a, b) = (((lo / bin).ceil() as usize).max(1), ((hi / bin).floor() as usize).min(N / 2));
+                let p: f64 = if b >= a { power[a..=b].iter().sum::<f64>() } else { power[a.min(N / 2)] };
+                (c, (10.0 * (p / frames_done as f64 + 1e-30).log10()) as f32)
+            })
+            .collect();
+        Ok(Ltas { bands, integrated: meter.and_then(OldIntegratedMeter::finish) })
+    }
+
+    // -----------------------------------------------------------------------
+    // Verbatim OldMeter from de4fcb3 + v1.6.2 OldDr (scalar polyphase loop oracle)
     // -----------------------------------------------------------------------
     struct OldMeter {
         rate: u32,
@@ -1375,6 +1658,7 @@ mod tests {
         over_run: bool,
         overs: u32,
         over_at: Vec<f32>,
+        dr: OldDr,
     }
 
     impl OldMeter {
@@ -1404,11 +1688,18 @@ mod tests {
                 over_run: false,
                 overs: 0,
                 over_at: Vec::new(),
+                dr: OldDr::new(rate, ch),
             }
         }
 
         fn push(&mut self, samples: &[f32]) {
             let ch = self.ch;
+            let complete = (samples.len() / ch) * ch;
+            if complete == 0 {
+                return;
+            }
+            let samples = &samples[..complete];
+            self.dr.push(samples);
             let taps = self.phases[0].len();
             for frame in samples.chunks_exact(ch) {
                 let t = self.n as f32 / self.rate as f32;
@@ -1529,7 +1820,7 @@ mod tests {
                 plr: integrated.map(|i| true_peak - i),
                 psr: max_short_term.map(|s| true_peak - s),
                 crest: db(self.peak) - db(rms),
-                dr: None,
+                dr: self.dr.finish(),
                 dc: self.sum.iter().map(|s| s / n).collect(),
                 clips: self.clips,
                 clip_at: self.clip_at,
@@ -1575,6 +1866,7 @@ mod tests {
         assert_opt_f64_bits_eq(r_new.plr, r_old.plr, "plr", ctx);
         assert_opt_f64_bits_eq(r_new.psr, r_old.psr, "psr", ctx);
         assert_f64_bits_eq(r_new.crest, r_old.crest, "crest", ctx);
+        assert_opt_f64_bits_eq(r_new.dr, r_old.dr, "dr", ctx);
         assert_eq!(r_new.dc.len(), r_old.dc.len(), "{ctx}: dc.len()");
         for (c, (&da, &db)) in r_new.dc.iter().zip(&r_old.dc).enumerate() {
             assert_f64_bits_eq(da, db, &format!("dc[{c}]"), ctx);
@@ -1787,5 +2079,241 @@ mod tests {
                 secs, med_old / med_new, med_old - med_new, (1.0 - med_new / med_old) * 100.0
             );
         }
+    }
+
+    #[test]
+    fn dr_integrated_and_ltas_match_v162_bit_for_bit() {
+        for &rate in &[44_100u32, 48_000, 96_000] {
+            for &ch in &[1usize, 2, 6] {
+                let frames = rate as usize * 7 + 513; // > 2 DR blocks (3s each) and > 70 LUFS segments
+                let sig = lab_signal(rate, ch, frames);
+                for chunk_samples in [sig.len(), 4096 * ch, 511 * ch + 1, 73] {
+                    let mut dr_new = Dr::new(rate, ch);
+                    let mut dr_old = OldDr::new(rate, ch);
+                    let mut im_new = IntegratedMeter::new(rate, ch);
+                    let mut im_old = OldIntegratedMeter::new(rate, ch);
+                    for blk in sig.chunks(chunk_samples) {
+                        let complete = (blk.len() / ch) * ch;
+                        dr_new.push(&blk[..complete]);
+                        dr_old.push(&blk[..complete]);
+                        im_new.push(&blk[..complete]);
+                        im_old.push(&blk[..complete]);
+                    }
+                    assert_opt_f64_bits_eq(
+                        dr_new.finish(),
+                        dr_old.finish(),
+                        "Dr::finish",
+                        &format!("rate={rate} ch={ch} chunk={chunk_samples}"),
+                    );
+                    assert_opt_f64_bits_eq(
+                        im_new.finish(),
+                        im_old.finish(),
+                        "IntegratedMeter::finish",
+                        &format!("rate={rate} ch={ch} chunk={chunk_samples}"),
+                    );
+                }
+            }
+        }
+
+        // Also verify `ltas` bit-for-bit on a real WAV file.
+        let dir = std::env::temp_dir().join(format!("moosik-ltas-v162-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let noise_stereo = lab_signal(48_000, 2, 48_000 * 3);
+        let p_stereo = dir.join("stereo.wav");
+        let i24: Vec<i32> = noise_stereo.iter().map(|&v| (v as f64 * 4_000_000.0) as i32).collect();
+        wav24(&p_stereo, 48_000, &i24);
+        let (k, pr) = (AtomicBool::new(false), AtomicU32::new(0));
+        let ltas_old = v162_ltas(&p_stereo, &k, &pr).unwrap();
+        let ltas_new = ltas(&p_stereo, &k, &pr).unwrap();
+        assert_opt_f64_bits_eq(ltas_new.integrated, ltas_old.integrated, "ltas.integrated", "stereo.wav");
+        assert_eq!(ltas_new.bands.len(), ltas_old.bands.len());
+        for (i, (&(fa, da), &(fb, db))) in ltas_new.bands.iter().zip(&ltas_old.bands).enumerate() {
+            assert_eq!(fa.to_bits(), fb.to_bits(), "band[{i}] center freq bits");
+            assert_eq!(da.to_bits(), db.to_bits(), "band[{i}].db bits");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "same-binary 5-pair alternating A/B benchmark for v1.6.2 vs new Dr, IntegratedMeter, ltas, and Meter on song1"]
+    fn v162_dr_integrated_and_ltas_bit_identical_and_ab_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let path = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Vocaloid\01_02_退廃的人生讃歌.flac");
+        let cancel = AtomicBool::new(false);
+        let prog = AtomicU32::new(0);
+        let mut all_samples = Vec::new();
+        let mut track_sr = 48_000u32;
+        let mut track_ch = 2usize;
+        each_block(path, &cancel, &prog, |sr, ch, blk| {
+            track_sr = sr;
+            track_ch = ch;
+            all_samples.extend_from_slice(blk);
+        }).expect("decode song1");
+        let secs = (all_samples.len() / track_ch) as f64 / track_sr as f64;
+        println!(
+            "\n=== Measure (Dr / IntegratedMeter / ltas / Meter) A/B Benchmark on song1 ({:.2}s @ {}Hz {}ch) ===",
+            secs, track_sr, track_ch
+        );
+
+        // 1. Dr::push + finish
+        let run_dr_old = || -> (f64, Option<f64>) {
+            let t0 = Instant::now();
+            let mut dr = OldDr::new(track_sr, track_ch);
+            for blk in all_samples.chunks(4096 * track_ch) {
+                dr.push(black_box(blk));
+            }
+            let res = dr.finish();
+            (t0.elapsed().as_secs_f64() * 1e3, res)
+        };
+        let run_dr_new = || -> (f64, Option<f64>) {
+            let t0 = Instant::now();
+            let mut dr = Dr::new(track_sr, track_ch);
+            for blk in all_samples.chunks(4096 * track_ch) {
+                dr.push(black_box(blk));
+            }
+            let res = dr.finish();
+            (t0.elapsed().as_secs_f64() * 1e3, res)
+        };
+        let (_, dr_o0) = run_dr_old();
+        let (_, dr_n0) = run_dr_new();
+        assert_opt_f64_bits_eq(dr_n0, dr_o0, "Dr", "warmup");
+
+        let mut dr_old_ms = Vec::with_capacity(5);
+        let mut dr_new_ms = Vec::with_capacity(5);
+        for pair in 0..5 {
+            let (to, tn) = if pair % 2 == 0 {
+                let (to, ro) = run_dr_old();
+                let (tn, rn) = run_dr_new();
+                assert_opt_f64_bits_eq(rn, ro, "Dr", "even");
+                (to, tn)
+            } else {
+                let (tn, rn) = run_dr_new();
+                let (to, ro) = run_dr_old();
+                assert_opt_f64_bits_eq(rn, ro, "Dr", "odd");
+                (to, tn)
+            };
+            println!(
+                "  [Dr] pair {} ({}): v162={:.3}ms, new={:.3}ms ({:.2}x, bit_diffs=0)",
+                pair + 1,
+                if pair % 2 == 0 { "v162->new" } else { "new->v162" },
+                to, tn, to / tn
+            );
+            dr_old_ms.push(to);
+            dr_new_ms.push(tn);
+        }
+        dr_old_ms.sort_by(f64::total_cmp);
+        dr_new_ms.sort_by(f64::total_cmp);
+        println!(
+            "  [Dr MEDIAN] v162={:.3}ms -> new={:.3}ms ({:.2}x speedup, -{:.1}%)",
+            dr_old_ms[2], dr_new_ms[2], dr_old_ms[2] / dr_new_ms[2], (1.0 - dr_new_ms[2] / dr_old_ms[2]) * 100.0
+        );
+
+        // 2. IntegratedMeter::push + finish
+        let run_im_old = || -> (f64, Option<f64>) {
+            let t0 = Instant::now();
+            let mut im = OldIntegratedMeter::new(track_sr, track_ch);
+            for blk in all_samples.chunks(4096 * track_ch) {
+                im.push(black_box(blk));
+            }
+            let res = im.finish();
+            (t0.elapsed().as_secs_f64() * 1e3, res)
+        };
+        let run_im_new = || -> (f64, Option<f64>) {
+            let t0 = Instant::now();
+            let mut im = IntegratedMeter::new(track_sr, track_ch);
+            for blk in all_samples.chunks(4096 * track_ch) {
+                im.push(black_box(blk));
+            }
+            let res = im.finish();
+            (t0.elapsed().as_secs_f64() * 1e3, res)
+        };
+        let (_, im_o0) = run_im_old();
+        let (_, im_n0) = run_im_new();
+        assert_opt_f64_bits_eq(im_n0, im_o0, "IntegratedMeter", "warmup");
+
+        let mut im_old_ms = Vec::with_capacity(5);
+        let mut im_new_ms = Vec::with_capacity(5);
+        for pair in 0..5 {
+            let (to, tn) = if pair % 2 == 0 {
+                let (to, ro) = run_im_old();
+                let (tn, rn) = run_im_new();
+                assert_opt_f64_bits_eq(rn, ro, "IntegratedMeter", "even");
+                (to, tn)
+            } else {
+                let (tn, rn) = run_im_new();
+                let (to, ro) = run_im_old();
+                assert_opt_f64_bits_eq(rn, ro, "IntegratedMeter", "odd");
+                (to, tn)
+            };
+            println!(
+                "  [IntegratedMeter] pair {} ({}): v162={:.3}ms, new={:.3}ms ({:.2}x, bit_diffs=0)",
+                pair + 1,
+                if pair % 2 == 0 { "v162->new" } else { "new->v162" },
+                to, tn, to / tn
+            );
+            im_old_ms.push(to);
+            im_new_ms.push(tn);
+        }
+        im_old_ms.sort_by(f64::total_cmp);
+        im_new_ms.sort_by(f64::total_cmp);
+        println!(
+            "  [IntegratedMeter MEDIAN] v162={:.3}ms -> new={:.3}ms ({:.2}x speedup, -{:.1}%)",
+            im_old_ms[2], im_new_ms[2], im_old_ms[2] / im_new_ms[2], (1.0 - im_new_ms[2] / im_old_ms[2]) * 100.0
+        );
+
+        // 3. Full ltas(song1) including FLAC decode + IntegratedMeter + 8192-pt FFT spectrum
+        let run_ltas_old = || -> (f64, Ltas) {
+            let t0 = Instant::now();
+            let res = v162_ltas(path, &cancel, &prog).unwrap();
+            (t0.elapsed().as_secs_f64() * 1e3, res)
+        };
+        let run_ltas_new = || -> (f64, Ltas) {
+            let t0 = Instant::now();
+            let res = ltas(path, &cancel, &prog).unwrap();
+            (t0.elapsed().as_secs_f64() * 1e3, res)
+        };
+        let assert_ltas_eq = |rn: &Ltas, ro: &Ltas| {
+            assert_opt_f64_bits_eq(rn.integrated, ro.integrated, "ltas.integrated", "song1");
+            assert_eq!(rn.bands.len(), ro.bands.len());
+            for (&(fa, da), &(fb, db)) in rn.bands.iter().zip(&ro.bands) {
+                assert_eq!(fa.to_bits(), fb.to_bits());
+                assert_eq!(da.to_bits(), db.to_bits());
+            }
+        };
+        let (_, ltas_o0) = run_ltas_old();
+        let (_, ltas_n0) = run_ltas_new();
+        assert_ltas_eq(&ltas_n0, &ltas_o0);
+
+        let mut ltas_old_ms = Vec::with_capacity(5);
+        let mut ltas_new_ms = Vec::with_capacity(5);
+        for pair in 0..5 {
+            let (to, tn) = if pair % 2 == 0 {
+                let (to, ro) = run_ltas_old();
+                let (tn, rn) = run_ltas_new();
+                assert_ltas_eq(&rn, &ro);
+                (to, tn)
+            } else {
+                let (tn, rn) = run_ltas_new();
+                let (to, ro) = run_ltas_old();
+                assert_ltas_eq(&rn, &ro);
+                (to, tn)
+            };
+            println!(
+                "  [ltas (with FLAC decode)] pair {} ({}): v162={:.2}ms, new={:.2}ms ({:.2}x, bit_diffs=0)",
+                pair + 1,
+                if pair % 2 == 0 { "v162->new" } else { "new->v162" },
+                to, tn, to / tn
+            );
+            ltas_old_ms.push(to);
+            ltas_new_ms.push(tn);
+        }
+        ltas_old_ms.sort_by(f64::total_cmp);
+        ltas_new_ms.sort_by(f64::total_cmp);
+        println!(
+            "  [ltas MEDIAN] v162={:.2}ms -> new={:.2}ms ({:.2}x speedup, -{:.1}%)",
+            ltas_old_ms[2], ltas_new_ms[2], ltas_old_ms[2] / ltas_new_ms[2], (1.0 - ltas_new_ms[2] / ltas_old_ms[2]) * 100.0
+        );
     }
 }

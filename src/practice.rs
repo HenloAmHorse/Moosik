@@ -152,6 +152,7 @@ impl Stretch {
         let tol = n / 4;
         let win: Vec<f32> = (0..n).map(|i| (std::f32::consts::PI * (i as f32 + 0.5) / n as f32).sin().powi(2)).collect();
         let win4 = (0..n / 4).map(|j| win[j * 4]).collect();
+        let ring_frames = 16_384 + n + 2 * tol + 512;
         Stretch {
             ch,
             n,
@@ -159,12 +160,12 @@ impl Stretch {
             tol,
             win,
             win4,
-            input: Vec::new(),
-            mono: Vec::new(),
+            input: Vec::with_capacity(ring_frames * ch),
+            mono: Vec::with_capacity(ring_frames),
             buf_start: 0,
             in_start: 0,
             out: vec![0.0; n * ch],
-            ready: Vec::new(),
+            ready: Vec::with_capacity(hop * ch),
             ready_pos: 0,
             b_nat: vec![0.0; n / 4],
             ideal: 0.0,
@@ -281,6 +282,8 @@ pub struct Practice<S: rodio::Source<Item = f32>> {
     inner: S,
     setting: Handle,
     local: Setting,
+    pitch: f64,
+    speed: f64,
     rate: u32,
     ch: usize,
     stretch: Option<Stretch>,
@@ -288,6 +291,7 @@ pub struct Practice<S: rodio::Source<Item = f32>> {
     frac: f64,
     prev: Vec<f32>,
     next: Vec<f32>,
+    frame_buf: Vec<f32>,
     count: u32,
     poll: u32,
 }
@@ -296,20 +300,46 @@ impl<S: rodio::Source<Item = f32>> Practice<S> {
     pub fn new(inner: S, setting: Handle) -> Self {
         let (rate, ch) = (inner.sample_rate(), inner.channels().max(1) as usize);
         let local = setting.lock().map(|s| *s).unwrap_or_default();
-        let mut p = Practice { inner, setting, local, rate, ch, stretch: None, frac: 0.0, prev: vec![0.0; ch], next: vec![0.0; ch], count: 0, poll: 0 };
+        let pitch = 2f64.powf(local.semitones as f64 / 12.0);
+        let speed = local.tempo as f64 / pitch;
+        let mut p = Practice {
+            inner,
+            setting,
+            local,
+            pitch,
+            speed,
+            rate,
+            ch,
+            stretch: None,
+            frac: 0.0,
+            prev: vec![0.0; ch],
+            next: vec![0.0; ch],
+            frame_buf: Vec::with_capacity(ch * 256),
+            count: 0,
+            poll: 0,
+        };
         p.rebuild();
         p
     }
 
+    #[inline]
+    fn sync_rates(&mut self) {
+        let pitch = 2f64.powf(self.local.semitones as f64 / 12.0);
+        self.pitch = pitch;
+        self.speed = self.local.tempo as f64 / pitch;
+    }
+
     fn rebuild(&mut self) {
+        self.sync_rates();
         self.stretch = (!self.local.is_normal()).then(|| Stretch::new(self.rate, self.ch));
         self.frac = 0.0;
         self.count = 0;
     }
 
     /// One input frame after pitch: the input resampled by 2^(semitones/12).
-    fn pitched_frame(&mut self, out: &mut Vec<f32>) -> bool {
-        let ratio = 2f64.powf(self.local.semitones as f64 / 12.0);
+    #[inline]
+    fn pitched_frame(&mut self) -> bool {
+        let ratio = self.pitch;
         while self.frac >= 1.0 || self.count == 0 {
             if self.count == 0 {
                 for c in 0..self.ch {
@@ -327,7 +357,18 @@ impl<S: rodio::Source<Item = f32>> Practice<S> {
             self.frac -= 1.0;
         }
         let t = self.frac as f32;
-        out.extend((0..self.ch).map(|c| self.prev[c] + (self.next[c] - self.prev[c]) * t));
+        match self.ch {
+            2 => {
+                self.frame_buf.push(self.prev[0] + (self.next[0] - self.prev[0]) * t);
+                self.frame_buf.push(self.prev[1] + (self.next[1] - self.prev[1]) * t);
+            }
+            1 => {
+                self.frame_buf.push(self.prev[0] + (self.next[0] - self.prev[0]) * t);
+            }
+            ch => {
+                self.frame_buf.extend((0..ch).map(|c| self.prev[c] + (self.next[c] - self.prev[c]) * t));
+            }
+        }
         self.frac += ratio;
         true
     }
@@ -347,29 +388,30 @@ impl<S: rodio::Source<Item = f32>> Iterator for Practice<S> {
                 self.local = now;
                 if was_normal != now.is_normal() {
                     self.rebuild();
+                } else {
+                    self.sync_rates();
                 }
             }
         }
         if self.local.is_normal() {
             return self.inner.next();
         }
-        let pitch = 2f64.powf(self.local.semitones as f64 / 12.0);
-        let speed = self.local.tempo as f64 / pitch;
+        let speed = self.speed;
         loop {
             if let Some(v) = self.stretch.as_mut().and_then(|s| s.pull(speed)) {
                 return Some(v);
             }
-            let mut frame = Vec::with_capacity(self.ch * 256);
+            self.frame_buf.clear();
             for _ in 0..256 {
-                if !self.pitched_frame(&mut frame) {
+                if !self.pitched_frame() {
                     break;
                 }
             }
-            if frame.is_empty() {
+            if self.frame_buf.is_empty() {
                 return None;
             }
             if let Some(s) = self.stretch.as_mut() {
-                s.push(&frame);
+                s.push(&self.frame_buf);
             }
         }
     }
@@ -853,5 +895,515 @@ mod tests {
                 secs, out_secs, med_old / med_new, (1.0 - med_new / med_old) * 100.0
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Verbatim 3a03dc0 `Stretch` + `Practice<S>` for Round 2 Piece 7 parity & A/B
+    // -----------------------------------------------------------------------
+    struct Stretch3a03dc0 {
+        ch: usize,
+        n: usize,
+        hop: usize,
+        tol: usize,
+        win: Vec<f32>,
+        win4: Vec<f32>,
+        input: Vec<f32>,
+        mono: Vec<f32>,
+        buf_start: usize,
+        in_start: usize,
+        out: Vec<f32>,
+        ready: Vec<f32>,
+        ready_pos: usize,
+        b_nat: Vec<f32>,
+        ideal: f64,
+        last: usize,
+        started: bool,
+    }
+
+    impl Stretch3a03dc0 {
+        fn new(rate: u32, ch: usize) -> Self {
+            let n = ((rate as f32 * 0.04) as usize).next_power_of_two().max(256);
+            let hop = n / 2;
+            let tol = n / 4;
+            let win: Vec<f32> = (0..n).map(|i| (std::f32::consts::PI * (i as f32 + 0.5) / n as f32).sin().powi(2)).collect();
+            let win4 = (0..n / 4).map(|j| win[j * 4]).collect();
+            Self {
+                ch, n, hop, tol, win, win4,
+                input: Vec::new(),
+                mono: Vec::new(),
+                buf_start: 0,
+                in_start: 0,
+                out: vec![0.0; n * ch],
+                ready: Vec::new(),
+                ready_pos: 0,
+                b_nat: vec![0.0; n / 4],
+                ideal: 0.0,
+                last: 0,
+                started: false,
+            }
+        }
+
+        fn push(&mut self, samples: &[f32]) {
+            let prev_frames = self.mono.len();
+            self.input.extend_from_slice(samples);
+            let total_frames = self.input.len() / self.ch;
+            let tail = &self.input[prev_frames * self.ch..total_frames * self.ch];
+            for frame in tail.chunks_exact(self.ch) {
+                let mut m = 0.0f32;
+                for &x in frame { m += x; }
+                self.mono.push(m);
+            }
+        }
+
+        fn frames_in(&self) -> usize {
+            self.input.len() / self.ch - (self.in_start - self.buf_start)
+        }
+
+        #[inline(always)]
+        fn pull(&mut self, speed: f64) -> Option<f32> {
+            if self.ready_pos < self.ready.len() {
+                let v = self.ready[self.ready_pos];
+                self.ready_pos += 1;
+                return Some(v);
+            }
+            self.pull_step(speed)
+        }
+
+        #[inline(never)]
+        fn pull_step(&mut self, speed: f64) -> Option<f32> {
+            let (n, hop, tol, ch) = (self.n, self.hop, self.tol, self.ch);
+            let ideal = self.ideal as usize;
+            let lo = ideal.saturating_sub(tol).max(self.in_start);
+            let need_end = ideal + tol + n;
+            if self.in_start + self.frames_in() < need_end.max(self.last + hop + n) {
+                return None;
+            }
+            let best = if !self.started {
+                ideal
+            } else {
+                let natural = self.last + hop - self.buf_start;
+                for (j, b) in self.b_nat.iter_mut().enumerate() {
+                    *b = self.mono[natural + j * 4];
+                }
+                self.buf_start
+                    + best_cand(
+                        &self.mono,
+                        lo - self.buf_start,
+                        ideal + tol - self.buf_start,
+                        ideal - self.buf_start,
+                        &self.b_nat,
+                        &self.win4,
+                    )
+            };
+            let src = &self.input[(best - self.buf_start) * ch..(best - self.buf_start + n) * ch];
+            match ch {
+                1 => {
+                    for ((o, &s), &w) in self.out.iter_mut().zip(src).zip(&self.win) {
+                        *o += s * w;
+                    }
+                }
+                2 => {
+                    for ((o, s), &w) in self.out.chunks_exact_mut(2).zip(src.chunks_exact(2)).zip(&self.win) {
+                        o[0] += s[0] * w;
+                        o[1] += s[1] * w;
+                    }
+                }
+                _ => {
+                    for ((o, s), &w) in self.out.chunks_exact_mut(ch).zip(src.chunks_exact(ch)).zip(&self.win) {
+                        for c in 0..ch {
+                            o[c] += s[c] * w;
+                        }
+                    }
+                }
+            }
+            self.ready.clear();
+            self.ready.extend_from_slice(&self.out[..hop * ch]);
+            self.ready_pos = 1;
+            self.out.copy_within(hop * ch.., 0);
+            self.out[hop * ch..].fill(0.0);
+            self.last = best;
+            self.started = true;
+            self.ideal += hop as f64 * speed;
+            let keep_from = (self.ideal as usize).saturating_sub(tol).min(self.last + hop);
+            if keep_from > self.in_start {
+                let drop = (keep_from - self.in_start).min(self.frames_in());
+                self.in_start += drop;
+                let head = self.in_start - self.buf_start;
+                if head >= 16_384 {
+                    self.input.drain(..head * ch);
+                    self.mono.drain(..head);
+                    self.buf_start += head;
+                }
+            }
+            Some(self.ready[0])
+        }
+    }
+
+    struct OldPractice3a03dc0<S: rodio::Source<Item = f32>> {
+        inner: S,
+        setting: Handle,
+        local: Setting,
+        rate: u32,
+        ch: usize,
+        stretch: Option<Stretch3a03dc0>,
+        frac: f64,
+        prev: Vec<f32>,
+        next: Vec<f32>,
+        count: u32,
+        poll: u32,
+    }
+
+    impl<S: rodio::Source<Item = f32>> OldPractice3a03dc0<S> {
+        fn new(inner: S, setting: Handle) -> Self {
+            let (rate, ch) = (inner.sample_rate(), inner.channels().max(1) as usize);
+            let local = setting.lock().map(|s| *s).unwrap_or_default();
+            let mut p = Self { inner, setting, local, rate, ch, stretch: None, frac: 0.0, prev: vec![0.0; ch], next: vec![0.0; ch], count: 0, poll: 0 };
+            p.rebuild();
+            p
+        }
+
+        fn rebuild(&mut self) {
+            self.stretch = (!self.local.is_normal()).then(|| Stretch3a03dc0::new(self.rate, self.ch));
+            self.frac = 0.0;
+            self.count = 0;
+        }
+
+        fn pitched_frame(&mut self, out: &mut Vec<f32>) -> bool {
+            let ratio = 2f64.powf(self.local.semitones as f64 / 12.0);
+            while self.frac >= 1.0 || self.count == 0 {
+                if self.count == 0 {
+                    for c in 0..self.ch {
+                        let Some(v) = self.inner.next() else { return false };
+                        self.next[c] = v;
+                    }
+                    self.count = 1;
+                    continue;
+                }
+                std::mem::swap(&mut self.prev, &mut self.next);
+                for c in 0..self.ch {
+                    let Some(v) = self.inner.next() else { return false };
+                    self.next[c] = v;
+                }
+                self.frac -= 1.0;
+            }
+            let t = self.frac as f32;
+            out.extend((0..self.ch).map(|c| self.prev[c] + (self.next[c] - self.prev[c]) * t));
+            self.frac += ratio;
+            true
+        }
+    }
+
+    impl<S: rodio::Source<Item = f32>> Iterator for OldPractice3a03dc0<S> {
+        type Item = f32;
+        fn next(&mut self) -> Option<f32> {
+            self.poll = self.poll.wrapping_add(1);
+            if self.poll % 512 == 0 {
+                let now = self.setting.try_lock().ok().map(|s| *s);
+                if let Some(now) = now
+                    && now != self.local
+                {
+                    let was_normal = self.local.is_normal();
+                    self.local = now;
+                    if was_normal != now.is_normal() {
+                        self.rebuild();
+                    }
+                }
+            }
+            if self.local.is_normal() {
+                return self.inner.next();
+            }
+            let pitch = 2f64.powf(self.local.semitones as f64 / 12.0);
+            let speed = self.local.tempo as f64 / pitch;
+            loop {
+                if let Some(v) = self.stretch.as_mut().and_then(|s| s.pull(speed)) {
+                    return Some(v);
+                }
+                let mut frame = Vec::with_capacity(self.ch * 256);
+                for _ in 0..256 {
+                    if !self.pitched_frame(&mut frame) {
+                        break;
+                    }
+                }
+                if frame.is_empty() {
+                    return None;
+                }
+                if let Some(s) = self.stretch.as_mut() {
+                    s.push(&frame);
+                }
+            }
+        }
+    }
+
+    struct SynthSource {
+        rate: u32,
+        ch: u16,
+        idx: usize,
+        limit: usize,
+        state: u64,
+    }
+
+    impl SynthSource {
+        fn new(rate: u32, ch: u16, frames: usize) -> Self {
+            Self { rate, ch, idx: 0, limit: frames * ch as usize, state: 0xCAFE_BABE_1234_5678 }
+        }
+    }
+
+    impl Iterator for SynthSource {
+        type Item = f32;
+        #[inline]
+        fn next(&mut self) -> Option<f32> {
+            if self.idx >= self.limit {
+                return None;
+            }
+            let f = self.idx / self.ch as usize;
+            let c = self.idx % self.ch as usize;
+            self.idx += 1;
+            self.state ^= self.state << 13;
+            self.state ^= self.state >> 7;
+            self.state ^= self.state << 17;
+            let n = ((self.state >> 40) as f32 / 16_777_216.0) - 0.5;
+            let ph = f as f32 / self.rate as f32 * (220.0 + 110.0 * c as f32) * std::f32::consts::TAU;
+            Some(ph.sin() * 0.45 + (2.3 * ph).cos() * 0.2 + n * 0.1)
+        }
+    }
+
+    impl rodio::Source for SynthSource {
+        fn current_frame_len(&self) -> Option<usize> { None }
+        fn channels(&self) -> u16 { self.ch }
+        fn sample_rate(&self) -> u32 { self.rate }
+        fn total_duration(&self) -> Option<std::time::Duration> { None }
+    }
+
+    #[test]
+    fn v163r2_piece7_practice_bit_exact_and_zero_rt_allocs() {
+        // 1. Full-output `to_bits()` parity across mono, stereo, 3-ch, rates, tempos, and semitones:
+        for &(rate, ch) in &[(44_100u32, 1u16), (48_000, 2), (48_000, 3)] {
+            for &tempo in &[0.5f32, 0.75, 1.0, 1.25, 1.5] {
+                for &semitones in &[-5.0f32, 0.0, 3.5] {
+                    let setting = Setting { tempo, semitones };
+                    let ho = Arc::new(Mutex::new(setting));
+                    let hn = Arc::new(Mutex::new(setting));
+                    let out_old: Vec<u32> = OldPractice3a03dc0::new(SynthSource::new(rate, ch, 20_000), ho)
+                        .map(f32::to_bits)
+                        .collect();
+                    let out_new: Vec<u32> = Practice::new(SynthSource::new(rate, ch, 20_000), hn)
+                        .map(f32::to_bits)
+                        .collect();
+                    assert_eq!(out_old.len(), out_new.len(), "len mismatch ({rate},{ch},{tempo},{semitones})");
+                    assert_eq!(out_old, out_new, "bits mismatch ({rate},{ch},{tempo},{semitones})");
+                }
+            }
+        }
+
+        // 2. Live mid-stream `Setting` transitions across `poll % 512 == 0` boundaries:
+        let stages = [
+            Setting { tempo: 0.80, semitones: 2.0 },
+            Setting { tempo: 1.15, semitones: -3.0 },
+            Setting { tempo: 1.00, semitones: 0.0 },
+            Setting { tempo: 0.75, semitones: 4.5 },
+        ];
+        let ho = Arc::new(Mutex::new(stages[0]));
+        let hn = Arc::new(Mutex::new(stages[0]));
+        let mut po = OldPractice3a03dc0::new(SynthSource::new(48_000, 2, 24_000), Arc::clone(&ho));
+        let mut pn = Practice::new(SynthSource::new(48_000, 2, 24_000), Arc::clone(&hn));
+        let mut n_checked = 0usize;
+        for step in 0.. {
+            if step > 0 && step % 4096 == 0 {
+                let next_s = stages[(step / 4096) % stages.len()];
+                *ho.lock().unwrap() = next_s;
+                *hn.lock().unwrap() = next_s;
+            }
+            match (po.next(), pn.next()) {
+                (Some(vo), Some(vn)) => {
+                    assert_eq!(vo.to_bits(), vn.to_bits(), "dynamic transition sample {step} mismatch");
+                    n_checked += 1;
+                }
+                (None, None) => break,
+                other => panic!("length mismatch on dynamic transitions at {step}: {other:?}"),
+            }
+        }
+        assert!(n_checked > 20_000);
+
+        // 3. Zero real-time heap allocations across 250 x 480-frame stereo callback blocks (starting right at Block 0!):
+        let s_rt = Setting { tempo: 0.80, semitones: 2.0 };
+        let mut po_rt = OldPractice3a03dc0::new(SynthSource::new(48_000, 2, 200_000), Arc::new(Mutex::new(s_rt)));
+        let mut pn_rt = Practice::new(SynthSource::new(48_000, 2, 200_000), Arc::new(Mutex::new(s_rt)));
+
+        let arm_old = crate::alloc_probe::arm();
+        let mut sum_old = 0u32;
+        for _ in 0..(250 * 480 * 2) {
+            sum_old ^= po_rt.next().unwrap().to_bits();
+        }
+        let allocs_old = crate::alloc_probe::disarm(arm_old);
+
+        let arm_new = crate::alloc_probe::arm();
+        let mut sum_new = 0u32;
+        for _ in 0..(250 * 480 * 2) {
+            sum_new ^= pn_rt.next().unwrap().to_bits();
+        }
+        let allocs_new = crate::alloc_probe::disarm(arm_new);
+
+        assert_eq!(sum_old, sum_new);
+        assert!(allocs_old > 250, "expected OldPractice3a03dc0 to allocate per refill, got {allocs_old}");
+        assert_eq!(allocs_new, 0, "expected 0 real-time heap allocations in Practice::next, got {allocs_new}");
+    }
+
+    #[test]
+    #[ignore = "Piece 7 F4 real-time audio callback & streamed real-music Practice A/B benchmark"]
+    fn v163r2_piece7_f4_practice_ab_bench() {
+        use rodio::Source as _;
+        use std::hint::black_box;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        let song48 = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Vocaloid\01_02_退廃的人生讃歌.flac");
+        assert!(song48.is_file(), "missing song48");
+        // Warm OS file cache by streaming into sink (0 MB retained):
+        let _ = std::io::copy(&mut std::fs::File::open(song48).unwrap(), &mut std::io::sink());
+
+        // Part A: 1,500 real-time callback blocks (480 frames = 10 ms WASAPI budget @ 48 kHz stereo)
+        for &(label, blk_frames, setting) in &[
+            ("rt_256f_t080_p2", 256usize, Setting { tempo: 0.80, semitones: 2.0 }),
+            ("rt_480f_t080_p2", 480usize, Setting { tempo: 0.80, semitones: 2.0 }),
+            ("rt_480f_t150_p0", 480usize, Setting { tempo: 1.50, semitones: 0.0 }),
+            ("rt_480f_t100_p3", 480usize, Setting { tempo: 1.00, semitones: 3.0 }),
+        ] {
+            let n_blocks = 1_500usize;
+            let in_frames = n_blocks * blk_frames * 3;
+            let mut tot_old = Vec::new();
+            let mut tot_new = Vec::new();
+            let mut p99_old = Vec::new();
+            let mut p99_new = Vec::new();
+            let mut wst_old = Vec::new();
+            let mut wst_new = Vec::new();
+
+            let run_blocks_old = || -> (f64, f64, f64, u64, u32) {
+                let mut p = OldPractice3a03dc0::new(SynthSource::new(48_000, 2, in_frames), Arc::new(Mutex::new(setting)));
+                let mut us = Vec::with_capacity(n_blocks);
+                let mut xor = 0u32;
+                let arm = crate::alloc_probe::arm();
+                let t_all = Instant::now();
+                for _ in 0..n_blocks {
+                    let t0 = Instant::now();
+                    for _ in 0..(blk_frames * 2) {
+                        xor ^= black_box(p.next().unwrap()).to_bits();
+                    }
+                    us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                let ms = t_all.elapsed().as_secs_f64() * 1e3;
+                let allocs = crate::alloc_probe::disarm(arm);
+                us.sort_by(f64::total_cmp);
+                (ms, us[n_blocks * 99 / 100], *us.last().unwrap(), allocs, xor)
+            };
+
+            let run_blocks_new = || -> (f64, f64, f64, u64, u32) {
+                let mut p = Practice::new(SynthSource::new(48_000, 2, in_frames), Arc::new(Mutex::new(setting)));
+                let mut us = Vec::with_capacity(n_blocks);
+                let mut xor = 0u32;
+                let arm = crate::alloc_probe::arm();
+                let t_all = Instant::now();
+                for _ in 0..n_blocks {
+                    let t0 = Instant::now();
+                    for _ in 0..(blk_frames * 2) {
+                        xor ^= black_box(p.next().unwrap()).to_bits();
+                    }
+                    us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                let ms = t_all.elapsed().as_secs_f64() * 1e3;
+                let allocs = crate::alloc_probe::disarm(arm);
+                us.sort_by(f64::total_cmp);
+                (ms, us[n_blocks * 99 / 100], *us.last().unwrap(), allocs, xor)
+            };
+
+            let mut last_alloc_o = 0u64;
+            let mut last_alloc_n = 0u64;
+            for pair in 0..5 {
+                let ((mo, p9o, wo, ao, xo), (mn, p9n, wn, an, xn)) = if pair % 2 == 0 {
+                    (run_blocks_old(), run_blocks_new())
+                } else {
+                    let n = run_blocks_new();
+                    let o = run_blocks_old();
+                    (o, n)
+                };
+                assert_eq!(xo, xn, "{label}: bit mismatch");
+                assert_eq!(an, 0, "{label}: expected 0 RT allocs");
+                last_alloc_o = ao;
+                last_alloc_n = an;
+                tot_old.push(mo);
+                tot_new.push(mn);
+                p99_old.push(p9o);
+                p99_new.push(p9n);
+                wst_old.push(wo);
+                wst_new.push(wn);
+            }
+            tot_old.sort_by(f64::total_cmp);
+            tot_new.sort_by(f64::total_cmp);
+            p99_old.sort_by(f64::total_cmp);
+            p99_new.sort_by(f64::total_cmp);
+            wst_old.sort_by(f64::total_cmp);
+            wst_new.sort_by(f64::total_cmp);
+            println!(
+                "PIECE7_F4_BLOCKS [{label:<16}]: total med {:6.2}->{:6.2}ms ({:.2}x) | p99 {:6.1}->{:6.1}us | worst {:7.1}->{:7.1}us | allocs/blk {:.2}->{:.2} | diffs=0",
+                tot_old[2], tot_new[2], tot_old[2] / tot_new[2].max(1e-6),
+                p99_old[2], p99_new[2],
+                wst_old[2], wst_new[2],
+                last_alloc_o as f64 / n_blocks as f64,
+                last_alloc_n as f64 / n_blocks as f64,
+            );
+        }
+
+        // Part B: End-to-end streamed real FLAC (`01_02_退廃的人生讃歌.flac`, first 25s streamed from disk, 0 MB song retained)
+        let setting_music = Setting { tempo: 0.80, semitones: 2.0 };
+        let stream_old = || -> (f64, usize, u32) {
+            let f = std::fs::File::open(song48).unwrap();
+            let src = rodio::Decoder::new(std::io::BufReader::new(f)).unwrap().convert_samples::<f32>().take_duration(Duration::from_secs(25));
+            let p = OldPractice3a03dc0::new(src, Arc::new(Mutex::new(setting_music)));
+            let t0 = Instant::now();
+            let mut cnt = 0usize;
+            let mut xor = 0u32;
+            for v in p {
+                xor ^= black_box(v).to_bits();
+                cnt += 1;
+            }
+            (t0.elapsed().as_secs_f64() * 1e3, cnt, xor)
+        };
+        let stream_new = || -> (f64, usize, u32) {
+            let f = std::fs::File::open(song48).unwrap();
+            let src = rodio::Decoder::new(std::io::BufReader::new(f)).unwrap().convert_samples::<f32>().take_duration(Duration::from_secs(25));
+            let p = Practice::new(src, Arc::new(Mutex::new(setting_music)));
+            let t0 = Instant::now();
+            let mut cnt = 0usize;
+            let mut xor = 0u32;
+            for v in p {
+                xor ^= black_box(v).to_bits();
+                cnt += 1;
+            }
+            (t0.elapsed().as_secs_f64() * 1e3, cnt, xor)
+        };
+
+        let mut sm_old = Vec::new();
+        let mut sm_new = Vec::new();
+        for pair in 0..5 {
+            let order = if pair % 2 == 0 { "old->new" } else { "new->old" };
+            let ((mo, co, xo), (mn, cn, xn)) = if pair % 2 == 0 {
+                (stream_old(), stream_new())
+            } else {
+                let n = stream_new();
+                let o = stream_old();
+                (o, n)
+            };
+            assert_eq!(co, cn);
+            assert_eq!(xo, xn);
+            sm_old.push(mo);
+            sm_new.push(mn);
+            println!("PIECE7_STREAM_PAIR [pair#{} {order}]: flac25s+practice {mo:6.2}->{mn:6.2}ms (samples={cn}, diffs=0)", pair + 1);
+        }
+        sm_old.sort_by(f64::total_cmp);
+        sm_new.sort_by(f64::total_cmp);
+        println!(
+            "PIECE7_SUMMARY [flac25s_stream_t080_p2]: med={:6.2} worst={:6.2} -> med={:6.2} worst={:6.2} ms ({:.2}x, {:+.2} ms)",
+            sm_old[2], *sm_old.last().unwrap(), sm_new[2], *sm_new.last().unwrap(),
+            sm_old[2] / sm_new[2].max(1e-6), sm_new[2] - sm_old[2],
+        );
     }
 }

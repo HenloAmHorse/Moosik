@@ -369,17 +369,37 @@ fn align_with(words: &[Word], romaji: &str, open: &dyn Fn(&Word) -> bool) -> Opt
         if open(w) { free_at.push(g.len()); } else { g.extend(w.romaji.chars().filter(letter)); }
         bounds.push(g.len());
     }
-    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let same = |a: char, b: char| {
+        if a.is_ascii() && b.is_ascii() {
+            a.eq_ignore_ascii_case(&b)
+        } else {
+            a.to_lowercase().eq(b.to_lowercase())
+        }
+    };
     let (n, m) = (g.len(), c.len());
+    if free_at.is_empty() && n == m && g.iter().zip(&c).all(|(&a, &b)| same(a, b)) {
+        // The zero-cost path has only diagonal steps. Keep supplied case and
+        // discard punctuation exactly as the ordinary traceback would.
+        return words.iter().zip(bounds.windows(2)).map(|(word, span)| {
+            if !word.jp {
+                Some(word.romaji.clone())
+            } else if span[0] == span[1] {
+                None
+            } else {
+                Some(c[span[0]..span[1]].iter().collect())
+            }
+        }).collect();
+    }
     // Inserting a given letter costs nothing where an open word sits.
     let ins = |i: usize| usize::from(!free_at.contains(&i));
     let mut dp = vec![vec![0usize; m + 1]; n + 1];
     for (i, row) in dp.iter_mut().enumerate() { row[0] = i; }
     for j in 1..=m { dp[0][j] = dp[0][j - 1] + ins(0); }
     for i in 1..=n {
+        let insertion_cost = ins(i);
         for j in 1..=m {
             let sub = dp[i - 1][j - 1] + usize::from(!same(g[i - 1], c[j - 1]));
-            dp[i][j] = sub.min(dp[i - 1][j] + 1).min(dp[i][j - 1] + ins(i));
+            dp[i][j] = sub.min(dp[i - 1][j] + 1).min(dp[i][j - 1] + insertion_cost);
         }
     }
     if dp[n][m] * 2 > n.max(m) { return None; }

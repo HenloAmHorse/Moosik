@@ -36,6 +36,19 @@
 use std::io::Read;
 use std::path::Path;
 
+#[cfg(test)]
+static V163R2_PIECE5_LEGACY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn v163r2_piece5_legacy() -> bool {
+    V163R2_PIECE5_LEGACY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn set_v163r2_piece5_legacy(on: bool) {
+    V163R2_PIECE5_LEGACY.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Span of the level axis, in dB. A stored 0 means −80 dB.
 ///
 /// Reached only through [`V4_MAX_QUANT_ERROR_DB`] and the tests that hold the
@@ -437,9 +450,7 @@ impl PreFrames {
         let mut peak = vec![0u16; self.bars];
         for row in self.codes.chunks_exact(self.bars.max(1)) {
             for (p, &c) in peak.iter_mut().zip(row) {
-                if c > *p {
-                    *p = c;
-                }
+                *p = (*p).max(c);
             }
         }
         peak.into_iter().map(|c| self.value(c)).collect()
@@ -542,62 +553,138 @@ impl PreFrames {
     /// v4 with a settings record in the header; an empty record writes the
     /// plain v4 `to_v4` does, byte for byte.
     pub fn to_v4_with(&self, record: &[u8]) -> Vec<u8> {
+        use rayon::prelude::*;
         assert!(record.len() <= u16::MAX as usize, "a settings record is at most 64 KiB");
         let cells = self.frames * self.bars;
         let packed_len = cells.div_ceil(2);
+        #[cfg(test)]
+        let legacy = v163r2_piece5_legacy();
+        #[cfg(not(test))]
+        let legacy = false;
+        let use_par = !legacy && cells >= 65_536;
 
         // One scan, two planes: the low bytes, and the high nibbles already
-        // packed two to a byte. The parity that matters is the running cell
-        // count, which `lo.len()` already is — nibbles pair across the plane,
-        // not within a row.
-        let mut lo: Vec<u8> = Vec::with_capacity(cells);
-        let mut hi: Vec<u8> = Vec::with_capacity(packed_len);
-        let mut pending = 0u8;
-        for row in self.codes.chunks_exact(self.bars.max(1)) {
-            let mut prev = 0i32;
-            for &q in row {
-                let q = q.min(V4_MAX_CODE) as i32;
-                let d = wrap_signed(q - prev, V4_BITS);
-                prev = q;
-                let z = (((d << 1) ^ (d >> 31)) as u32) & (V4_MAX_CODE as u32);
-                lo.push((z & 0xFF) as u8);
-                let nib = ((z >> 8) as u8) & 0x0F;
-                if lo.len() % 2 == 1 {
-                    pending = nib;
-                } else {
-                    hi.push(pending | (nib << 4));
+        // packed two to a byte. When `self.bars` is even (all shipped bar
+        // counts: 32..=4096), every row resets `prev = 0` and aligns on a whole
+        // byte in `hi`, so 64-row blocks can be encoded in parallel with zero
+        // byte difference.
+        let mut lo: Vec<u8> = vec![0u8; cells];
+        let mut hi: Vec<u8> = vec![0u8; packed_len];
+        if self.bars > 0 && self.bars % 2 == 0 {
+            let bars = self.bars;
+            let encode_row = |row: &[u16], lo_row: &mut [u8], hi_row: &mut [u8]| {
+                let mut prev = 0i32;
+                for ((c, lo_pair), hi_byte) in row
+                    .chunks_exact(2)
+                    .zip(lo_row.chunks_exact_mut(2))
+                    .zip(hi_row.iter_mut())
+                {
+                    let q0 = c[0].min(V4_MAX_CODE) as i32;
+                    let d0 = wrap_signed(q0 - prev, V4_BITS);
+                    let z0 = (((d0 << 1) ^ (d0 >> 31)) as u32) & (V4_MAX_CODE as u32);
+                    let q1 = c[1].min(V4_MAX_CODE) as i32;
+                    let d1 = wrap_signed(q1 - q0, V4_BITS);
+                    prev = q1;
+                    let z1 = (((d1 << 1) ^ (d1 >> 31)) as u32) & (V4_MAX_CODE as u32);
+                    lo_pair[0] = (z0 & 0xFF) as u8;
+                    lo_pair[1] = (z1 & 0xFF) as u8;
+                    *hi_byte = (((z0 >> 8) as u8) & 0x0F) | ((((z1 >> 8) as u8) & 0x0F) << 4);
+                }
+            };
+            if use_par {
+                let blk_cells = bars * 64;
+                let blk_hi = (bars / 2) * 64;
+                self.codes
+                    .par_chunks(blk_cells)
+                    .zip(lo.par_chunks_mut(blk_cells))
+                    .zip(hi.par_chunks_mut(blk_hi))
+                    .for_each(|((code_blk, lo_blk), hi_blk)| {
+                        for ((row, lo_row), hi_row) in code_blk
+                            .chunks_exact(bars)
+                            .zip(lo_blk.chunks_exact_mut(bars))
+                            .zip(hi_blk.chunks_exact_mut(bars / 2))
+                        {
+                            encode_row(row, lo_row, hi_row);
+                        }
+                    });
+            } else {
+                for ((row, lo_row), hi_row) in self
+                    .codes
+                    .chunks_exact(bars)
+                    .zip(lo.chunks_exact_mut(bars))
+                    .zip(hi.chunks_exact_mut(bars / 2))
+                {
+                    encode_row(row, lo_row, hi_row);
                 }
             }
-        }
-        // An odd cell count leaves one nibble in hand, and its spare half-byte
-        // is written as zero — exactly what packing the finished plane did.
-        if cells % 2 == 1 {
-            hi.push(pending);
+        } else {
+            let mut idx = 0usize;
+            let mut pending = 0u8;
+            for row in self.codes.chunks_exact(self.bars.max(1)) {
+                let mut prev = 0i32;
+                for &q in row {
+                    let q = q.min(V4_MAX_CODE) as i32;
+                    let d = wrap_signed(q - prev, V4_BITS);
+                    prev = q;
+                    let z = (((d << 1) ^ (d >> 31)) as u32) & (V4_MAX_CODE as u32);
+                    lo[idx] = (z & 0xFF) as u8;
+                    let nib = ((z >> 8) as u8) & 0x0F;
+                    if idx % 2 == 0 {
+                        pending = nib;
+                    } else {
+                        hi[idx >> 1] = pending | (nib << 4);
+                    }
+                    idx += 1;
+                }
+            }
+            if cells % 2 == 1 {
+                hi[cells >> 1] = pending;
+            }
         }
         debug_assert_eq!(hi.len(), packed_len, "the packed nibble plane is the wrong size");
 
         let start = V4_HEADER + record.len();
-        let mut out: Vec<u8> = Vec::with_capacity(
-            start + lz4_flex::block::get_maximum_output_size(lo.len()),
-        );
-        out.resize(V4_HEADER, 0);
-        out.extend_from_slice(record);
+        let (mut out, lo_len, hi_len) = if use_par {
+            let max_lo = lz4_flex::block::get_maximum_output_size(lo.len());
+            let max_hi = lz4_flex::block::get_maximum_output_size(hi.len());
+            let mut out: Vec<u8> = vec![0u8; start + max_lo + max_hi];
+            out[V4_HEADER..start].copy_from_slice(record);
+            let (lo_len, hi_len) = {
+                let (lo_dst, hi_dst) = out[start..].split_at_mut(max_lo);
+                rayon::join(
+                    || lz4_flex::compress_into(&lo, lo_dst).expect("the slice is get_maximum_output_size"),
+                    || lz4_flex::compress_into(&hi, hi_dst).expect("the slice is get_maximum_output_size"),
+                )
+            };
+            drop(lo);
+            drop(hi);
+            if lo_len < max_lo {
+                out.copy_within(start + max_lo..start + max_lo + hi_len, start + lo_len);
+            }
+            out.truncate(start + lo_len + hi_len);
+            (out, lo_len, hi_len)
+        } else {
+            let mut out: Vec<u8> = Vec::with_capacity(
+                start + lz4_flex::block::get_maximum_output_size(lo.len()),
+            );
+            out.resize(V4_HEADER, 0);
+            out.extend_from_slice(record);
 
-        // The low plane goes first and is released the moment its block is
-        // written, so the high plane's pass never holds both.
-        let at = out.len();
-        out.resize(at + lz4_flex::block::get_maximum_output_size(lo.len()), 0);
-        let lo_len = lz4_flex::compress_into(&lo, &mut out[at..])
-            .expect("the slice is get_maximum_output_size");
-        drop(lo);
-        out.truncate(at + lo_len);
+            let at = out.len();
+            out.resize(at + lz4_flex::block::get_maximum_output_size(lo.len()), 0);
+            let lo_len = lz4_flex::compress_into(&lo, &mut out[at..])
+                .expect("the slice is get_maximum_output_size");
+            drop(lo);
+            out.truncate(at + lo_len);
 
-        let at = out.len();
-        out.resize(at + lz4_flex::block::get_maximum_output_size(hi.len()), 0);
-        let hi_len = lz4_flex::compress_into(&hi, &mut out[at..])
-            .expect("the slice is get_maximum_output_size");
-        drop(hi);
-        out.truncate(at + hi_len);
+            let at = out.len();
+            out.resize(at + lz4_flex::block::get_maximum_output_size(hi.len()), 0);
+            let hi_len = lz4_flex::compress_into(&hi, &mut out[at..])
+                .expect("the slice is get_maximum_output_size");
+            drop(hi);
+            out.truncate(at + hi_len);
+            (out, lo_len, hi_len)
+        };
 
         let h = &mut out[..V4_HEADER];
         h[0..4].copy_from_slice(&MAGIC_V4.to_le_bytes());
@@ -784,10 +871,27 @@ fn decode_v4(
     let hi_packed = cells.div_ceil(2);
     check_expansion("low plane", lo_len, cells, limits)?;
     check_expansion("high plane", hi_len, hi_packed, limits)?;
-    let lo = lz4_flex::decompress(&raw[start..start + lo_len], cells)
-        .map_err(|_| CacheError::Decompress)?;
-    let hi_bytes =
-        lz4_flex::decompress(&raw[start + lo_len..], hi_packed).map_err(|_| CacheError::Decompress)?;
+    #[cfg(test)]
+    let legacy = v163r2_piece5_legacy();
+    #[cfg(not(test))]
+    let legacy = false;
+    let use_par = !legacy && cells >= 65_536;
+    let (lo, hi_bytes) = if use_par {
+        let (lo_r, hi_r) = rayon::join(
+            || lz4_flex::decompress(&raw[start..start + lo_len], cells),
+            || lz4_flex::decompress(&raw[start + lo_len..], hi_packed),
+        );
+        (
+            lo_r.map_err(|_| CacheError::Decompress)?,
+            hi_r.map_err(|_| CacheError::Decompress)?,
+        )
+    } else {
+        let lo = lz4_flex::decompress(&raw[start..start + lo_len], cells)
+            .map_err(|_| CacheError::Decompress)?;
+        let hi_bytes = lz4_flex::decompress(&raw[start + lo_len..], hi_packed)
+            .map_err(|_| CacheError::Decompress)?;
+        (lo, hi_bytes)
+    };
     if lo.len() != cells {
         return Err(CacheError::PayloadSize { want: cells, got: lo.len() });
     }
@@ -795,25 +899,64 @@ fn decode_v4(
         return Err(CacheError::PayloadSize { want: hi_packed, got: hi_bytes.len() });
     }
 
-    // Nibbles are read out of the packed buffer as they are needed. The
-    // unpacked plane this used to build was a byte per cell, alive alongside
-    // the packed buffer, the low plane and the codes — about a quarter of the
-    // read's memory, held to save an index shift.
-    //
-    // `hi_packed` is `cells.div_ceil(2)` and has just been checked, so `i >> 1`
-    // is in range for every `i < cells`. An odd cell count leaves the last high
-    // nibble unread: that is the spare zero the encoder wrote.
     let mut codes = reserve_codes(cells)?;
-    for r in 0..frames {
-        let base = r * bars;
-        let mut prev = 0i32;
-        for i in base..base + bars {
-            let packed = hi_bytes[i >> 1];
-            let nib = if i % 2 == 0 { packed & 0x0F } else { packed >> 4 };
-            let z = (lo[i] as u32) | ((nib as u32) << 8);
-            let d = ((z >> 1) as i32) ^ -((z & 1) as i32);
-            prev = (prev + d) & V4_MAX_CODE as i32;
-            codes.push(prev as u16);
+    codes.resize(cells, 0u16);
+    if bars > 0 && bars % 2 == 0 {
+        let decode_row = |out_row: &mut [u16], lo_row: &[u8], hi_row: &[u8]| {
+            let mut prev = 0i32;
+            for ((out_pair, lo_pair), &packed) in out_row
+                .chunks_exact_mut(2)
+                .zip(lo_row.chunks_exact(2))
+                .zip(hi_row.iter())
+            {
+                let z0 = (lo_pair[0] as u32) | (((packed & 0x0F) as u32) << 8);
+                let d0 = ((z0 >> 1) as i32) ^ -((z0 & 1) as i32);
+                let p0 = (prev + d0) & V4_MAX_CODE as i32;
+                let z1 = (lo_pair[1] as u32) | (((packed >> 4) as u32) << 8);
+                let d1 = ((z1 >> 1) as i32) ^ -((z1 & 1) as i32);
+                prev = (p0 + d1) & V4_MAX_CODE as i32;
+                out_pair[0] = p0 as u16;
+                out_pair[1] = prev as u16;
+            }
+        };
+        if use_par {
+            use rayon::prelude::*;
+            let blk_cells = bars * 64;
+            let blk_hi = (bars / 2) * 64;
+            codes
+                .par_chunks_mut(blk_cells)
+                .zip(lo.par_chunks(blk_cells))
+                .zip(hi_bytes.par_chunks(blk_hi))
+                .for_each(|((out_blk, lo_blk), hi_blk)| {
+                    for ((out_row, lo_row), hi_row) in out_blk
+                        .chunks_exact_mut(bars)
+                        .zip(lo_blk.chunks_exact(bars))
+                        .zip(hi_blk.chunks_exact(bars / 2))
+                    {
+                        decode_row(out_row, lo_row, hi_row);
+                    }
+                });
+        } else {
+            for ((out_row, lo_row), hi_row) in codes
+                .chunks_exact_mut(bars)
+                .zip(lo.chunks_exact(bars))
+                .zip(hi_bytes.chunks_exact(bars / 2))
+            {
+                decode_row(out_row, lo_row, hi_row);
+            }
+        }
+    } else {
+        for r in 0..frames {
+            let base = r * bars;
+            let mut prev = 0i32;
+            for i in base..base + bars {
+                let packed = hi_bytes[i >> 1];
+                let nib = if i % 2 == 0 { packed & 0x0F } else { packed >> 4 };
+                let z = (lo[i] as u32) | ((nib as u32) << 8);
+                let d = ((z >> 1) as i32) ^ -((z & 1) as i32);
+                prev = (prev + d) & V4_MAX_CODE as i32;
+                codes[i] = prev as u16;
+            }
         }
     }
     Ok(PreFrames::from_codes(codes, frames, bars, V4_MAX_CODE))
@@ -1841,6 +1984,381 @@ mod tests {
         // And it is still usable afterwards.
         pf = PreFrames::from_analysis(&rows(4, 8));
         assert_eq!(pf.len(), 4);
+    }
+
+    fn v162_peak_per_bar(pf: &PreFrames) -> Vec<f32> {
+        let mut peak = vec![0u16; pf.bars];
+        for row in pf.codes.chunks_exact(pf.bars.max(1)) {
+            for (p, &c) in peak.iter_mut().zip(row) {
+                if c > *p {
+                    *p = c;
+                }
+            }
+        }
+        peak.into_iter().map(|c| pf.value(c)).collect()
+    }
+
+    fn v162_to_v4_with(pf: &PreFrames, record: &[u8]) -> Vec<u8> {
+        assert!(record.len() <= u16::MAX as usize, "a settings record is at most 64 KiB");
+        let cells = pf.frames * pf.bars;
+        let packed_len = cells.div_ceil(2);
+        let mut lo: Vec<u8> = Vec::with_capacity(cells);
+        let mut hi: Vec<u8> = Vec::with_capacity(packed_len);
+        let mut pending = 0u8;
+        for row in pf.codes.chunks_exact(pf.bars.max(1)) {
+            let mut prev = 0i32;
+            for &q in row {
+                let q = q.min(V4_MAX_CODE) as i32;
+                let d = wrap_signed(q - prev, V4_BITS);
+                prev = q;
+                let z = (((d << 1) ^ (d >> 31)) as u32) & (V4_MAX_CODE as u32);
+                lo.push((z & 0xFF) as u8);
+                let nib = ((z >> 8) as u8) & 0x0F;
+                if lo.len() % 2 == 1 {
+                    pending = nib;
+                } else {
+                    hi.push(pending | (nib << 4));
+                }
+            }
+        }
+        if cells % 2 == 1 {
+            hi.push(pending);
+        }
+        let start = V4_HEADER + record.len();
+        let mut out: Vec<u8> = Vec::with_capacity(
+            start + lz4_flex::block::get_maximum_output_size(lo.len()),
+        );
+        out.resize(V4_HEADER, 0);
+        out.extend_from_slice(record);
+        let at = out.len();
+        out.resize(at + lz4_flex::block::get_maximum_output_size(lo.len()), 0);
+        let lo_len = lz4_flex::compress_into(&lo, &mut out[at..]).unwrap();
+        drop(lo);
+        out.truncate(at + lo_len);
+        let at = out.len();
+        out.resize(at + lz4_flex::block::get_maximum_output_size(hi.len()), 0);
+        let hi_len = lz4_flex::compress_into(&hi, &mut out[at..]).unwrap();
+        drop(hi);
+        out.truncate(at + hi_len);
+        let h = &mut out[..V4_HEADER];
+        h[0..4].copy_from_slice(&MAGIC_V4.to_le_bytes());
+        h[4..8].copy_from_slice(&(pf.frames as u32).to_le_bytes());
+        h[8..12].copy_from_slice(&(pf.bars as u32).to_le_bytes());
+        h[12] = V4_BITS as u8;
+        h[13] = if record.is_empty() { 0 } else { FLAG_RECORD };
+        h[14..16].copy_from_slice(&(record.len() as u16).to_le_bytes());
+        h[16..20].copy_from_slice(&(lo_len as u32).to_le_bytes());
+        h[20..24].copy_from_slice(&(hi_len as u32).to_le_bytes());
+        out.shrink_to_fit();
+        out
+    }
+
+    fn v162_decode_v4(raw: &[u8], frames: usize, bars: usize, cells: usize, limits: Limits) -> Result<PreFrames, CacheError> {
+        let rec = record_len(raw)?;
+        let start = V4_HEADER + rec;
+        let lo_len = le_u32(raw, 16) as usize;
+        let hi_len = le_u32(raw, 20) as usize;
+        let hi_packed = cells.div_ceil(2);
+        check_expansion("low plane", lo_len, cells, limits)?;
+        check_expansion("high plane", hi_len, hi_packed, limits)?;
+        let lo = lz4_flex::decompress(&raw[start..start + lo_len], cells).map_err(|_| CacheError::Decompress)?;
+        let hi_bytes = lz4_flex::decompress(&raw[start + lo_len..], hi_packed).map_err(|_| CacheError::Decompress)?;
+        let mut codes = reserve_codes(cells)?;
+        for r in 0..frames {
+            let base = r * bars;
+            let mut prev = 0i32;
+            for i in base..base + bars {
+                let packed = hi_bytes[i >> 1];
+                let nib = if i % 2 == 0 { packed & 0x0F } else { packed >> 4 };
+                let z = (lo[i] as u32) | ((nib as u32) << 8);
+                let d = ((z >> 1) as i32) ^ -((z & 1) as i32);
+                prev = (prev + d) & V4_MAX_CODE as i32;
+                codes.push(prev as u16);
+            }
+        }
+        Ok(PreFrames::from_codes(codes, frames, bars, V4_MAX_CODE))
+    }
+
+    #[test]
+    #[ignore = "full song1 V4 encode/decode and peak_per_bar A/B benchmark against verbatim v1.6.2"]
+    fn v162_v4_and_peak_per_bar_byte_identical_and_ab_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let refs_dir = std::path::Path::new(r"C:\Users\PC\Programming\moosik-v160-home\notes-162-analysis\refs_r8t_N");
+        let b = std::fs::read(refs_dir.join("G_mix.u16")).expect("read G_mix.u16");
+        let mix: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let bars = 1024usize;
+        let frames = mix.len() / bars;
+        let cells = frames * bars;
+        let pf = PreFrames::from_v4_codes(mix, frames, bars);
+        let rec = b"moosik-analysis/1;v4-bench";
+
+        let old_v4 = v162_to_v4_with(&pf, rec);
+        let new_v4 = pf.to_v4_with(rec);
+        assert_eq!(new_v4, old_v4, "V4 encoded bytes differ");
+
+        let mut old_enc_ms = Vec::new();
+        let mut new_enc_ms = Vec::new();
+        let mut old_dec_ms = Vec::new();
+        let mut new_dec_ms = Vec::new();
+        let mut old_pk_ms = Vec::new();
+        let mut new_pk_ms = Vec::new();
+
+        for pair in 0..5 {
+            let ((eo, ob), (en, nb), order) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let ob = black_box(v162_to_v4_with(black_box(&pf), rec));
+                let eo = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let nb = black_box(pf.to_v4_with(rec));
+                let en = t1.elapsed().as_secs_f64() * 1e3;
+                ((eo, ob), (en, nb), "v162->new")
+            } else {
+                let t1 = Instant::now();
+                let nb = black_box(pf.to_v4_with(rec));
+                let en = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let ob = black_box(v162_to_v4_with(black_box(&pf), rec));
+                let eo = t0.elapsed().as_secs_f64() * 1e3;
+                ((eo, ob), (en, nb), "new->v162")
+            };
+            assert_eq!(ob, nb);
+
+            let ((do_, od), (dn, nd)) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let od = black_box(v162_decode_v4(black_box(&new_v4), frames, bars, cells, Limits::default()).unwrap());
+                let do_ = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let nd = black_box(decode_v4(black_box(&new_v4), frames, bars, cells, Limits::default()).unwrap());
+                let dn = t1.elapsed().as_secs_f64() * 1e3;
+                ((do_, od), (dn, nd))
+            } else {
+                let t1 = Instant::now();
+                let nd = black_box(decode_v4(black_box(&new_v4), frames, bars, cells, Limits::default()).unwrap());
+                let dn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let od = black_box(v162_decode_v4(black_box(&new_v4), frames, bars, cells, Limits::default()).unwrap());
+                let do_ = t0.elapsed().as_secs_f64() * 1e3;
+                ((do_, od), (dn, nd))
+            };
+            assert_eq!(od, nd);
+            assert_eq!(nd, pf);
+
+            let ((po, op), (pn, np)) = if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let op = black_box(v162_peak_per_bar(black_box(&pf)));
+                let po = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                let np = black_box(pf.peak_per_bar());
+                let pn = t1.elapsed().as_secs_f64() * 1e3;
+                ((po, op), (pn, np))
+            } else {
+                let t1 = Instant::now();
+                let np = black_box(pf.peak_per_bar());
+                let pn = t1.elapsed().as_secs_f64() * 1e3;
+                let t0 = Instant::now();
+                let op = black_box(v162_peak_per_bar(black_box(&pf)));
+                let po = t0.elapsed().as_secs_f64() * 1e3;
+                ((po, op), (pn, np))
+            };
+            for (a, b) in op.iter().zip(np.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+
+            println!(
+                "  V4 pair {} ({order}): enc v162={eo:.2}ms->new={en:.2}ms | dec v162={do_:.2}ms->new={dn:.2}ms | peak v162={po:.2}ms->new={pn:.2}ms | diffs=0",
+                pair + 1
+            );
+            old_enc_ms.push(eo);
+            new_enc_ms.push(en);
+            old_dec_ms.push(do_);
+            new_dec_ms.push(dn);
+            old_pk_ms.push(po);
+            new_pk_ms.push(pn);
+        }
+        old_enc_ms.sort_by(f64::total_cmp);
+        new_enc_ms.sort_by(f64::total_cmp);
+        old_dec_ms.sort_by(f64::total_cmp);
+        new_dec_ms.sort_by(f64::total_cmp);
+        old_pk_ms.sort_by(f64::total_cmp);
+        new_pk_ms.sort_by(f64::total_cmp);
+        println!(
+            "  V4 MEDIAN ({frames}x{bars}): enc {:.2}ms -> {:.2}ms ({:.2}x) | dec {:.2}ms -> {:.2}ms ({:.2}x) | peak_per_bar {:.2}ms -> {:.2}ms ({:.2}x)",
+            old_enc_ms[2], new_enc_ms[2], old_enc_ms[2] / new_enc_ms[2],
+            old_dec_ms[2], new_dec_ms[2], old_dec_ms[2] / new_dec_ms[2],
+            old_pk_ms[2], new_pk_ms[2], old_pk_ms[2] / new_pk_ms[2],
+        );
+    }
+
+    #[test]
+    fn v163r2_piece5_v4_parallel_byte_identical_to_3a03dc0() {
+        // Verbatim 3a03dc0 to_v4_with & decode_v4 (through `set_v163r2_piece5_legacy(true)` and explicit copy):
+        fn old_3a03dc0_to_v4_with(pf: &PreFrames, record: &[u8]) -> Vec<u8> {
+            let cells = pf.frames * pf.bars;
+            let packed_len = cells.div_ceil(2);
+            let mut lo: Vec<u8> = vec![0u8; cells];
+            let mut hi: Vec<u8> = vec![0u8; packed_len];
+            if pf.bars > 0 && pf.bars % 2 == 0 {
+                for ((row, lo_row), hi_row) in pf
+                    .codes
+                    .chunks_exact(pf.bars)
+                    .zip(lo.chunks_exact_mut(pf.bars))
+                    .zip(hi.chunks_exact_mut(pf.bars / 2))
+                {
+                    let mut prev = 0i32;
+                    for ((c, lo_pair), hi_byte) in row
+                        .chunks_exact(2)
+                        .zip(lo_row.chunks_exact_mut(2))
+                        .zip(hi_row.iter_mut())
+                    {
+                        let q0 = c[0].min(V4_MAX_CODE) as i32;
+                        let d0 = wrap_signed(q0 - prev, V4_BITS);
+                        let z0 = (((d0 << 1) ^ (d0 >> 31)) as u32) & (V4_MAX_CODE as u32);
+                        let q1 = c[1].min(V4_MAX_CODE) as i32;
+                        let d1 = wrap_signed(q1 - q0, V4_BITS);
+                        prev = q1;
+                        let z1 = (((d1 << 1) ^ (d1 >> 31)) as u32) & (V4_MAX_CODE as u32);
+                        lo_pair[0] = (z0 & 0xFF) as u8;
+                        lo_pair[1] = (z1 & 0xFF) as u8;
+                        *hi_byte = (((z0 >> 8) as u8) & 0x0F) | ((((z1 >> 8) as u8) & 0x0F) << 4);
+                    }
+                }
+            } else {
+                let mut idx = 0usize;
+                let mut pending = 0u8;
+                for row in pf.codes.chunks_exact(pf.bars.max(1)) {
+                    let mut prev = 0i32;
+                    for &q in row {
+                        let q = q.min(V4_MAX_CODE) as i32;
+                        let d = wrap_signed(q - prev, V4_BITS);
+                        prev = q;
+                        let z = (((d << 1) ^ (d >> 31)) as u32) & (V4_MAX_CODE as u32);
+                        lo[idx] = (z & 0xFF) as u8;
+                        let nib = ((z >> 8) as u8) & 0x0F;
+                        if idx % 2 == 0 {
+                            pending = nib;
+                        } else {
+                            hi[idx >> 1] = pending | (nib << 4);
+                        }
+                        idx += 1;
+                    }
+                }
+                if cells % 2 == 1 {
+                    hi[cells >> 1] = pending;
+                }
+            }
+            let start = V4_HEADER + record.len();
+            let mut out: Vec<u8> = Vec::with_capacity(
+                start + lz4_flex::block::get_maximum_output_size(lo.len()),
+            );
+            out.resize(V4_HEADER, 0);
+            out.extend_from_slice(record);
+            let at = out.len();
+            out.resize(at + lz4_flex::block::get_maximum_output_size(lo.len()), 0);
+            let lo_len = lz4_flex::compress_into(&lo, &mut out[at..]).unwrap();
+            drop(lo);
+            out.truncate(at + lo_len);
+            let at = out.len();
+            out.resize(at + lz4_flex::block::get_maximum_output_size(hi.len()), 0);
+            let hi_len = lz4_flex::compress_into(&hi, &mut out[at..]).unwrap();
+            drop(hi);
+            out.truncate(at + hi_len);
+            let h = &mut out[..V4_HEADER];
+            h[0..4].copy_from_slice(&MAGIC_V4.to_le_bytes());
+            h[4..8].copy_from_slice(&(pf.frames as u32).to_le_bytes());
+            h[8..12].copy_from_slice(&(pf.bars as u32).to_le_bytes());
+            h[12] = V4_BITS as u8;
+            h[13] = if record.is_empty() { 0 } else { FLAG_RECORD };
+            h[14..16].copy_from_slice(&(record.len() as u16).to_le_bytes());
+            h[16..20].copy_from_slice(&(lo_len as u32).to_le_bytes());
+            h[20..24].copy_from_slice(&(hi_len as u32).to_le_bytes());
+            out.shrink_to_fit();
+            out
+        }
+
+        fn old_3a03dc0_decode_v4(
+            raw: &[u8],
+            frames: usize,
+            bars: usize,
+            cells: usize,
+            limits: Limits,
+        ) -> Result<PreFrames, CacheError> {
+            let rec = record_len(raw)?;
+            let start = V4_HEADER + rec;
+            let lo_len = le_u32(raw, 16) as usize;
+            let hi_len = le_u32(raw, 20) as usize;
+            let hi_packed = cells.div_ceil(2);
+            check_expansion("low plane", lo_len, cells, limits)?;
+            check_expansion("high plane", hi_len, hi_packed, limits)?;
+            let lo = lz4_flex::decompress(&raw[start..start + lo_len], cells)
+                .map_err(|_| CacheError::Decompress)?;
+            let hi_bytes = lz4_flex::decompress(&raw[start + lo_len..], hi_packed)
+                .map_err(|_| CacheError::Decompress)?;
+            let mut codes = reserve_codes(cells)?;
+            codes.resize(cells, 0u16);
+            if bars % 2 == 0 {
+                for ((out_row, lo_row), hi_row) in codes
+                    .chunks_exact_mut(bars)
+                    .zip(lo.chunks_exact(bars))
+                    .zip(hi_bytes.chunks_exact(bars / 2))
+                {
+                    let mut prev = 0i32;
+                    for ((out_pair, lo_pair), &packed) in out_row
+                        .chunks_exact_mut(2)
+                        .zip(lo_row.chunks_exact(2))
+                        .zip(hi_row.iter())
+                    {
+                        let z0 = (lo_pair[0] as u32) | (((packed & 0x0F) as u32) << 8);
+                        let d0 = ((z0 >> 1) as i32) ^ -((z0 & 1) as i32);
+                        let p0 = (prev + d0) & V4_MAX_CODE as i32;
+                        let z1 = (lo_pair[1] as u32) | (((packed >> 4) as u32) << 8);
+                        let d1 = ((z1 >> 1) as i32) ^ -((z1 & 1) as i32);
+                        prev = (p0 + d1) & V4_MAX_CODE as i32;
+                        out_pair[0] = p0 as u16;
+                        out_pair[1] = prev as u16;
+                    }
+                }
+            } else {
+                for r in 0..frames {
+                    let base = r * bars;
+                    let mut prev = 0i32;
+                    for i in base..base + bars {
+                        let packed = hi_bytes[i >> 1];
+                        let nib = if i % 2 == 0 { packed & 0x0F } else { packed >> 4 };
+                        let z = (lo[i] as u32) | ((nib as u32) << 8);
+                        let d = ((z >> 1) as i32) ^ -((z & 1) as i32);
+                        prev = (prev + d) & V4_MAX_CODE as i32;
+                        codes[i] = prev as u16;
+                    }
+                }
+            }
+            Ok(PreFrames::from_codes(codes, frames, bars, V4_MAX_CODE))
+        }
+
+        // Test non-multiple-of-64 frame count above 65,536 cells, odd bar count, and empty/small shapes:
+        for &(frames, bars) in &[(205, 1024), (64, 1024), (1037, 255), (12, 64)] {
+            let cells = frames * bars;
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (cells as u64);
+            let codes: Vec<u16> = (0..cells)
+                .map(|_| {
+                    seed ^= seed >> 12;
+                    seed ^= seed << 25;
+                    seed ^= seed >> 27;
+                    ((seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 48) as u16) & V4_MAX_CODE
+                })
+                .collect();
+            let pf = PreFrames::from_v4_codes(codes, frames, bars);
+            let rec = b"moosik-analysis/1;piece5-parity";
+            let old_bytes = old_3a03dc0_to_v4_with(&pf, rec);
+            let new_bytes = pf.to_v4_with(rec);
+            assert_eq!(new_bytes, old_bytes, "V4 bytes mismatch for {frames}x{bars}");
+
+            let old_dec = old_3a03dc0_decode_v4(&new_bytes, frames, bars, cells, Limits::default()).unwrap();
+            let new_dec = decode_v4(&new_bytes, frames, bars, cells, Limits::default()).unwrap();
+            assert_eq!(new_dec, old_dec, "V4 decoded PreFrames mismatch for {frames}x{bars}");
+            assert_eq!(new_dec, pf);
+        }
     }
 }
 

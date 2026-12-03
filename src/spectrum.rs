@@ -17,6 +17,8 @@ mod cqt_pair_bench;
 mod bass_response;
 #[cfg(test)]
 mod audio_import_tests;
+#[cfg(test)]
+mod v163_pre_dump;
 pub mod gpu;
 pub mod gpu_calib;
 pub mod freq_scale;
@@ -30,6 +32,9 @@ pub mod store;
 pub mod wholetrack;
 mod wholetrack_ring;
 mod wholetrack_ui;
+pub mod wholetrack_marks;
+pub mod match_eq;
+pub mod toys;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
@@ -4982,6 +4987,267 @@ fn preprocess_file(
         Numerics::Standard, &hp::Attempt::default())
 }
 
+const PRE_CHROMA_FFT: usize = 4096;
+const PRE_CHROMA_HOP: usize = 2048;
+
+struct StreamingPreStats {
+    sample_rate: u32,
+    total_samples: usize,
+    kw: KWeightFilter,
+    chroma_fft_plan: Arc<dyn rustfft::Fft<f32>>,
+    chroma_buf: Vec<Complex<f32>>,
+    chroma_scratch: Vec<Complex<f32>>,
+    chroma_norms: Vec<f32>,
+    chroma_win: Vec<f32>,
+    chroma_bins: Vec<(usize, usize)>,
+    chroma_ring: Vec<f32>,
+    chroma_total: [f32; 12],
+    prev_fft_norms: Vec<f32>,
+    flux_series: Vec<f32>,
+    lhist_block: usize,
+    lhist_sq: f64,
+    lhist_n: usize,
+    loudness_history: Vec<f32>,
+    chunks: Vec<f32>,
+    rms_sq: f32,
+    rms_count: usize,
+    block_size: usize,
+    dr_blocks: Vec<(f32, f32)>,
+    blk_peak: f32,
+    blk_sq: f32,
+    blk_n: usize,
+    gate_size: usize,
+    lufs_blocks: Vec<f32>,
+    gate_sq: f64,
+    gate_n: usize,
+    clip_count: u32,
+    clip_indices: Vec<usize>,
+}
+
+impl StreamingPreStats {
+    fn new(sample_rate: u32, total_hint: usize) -> Self {
+        let chroma_half = PRE_CHROMA_FFT / 2;
+        let mut chroma_planner = FftPlanner::<f32>::new();
+        let chroma_fft_plan = chroma_planner.plan_fft_forward(PRE_CHROMA_FFT);
+        let chroma_scratch_len = chroma_fft_plan.get_inplace_scratch_len();
+        let chroma_win = make_window(PRE_CHROMA_FFT, &WindowFn::Hann);
+        let chroma_bins: Vec<(usize, usize)> = (1..chroma_half)
+            .filter_map(|i| {
+                let freq = i as f32 * sample_rate as f32 / PRE_CHROMA_FFT as f32;
+                (110.0..=4_186.0).contains(&freq).then(|| {
+                    let pc = ((12.0 * (freq / 261.63_f32).log2()).round() as i32).rem_euclid(12) as usize;
+                    (i, pc)
+                })
+            })
+            .collect();
+        let lhist_block = sample_rate as usize;
+        let block_size = (3 * sample_rate) as usize;
+        let gate_size = (sample_rate as f64 * 0.4) as usize;
+        Self {
+            sample_rate,
+            total_samples: 0,
+            kw: KWeightFilter::new(sample_rate),
+            chroma_fft_plan,
+            chroma_buf: vec![Complex { re: 0.0f32, im: 0.0 }; PRE_CHROMA_FFT],
+            chroma_scratch: vec![Complex { re: 0.0f32, im: 0.0 }; chroma_scratch_len],
+            chroma_norms: vec![0.0f32; chroma_half],
+            chroma_win,
+            chroma_bins,
+            chroma_ring: Vec::with_capacity(PRE_CHROMA_FFT),
+            chroma_total: [0.0f32; 12],
+            prev_fft_norms: vec![0.0f32; chroma_half],
+            flux_series: Vec::with_capacity(total_hint / PRE_CHROMA_HOP + 2),
+            lhist_block,
+            lhist_sq: 0.0,
+            lhist_n: 0,
+            loudness_history: Vec::with_capacity(if lhist_block > 0 { total_hint / lhist_block + 2 } else { 0 }),
+            chunks: Vec::with_capacity(total_hint / 1024 + 2),
+            rms_sq: 0.0,
+            rms_count: 0,
+            block_size,
+            dr_blocks: Vec::with_capacity(if block_size > 0 { total_hint / block_size + 2 } else { 0 }),
+            blk_peak: 0.0,
+            blk_sq: 0.0,
+            blk_n: 0,
+            gate_size,
+            lufs_blocks: Vec::with_capacity(if gate_size > 0 { total_hint / gate_size + 2 } else { 0 }),
+            gate_sq: 0.0,
+            gate_n: 0,
+            clip_count: 0,
+            clip_indices: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, s: f32) {
+        const CHUNK: usize = 1024;
+        const CLIP_THRESH: f32 = 0.9999;
+        let idx = self.total_samples;
+        self.total_samples = idx + 1;
+
+        self.rms_sq += s * s;
+        self.rms_count += 1;
+        if self.rms_count >= CHUNK {
+            self.chunks.push((self.rms_sq / self.rms_count as f32).sqrt());
+            self.rms_sq = 0.0;
+            self.rms_count = 0;
+        }
+        if s.abs() >= CLIP_THRESH {
+            self.clip_count += 1;
+            if self.clip_indices.len() < 500 {
+                self.clip_indices.push(idx);
+            }
+        }
+        self.blk_peak = self.blk_peak.max(s.abs());
+        self.blk_sq += s * s;
+        self.blk_n += 1;
+        if self.blk_n >= self.block_size {
+            self.dr_blocks.push((self.blk_peak, self.blk_sq / self.blk_n as f32));
+            self.blk_peak = 0.0;
+            self.blk_sq = 0.0;
+            self.blk_n = 0;
+        }
+        let kw_s = self.kw.process(s);
+        self.gate_sq += (kw_s * kw_s) as f64;
+        self.gate_n += 1;
+        if self.gate_n >= self.gate_size {
+            self.lufs_blocks.push((self.gate_sq / self.gate_n as f64) as f32);
+            self.gate_sq = 0.0;
+            self.gate_n = 0;
+        }
+        self.lhist_sq += (kw_s * kw_s) as f64;
+        self.lhist_n += 1;
+        if self.lhist_n >= self.lhist_block {
+            let lufs_s = if self.lhist_sq / self.lhist_n as f64 > 1e-10 {
+                (-0.691 + 10.0 * (self.lhist_sq / self.lhist_n as f64).log10()) as f32
+            } else {
+                -70.0
+            };
+            self.loudness_history.push(lufs_s);
+            self.lhist_sq = 0.0;
+            self.lhist_n = 0;
+        }
+        self.chroma_ring.push(s);
+        if self.chroma_ring.len() == PRE_CHROMA_FFT {
+            let chroma_half = PRE_CHROMA_FFT / 2;
+            for (dst, (&x, &w)) in self
+                .chroma_buf
+                .iter_mut()
+                .zip(self.chroma_ring.iter().zip(self.chroma_win.iter()))
+            {
+                *dst = Complex { re: x * w, im: 0.0 };
+            }
+            self.chroma_fft_plan
+                .process_with_scratch(&mut self.chroma_buf, &mut self.chroma_scratch);
+            for (n_dst, c) in self.chroma_norms.iter_mut().zip(&self.chroma_buf[..chroma_half]) {
+                *n_dst = c.norm();
+            }
+            let flux: f32 = self
+                .chroma_norms
+                .iter()
+                .zip(&self.prev_fft_norms)
+                .map(|(&a, &b)| (a - b).max(0.0))
+                .sum();
+            self.flux_series.push(flux);
+            self.prev_fft_norms.copy_from_slice(&self.chroma_norms);
+            let mut fc = [0.0f32; 12];
+            let c_scale = PRE_CHROMA_FFT as f32;
+            for &(bin_i, pc) in &self.chroma_bins {
+                fc[pc] += (1.0 + self.chroma_norms[bin_i] * c_scale).log2();
+            }
+            for (a, &b) in self.chroma_total.iter_mut().zip(&fc) {
+                *a += b;
+            }
+            self.chroma_ring.copy_within(PRE_CHROMA_HOP..PRE_CHROMA_FFT, 0);
+            self.chroma_ring.truncate(PRE_CHROMA_FFT - PRE_CHROMA_HOP);
+        }
+    }
+
+    fn finalize(mut self) -> (Vec<f32>, TrackAnalysis) {
+        let waveform_n_cols = 1000usize;
+        let total_samples = self.total_samples;
+        let flux_rate = self.sample_rate as f32 / PRE_CHROMA_HOP as f32;
+
+        if self.rms_count > 0 {
+            self.chunks.push((self.rms_sq / self.rms_count as f32).sqrt());
+        }
+        if self.blk_n > 0 {
+            self.dr_blocks.push((self.blk_peak, self.blk_sq / self.blk_n as f32));
+        }
+        if self.gate_n > 0 {
+            self.lufs_blocks.push((self.gate_sq / self.gate_n as f64) as f32);
+        }
+        if self.lhist_n > 0 {
+            let lufs_s = if self.lhist_sq / self.lhist_n as f64 > 1e-10 {
+                (-0.691 + 10.0 * (self.lhist_sq / self.lhist_n as f64).log10()) as f32
+            } else {
+                -70.0
+            };
+            self.loudness_history.push(lufs_s);
+        }
+
+        let clip_positions: Vec<f32> = self
+            .clip_indices
+            .into_iter()
+            .map(|idx| if total_samples > 0 { idx as f32 / total_samples as f32 } else { 0.0 })
+            .collect();
+
+        let waveform: Vec<f32> = if self.chunks.is_empty() {
+            vec![0.0; waveform_n_cols]
+        } else {
+            let peak = self.chunks.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
+            (0..waveform_n_cols)
+                .map(|i| {
+                    let idx = (i * self.chunks.len() / waveform_n_cols).min(self.chunks.len() - 1);
+                    (self.chunks[idx] / peak).clamp(0.0, 1.0)
+                })
+                .collect()
+        };
+
+        let peak_dbfs = self.dr_blocks.iter().map(|&(p, _)| p).fold(0.0f32, f32::max);
+        let peak_db = if peak_dbfs > 0.0 { 20.0 * peak_dbfs.log10() } else { -144.0 };
+        let dr_score = if self.dr_blocks.len() >= 2 {
+            self.dr_blocks
+                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top_n = ((self.dr_blocks.len() as f32 * 0.2).ceil() as usize).max(1);
+            let loud_mean_sq =
+                self.dr_blocks[..top_n].iter().map(|&(_, sq)| sq).sum::<f32>() / top_n as f32;
+            let loud_rms_db = if loud_mean_sq > 0.0 {
+                20.0 * loud_mean_sq.sqrt().log10()
+            } else {
+                -144.0
+            };
+            ((peak_db - loud_rms_db).round() as i32).clamp(0, 20) as u32
+        } else {
+            0
+        };
+
+        let abs_gate_sq = 10_f32.powf((-70.0 + 0.691) / 10.0);
+        let gated: Vec<f32> = self.lufs_blocks.into_iter().filter(|&sq| sq > abs_gate_sq).collect();
+        let integrated_lufs = if gated.is_empty() {
+            f32::NEG_INFINITY
+        } else {
+            let mean_sq = gated.iter().sum::<f32>() / gated.len() as f32;
+            -0.691 + 10.0 * (mean_sq as f64).log10() as f32
+        };
+
+        let key_name = detect_key(&self.chroma_total);
+        let bpm = detect_bpm(&self.flux_series, flux_rate);
+
+        let analysis = TrackAnalysis {
+            integrated_lufs,
+            dr_score,
+            peak_dbfs: peak_db,
+            clip_count: self.clip_count,
+            clip_positions,
+            bpm,
+            key_name,
+            loudness_history: self.loudness_history,
+        };
+        (waveform, analysis)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preprocess_file_mode(
     path: &Path, unit: &Path, store: Option<Arc<store::Store>>, fresh: bool,
@@ -5040,7 +5306,7 @@ fn preprocess_file_mode(
         Ok(f) => f,
         Err(e) => return PreMessage::Error(e.to_string()),
     };
-    let (mut all_mono, lr, sample_rate, decoded) = if crate::dsd::is_dsd_path(path) {
+    let (mut all_mono, lr, sample_rate, decoded, pre_stats) = if crate::dsd::is_dsd_path(path) {
         let mut src = match crate::dsd::decimate::open_pcm_source_file(reader, dsd_rate) {
             Ok(s) => s,
             Err(e) => return PreMessage::Error(e),
@@ -5049,8 +5315,10 @@ fn preprocess_file_mode(
         let ch = src.channels().max(1);
         let mut digest = store::DecodedDigest::new("dsd-decimated-f32", ch, sr);
         let total_hint = (src.total_out_samples() / ch as u64) as usize;
-        let mut mono: Vec<f32> = Vec::with_capacity(total_hint.max(1));
-        let mut pair = Channels::new(decode_pair && ch == 2, total_hint);
+        let want_pair = decode_pair && ch == 2;
+        let mut mono: Vec<f32> = if want_pair { Vec::new() } else { Vec::with_capacity(total_hint.max(1)) };
+        let mut pair = Channels::new(want_pair, total_hint);
+        let mut stats = StreamingPreStats::new(sr, total_hint);
         let mut next_publish = if total_hint > 0 { 1usize } else { usize::MAX };
         loop {
             let mut sum = 0.0f32;
@@ -5067,14 +5335,19 @@ fn preprocess_file_mode(
                 }
             }
             if got == 0 { break; }
-            mono.push(sum / got as f32);
+            let m = sum / got as f32;
+            if !want_pair {
+                mono.push(m);
+            }
             pair.push(&frame, got);
+            stats.push(m);
+            let cur_frames = stats.total_samples;
             // Published when the value changes, at the frame it changes on —
             // the same sequence an observer saw before, without recomputing it
             // for every frame that does not move it.
-            if mono.len() >= next_publish {
+            if cur_frames >= next_publish {
                 let pct =
-                    (mono.len() * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
+                    (cur_frames * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
                 progress.store(pct, Ordering::Relaxed);
                 next_publish = next_decode_publish(pct, total_hint);
             }
@@ -5082,7 +5355,7 @@ fn preprocess_file_mode(
             // is going to throw away. Nested rather than `&&` only so the test
             // seam sits on the poll and not on every decoded frame; the
             // condition is the same one.
-            if mono.len() & (DECODE_CANCEL_FRAMES - 1) == 0 {
+            if cur_frames & (DECODE_CANCEL_FRAMES - 1) == 0 {
                 #[cfg(test)]
                 cancel_seam::reached(cancel_seam::Phase::DsdDecode, cancel_seam::run_id(abort));
                 if abort.load(Ordering::Relaxed) {
@@ -5090,7 +5363,7 @@ fn preprocess_file_mode(
                 }
             }
         }
-        (mono, pair.take(), sr, digest.finish())
+        (mono, pair.take(), sr, digest.finish(), stats)
     } else {
         use rodio::Decoder;
         use std::io::BufReader;
@@ -5109,8 +5382,10 @@ fn preprocess_file_mode(
             .map(|d| (d.as_secs_f64() * sr as f64) as usize)
             .unwrap_or(0);
 
-        let mut mono: Vec<f32> = Vec::with_capacity(total_hint.max(1));
-        let mut pair = Channels::new(decode_pair && ch == 2, total_hint);
+        let want_pair = decode_pair && ch == 2;
+        let mut mono: Vec<f32> = if want_pair { Vec::new() } else { Vec::with_capacity(total_hint.max(1)) };
+        let mut pair = Channels::new(want_pair, total_hint);
+        let mut stats = StreamingPreStats::new(sr, total_hint);
         let mut next_publish = if total_hint > 0 { 1usize } else { usize::MAX };
         let mut raw_iter = decoder;
         loop {
@@ -5129,14 +5404,19 @@ fn preprocess_file_mode(
                 }
             }
             if got == 0 { break; }
-            mono.push(sum / got as f32);
+            let m = sum / got as f32;
+            if !want_pair {
+                mono.push(m);
+            }
             pair.push(&frame, got);
+            stats.push(m);
+            let cur_frames = stats.total_samples;
             // Published when the value changes, at the frame it changes on —
             // the same sequence an observer saw before, without recomputing it
             // for every frame that does not move it.
-            if mono.len() >= next_publish {
+            if cur_frames >= next_publish {
                 let pct =
-                    (mono.len() * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
+                    (cur_frames * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
                 progress.store(pct, Ordering::Relaxed);
                 next_publish = next_decode_publish(pct, total_hint);
             }
@@ -5144,7 +5424,7 @@ fn preprocess_file_mode(
             // is going to throw away. Nested rather than `&&` only so the test
             // seam sits on the poll and not on every decoded frame; the
             // condition is the same one.
-            if mono.len() & (DECODE_CANCEL_FRAMES - 1) == 0 {
+            if cur_frames & (DECODE_CANCEL_FRAMES - 1) == 0 {
                 #[cfg(test)]
                 cancel_seam::reached(cancel_seam::Phase::PcmDecode, cancel_seam::run_id(abort));
                 if abort.load(Ordering::Relaxed) {
@@ -5152,7 +5432,7 @@ fn preprocess_file_mode(
                 }
             }
         }
-        (mono, pair.take(), sr, digest.finish())
+        (mono, pair.take(), sr, digest.finish(), stats)
     };
 
     // The superlet has no analysis window to derive a frame rate from, so its
@@ -5174,188 +5454,46 @@ fn preprocess_file_mode(
     let log_max = (sample_rate as f32 / 2.0).min(max_freq).log10();
 
     // Superlet needs no particular window length, but the loudness/chroma pass
-    // below still runs a 4096-point FFT, so that is the real floor.
-    let min_len = if is_aslt || matches!(bar_mapping, BarMappingMode::TrueCqt(_)) { CHROMA_FFT } else { fft_size };
-    if all_mono.len() < min_len {
+    // still requires at least one 4096-point FFT window, so that is the real floor.
+    let total_samples = pre_stats.total_samples;
+    let min_len = if is_aslt || matches!(bar_mapping, BarMappingMode::TrueCqt(_)) { PRE_CHROMA_FFT } else { fft_size };
+    if total_samples < min_len {
         return PreMessage::Error("audio too short for analysis".into());
     }
     // A wider display must not finish an analysis that the unchanged reader
     // allocation envelope will refuse. Use the producer's exact row clock,
     // before statistics, calibration or any transform work. Never truncate.
     let rows = match bar_mapping {
-        BarMappingMode::TrueCqt(cfg) => match cqt::frame_count(all_mono.len(), sample_rate, cfg.frame_rate) {
+        BarMappingMode::TrueCqt(cfg) => match cqt::frame_count(total_samples, sample_rate, cfg.frame_rate) {
             Ok(rows) => rows,
             Err(e) => return PreMessage::Error(e.to_string()),
         },
-        BarMappingMode::Superlet => aslt::frame_count(all_mono.len(), hop),
-        _ => 1 + (all_mono.len() - fft_size) / hop,
+        BarMappingMode::Superlet => aslt::frame_count(total_samples, hop),
+        _ => 1 + (total_samples - fft_size) / hop,
     };
     if let Err(error) = validate_preprocess_capacity(rows, n_bars) {
         return PreMessage::Error(error);
     }
     progress.store(PROG_DECODE_END + 1, Ordering::Relaxed);
 
-    // ── Waveform + analysis pass (single-threaded over already-decoded data) ──
-    let waveform_n_cols = 1000usize;
-    let mut kw = KWeightFilter::new(sample_rate);
-
-    const CHROMA_FFT: usize = 4096;
-    const CHROMA_HOP: usize = 2048;
-    let chroma_half = CHROMA_FFT / 2;
-    let mut chroma_planner = FftPlanner::<f32>::new();
-    let chroma_fft_plan = chroma_planner.plan_fft_forward(CHROMA_FFT);
-    let chroma_win = make_window(CHROMA_FFT, &WindowFn::Hann);
-    let mut fft_ring: Vec<f32> = Vec::with_capacity(CHROMA_FFT + CHROMA_HOP);
-    let mut chroma_total = [0.0f32; 12];
-    let mut prev_fft_norms = vec![0.0f32; chroma_half];
-    let mut flux_series: Vec<f32> = Vec::new();
-    let flux_rate = sample_rate as f32 / CHROMA_HOP as f32;
-
-    let lhist_block = sample_rate as usize;
-    let mut lhist_sq = 0.0f64;
-    let mut lhist_n  = 0usize;
-    let mut loudness_history: Vec<f32> = Vec::new();
-
-    const CHUNK: usize = 1024;
-    let mut chunks: Vec<f32> = Vec::new();
-    let mut rms_sq = 0.0f32;
-    let mut rms_count = 0usize;
-
-    let block_size = (3 * sample_rate) as usize;
-    let mut dr_blocks: Vec<(f32, f32)> = Vec::new();
-    let mut blk_peak = 0.0f32;
-    let mut blk_sq   = 0.0f32;
-    let mut blk_n    = 0usize;
-
-    let gate_size = (sample_rate as f64 * 0.4) as usize;
-    let mut lufs_blocks: Vec<f32> = Vec::new();
-    let mut gate_sq = 0.0f64;
-    let mut gate_n  = 0usize;
-
-    let mut clip_count = 0u32;
-    let mut clip_positions: Vec<f32> = Vec::new();
-    const CLIP_THRESH: f32 = 0.9999;
-    let total_samples = all_mono.len();
-
-    // One update per 1 % of the pass; per-sample would be millions of atomic
-    // stores for a bar that only moves ten steps.
+    // Preserve the exact 1 % statistics cancellation checkpoints and progress
+    // ramp before finalizing and entering Phase 2.
     let loudness_step = (total_samples / 100).max(1);
-    for (idx, &s) in all_mono.iter().enumerate() {
-        if idx % loudness_step == 0 && total_samples > 0 {
-            // The same hundred checkpoints the progress bar already used. This
-            // pass is single-threaded over every decoded sample, so on a long
-            // file it is the one place a cancelled run could still spend
-            // seconds with nothing to show for them.
-            #[cfg(test)]
-            cancel_seam::reached(cancel_seam::Phase::Statistics, cancel_seam::run_id(abort));
-            if abort.load(Ordering::Relaxed) {
-                return PreMessage::Aborted;
-            }
-            let span = PROG_LOUDNESS_END - PROG_DECODE_END;
-            progress.store(
-                PROG_DECODE_END + (idx * span / total_samples).min(span),
-                Ordering::Relaxed,
-            );
+    let stat_span = PROG_LOUDNESS_END - PROG_DECODE_END;
+    let mut stat_idx = 0usize;
+    while stat_idx < total_samples {
+        #[cfg(test)]
+        cancel_seam::reached(cancel_seam::Phase::Statistics, cancel_seam::run_id(abort));
+        if abort.load(Ordering::Relaxed) {
+            return PreMessage::Aborted;
         }
-        rms_sq += s * s;
-        rms_count += 1;
-        if rms_count >= CHUNK {
-            chunks.push((rms_sq / rms_count as f32).sqrt());
-            rms_sq = 0.0; rms_count = 0;
-        }
-        if s.abs() >= CLIP_THRESH {
-            clip_count += 1;
-            if clip_positions.len() < 500 {
-                clip_positions.push(if total_samples > 0 { idx as f32 / total_samples as f32 } else { 0.0 });
-            }
-        }
-        blk_peak = blk_peak.max(s.abs());
-        blk_sq  += s * s;
-        blk_n   += 1;
-        if blk_n >= block_size {
-            dr_blocks.push((blk_peak, blk_sq / blk_n as f32));
-            blk_peak = 0.0; blk_sq = 0.0; blk_n = 0;
-        }
-        let kw_s = kw.process(s);
-        gate_sq += (kw_s * kw_s) as f64;
-        gate_n  += 1;
-        if gate_n >= gate_size {
-            lufs_blocks.push((gate_sq / gate_n as f64) as f32);
-            gate_sq = 0.0; gate_n = 0;
-        }
-        lhist_sq += (kw_s * kw_s) as f64;
-        lhist_n  += 1;
-        if lhist_n >= lhist_block {
-            let lufs_s = if lhist_sq / lhist_n as f64 > 1e-10 {
-                (-0.691 + 10.0 * (lhist_sq / lhist_n as f64).log10()) as f32
-            } else { -70.0 };
-            loudness_history.push(lufs_s);
-            lhist_sq = 0.0; lhist_n = 0;
-        }
-        fft_ring.push(s);
-        if fft_ring.len() >= CHROMA_FFT {
-            let mut buf: Vec<Complex<f32>> = fft_ring[..CHROMA_FFT].iter()
-                .zip(chroma_win.iter())
-                .map(|(x, w)| Complex { re: x * w, im: 0.0 })
-                .collect();
-            chroma_fft_plan.process(&mut buf);
-            let norms: Vec<f32> = buf[..chroma_half].iter().map(|c| c.norm()).collect();
-            let flux: f32 = norms.iter().zip(&prev_fft_norms).map(|(&a, &b)| (a - b).max(0.0)).sum();
-            flux_series.push(flux);
-            prev_fft_norms.copy_from_slice(&norms);
-            let fc = compute_chroma(&norms, sample_rate, CHROMA_FFT);
-            for (a, &b) in chroma_total.iter_mut().zip(&fc) { *a += b; }
-            fft_ring.drain(..CHROMA_HOP);
-        }
+        progress.store(
+            PROG_DECODE_END + (stat_idx * stat_span / total_samples).min(stat_span),
+            Ordering::Relaxed,
+        );
+        stat_idx += loudness_step;
     }
-    // Flush partials
-    if rms_count > 0 { chunks.push((rms_sq / rms_count as f32).sqrt()); }
-    if blk_n     > 0 { dr_blocks.push((blk_peak, blk_sq / blk_n as f32)); }
-    if gate_n    > 0 { lufs_blocks.push((gate_sq / gate_n as f64) as f32); }
-    if lhist_n   > 0 {
-        let lufs_s = if lhist_sq / lhist_n as f64 > 1e-10 {
-            (-0.691 + 10.0 * (lhist_sq / lhist_n as f64).log10()) as f32
-        } else { -70.0 };
-        loudness_history.push(lufs_s);
-    }
-
-    let waveform: Vec<f32> = if chunks.is_empty() {
-        vec![0.0; waveform_n_cols]
-    } else {
-        let peak = chunks.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
-        (0..waveform_n_cols).map(|i| {
-            let idx = (i * chunks.len() / waveform_n_cols).min(chunks.len() - 1);
-            (chunks[idx] / peak).clamp(0.0, 1.0)
-        }).collect()
-    };
-
-    let peak_dbfs = dr_blocks.iter().map(|&(p, _)| p).fold(0.0f32, f32::max);
-    let peak_db   = if peak_dbfs > 0.0 { 20.0 * peak_dbfs.log10() } else { -144.0 };
-    let dr_score = if dr_blocks.len() >= 2 {
-        dr_blocks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        let top_n = ((dr_blocks.len() as f32 * 0.2).ceil() as usize).max(1);
-        let loud_mean_sq = dr_blocks[..top_n].iter().map(|&(_, sq)| sq).sum::<f32>() / top_n as f32;
-        let loud_rms_db = if loud_mean_sq > 0.0 { 20.0 * loud_mean_sq.sqrt().log10() } else { -144.0 };
-        ((peak_db - loud_rms_db).round() as i32).clamp(0, 20) as u32
-    } else { 0 };
-
-    let abs_gate_sq = 10_f32.powf((-70.0 + 0.691) / 10.0);
-    let gated: Vec<f32> = lufs_blocks.into_iter().filter(|&sq| sq > abs_gate_sq).collect();
-    let integrated_lufs = if gated.is_empty() {
-        f32::NEG_INFINITY
-    } else {
-        let mean_sq = gated.iter().sum::<f32>() / gated.len() as f32;
-        -0.691 + 10.0 * (mean_sq as f64).log10() as f32
-    };
-
-    let key_name = detect_key(&chroma_total);
-    let bpm = detect_bpm(&flux_series, flux_rate);
-
-    let analysis = TrackAnalysis {
-        integrated_lufs, dr_score, peak_dbfs: peak_db,
-        clip_count, clip_positions, bpm, key_name,
-        loudness_history,
-    };
+    let (waveform, analysis) = pre_stats.finalize();
 
     // ── Phase 2: one analysis, however many channels it has (40–99 %) ────────
     //
@@ -5597,162 +5735,252 @@ fn preprocess_file_mode(
     let bins_per_oct_pp = n_bars as f32 / n_octaves_pp.max(0.1);
     let cqt_q_pp = 1.0 / (2.0_f32.powf(1.0 / bins_per_oct_pp) - 1.0);
 
-    use rayon::prelude::*;
-    // On the analysis pool, like the superlet transform: the user's thread
-    // budget is for pre-processing, not for one method of it. Run on the
-    // global pool, as this did, an FFT-method analysis took every core the
-    // process has whatever the budget said. Each frame is computed on its
-    // own and collected in order, so which pool runs it changes no value.
-    let frames_all: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = gpu_calib::install(|| (0..num_frames)
-        .into_par_iter()
-        .map(|fi| {
-            // Obsolete work stops at a frame boundary. A cancelled run still
-            // returns a value per frame, so the collection order and the frame
-            // indices are untouched, and the abort check after the join is what
-            // still decides the outcome — this only stops paying for frames
-            // whose result has already been discarded.
-            #[cfg(test)]
-            cancel_seam::reached(cancel_seam::Phase::FftProducer, cancel_seam::run_id(abort));
-            if abort.load(Ordering::Relaxed) {
-                return (Vec::new(), Vec::new(), Vec::new());
-            }
-            // Past the check: this frame is going to be paid for.
-            #[cfg(test)]
-            cancel_seam::reached(cancel_seam::Phase::FftProducerWork, cancel_seam::run_id(abort));
-            let start = fi * hop;
-            // One windowed, zero-padded transform per channel — two for a joint
-            // run, never three.
-            let spec = |sig: &[f32]| -> Vec<Complex<f32>> {
-                transforms.fetch_add(1, Ordering::Relaxed);
-                let slice = &sig[start..start + fft_size];
-                let mut buf: Vec<Complex<f32>> = slice.iter()
-                    .zip(window.iter())
-                    .map(|(s, w)| Complex { re: s * w, im: 0.0 })
-                    .chain(std::iter::repeat_n(
-                        Complex { re: 0.0, im: 0.0 }, padded_size - fft_size))
-                    .collect();
-                fft.process(&mut buf);
-                buf
-            };
+    enum PreBarPlan {
+        Cqt(CqtBar),
+        SubBin(f32),
+        Weighted {
+            b_start: usize,
+            weights: Vec<f32>,
+            weight: f32,
+        },
+    }
 
-            let a = spec(signal);
-            // The mix is the mean of the *complex bins*, taken before the
-            // magnitude and therefore before the bar mapping — the same
-            // boundary the superlet route combines at, for the same reason.
-            // Averaging the finished bar magnitudes instead would read two
-            // anti-phase channels as loud when their sum is silence.
-            let (mix_norms, left_norms, right_norms) = match right {
-                None => (
-                    a[..half].iter().map(|c| c.norm()).collect::<Vec<f32>>(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                Some(r) => {
-                    let b = spec(r);
-                    if mutant {
-                        // The violation the contract forbids: a third transform,
-                        // of the mean signal, thrown away. Only a test asks for
-                        // it, and it exists so the check can be shown to fail.
-                        transforms.fetch_add(1, Ordering::Relaxed);
-                        let mut m: Vec<Complex<f32>> = signal[start..start + fft_size]
-                            .iter()
-                            .zip(&r[start..start + fft_size])
-                            .zip(window.iter())
-                            .map(|((x, y), w)| Complex { re: 0.5 * (x + y) * w, im: 0.0 })
-                            .chain(std::iter::repeat_n(
-                                Complex { re: 0.0, im: 0.0 }, padded_size - fft_size))
-                            .collect();
-                        fft.process(&mut m);
-                    }
-                    let mix: Vec<f32> = a[..half].iter().zip(b[..half].iter())
-                        .map(|(x, y)| {
-                            let re = 0.5 * (x.re + y.re);
-                            let im = 0.5 * (x.im + y.im);
-                            (re * re + im * im).sqrt()
+    let fscale = aslt_cfg.scale;
+    let bar_plans: Vec<PreBarPlan> = (0..n_bars)
+        .map(|bar| {
+            if *bar_mapping == BarMappingMode::Cqt {
+                let tc  = (bar as f32 + 0.5) / n_bars as f32;
+                let f_c = fscale.freq_at(tc, min_freq, max_freq);
+                let bc  = (f_c * padded_size as f32 / sample_rate as f32).clamp(1.0, half as f32 - 1.0);
+                PreBarPlan::Cqt(cqt_bar_plan(bc, cqt_q_pp, half))
+            } else {
+                let t0 = bar as f32 / n_bars as f32;
+                let t1 = (bar + 1) as f32 / n_bars as f32;
+                let freq_lo = fscale.freq_at(t0, min_freq, max_freq);
+                let freq_hi = fscale.freq_at(t1, min_freq, max_freq);
+                let fbin_lo = (freq_lo * padded_size as f32 / sample_rate as f32).max(1.0);
+                let fbin_hi = (freq_hi * padded_size as f32 / sample_rate as f32)
+                    .max(fbin_lo + 0.001).min(half as f32 - 0.001);
+                if fbin_hi - fbin_lo <= 1.0 {
+                    PreBarPlan::SubBin((fbin_lo + fbin_hi) * 0.5)
+                } else {
+                    let b_start = fbin_lo.floor() as usize;
+                    let b_end   = (fbin_hi.ceil() as usize).min(half - 1);
+                    let bc      = (fbin_lo + fbin_hi) * 0.5;
+                    let sigma   = ((fbin_hi - fbin_lo) * 0.5).max(0.5);
+                    let mut weight = 0.0_f32;
+                    let weights: Vec<f32> = (b_start..=b_end)
+                        .map(|b| {
+                            let w = match bar_mapping {
+                                BarMappingMode::FlatOverlap => {
+                                    (fbin_hi.min(b as f32 + 1.0) - fbin_lo.max(b as f32)).max(0.0)
+                                }
+                                BarMappingMode::Gaussian
+                                | BarMappingMode::Cqt
+                                | BarMappingMode::Superlet
+                                | BarMappingMode::TrueCqt(_) => {
+                                    let center_b = b as f32 + 0.5;
+                                    (-(center_b - bc).powi(2) / (2.0 * sigma * sigma)).exp()
+                                }
+                            };
+                            weight += w;
+                            w
                         })
                         .collect();
-                    (
-                        mix,
-                        a[..half].iter().map(|c| c.norm()).collect(),
-                        b[..half].iter().map(|c| c.norm()).collect(),
-                    )
+                    PreBarPlan::Weighted { b_start, weights, weight }
                 }
-            };
-
-            // The same mapping for all three: they share a frequency axis and a
-            // dB scale, and Diff subtracts two of them.
-            let to_bars = |norms: &[f32]| -> Vec<f32> {
-                (0..n_bars)
-                .map(|bar| {
-                    let fscale = aslt_cfg.scale;
-                    let mag = if *bar_mapping == BarMappingMode::Cqt {
-                        let tc  = (bar as f32 + 0.5) / n_bars as f32;
-                        let f_c = fscale.freq_at(tc, min_freq, max_freq);
-                        let bc  = (f_c * padded_size as f32 / sample_rate as f32).clamp(1.0, half as f32 - 1.0);
-                        cqt_kernel(norms, bc, cqt_q_pp, half)
-                    } else {
-                        let t0 = bar as f32 / n_bars as f32;
-                        let t1 = (bar + 1) as f32 / n_bars as f32;
-                        let freq_lo = fscale.freq_at(t0, min_freq, max_freq);
-                        let freq_hi = fscale.freq_at(t1, min_freq, max_freq);
-                        let fbin_lo = (freq_lo * padded_size as f32 / sample_rate as f32).max(1.0);
-                        let fbin_hi = (freq_hi * padded_size as f32 / sample_rate as f32)
-                            .max(fbin_lo + 0.001).min(half as f32 - 0.001);
-                        if fbin_hi - fbin_lo <= 1.0 {
-                            let center = (fbin_lo + fbin_hi) * 0.5;
-                            interp_sub_bin(norms, center, interp_mode)
-                        } else {
-                            let b_start = fbin_lo.floor() as usize;
-                            let b_end   = (fbin_hi.ceil() as usize).min(half - 1);
-                            let bc      = (fbin_lo + fbin_hi) * 0.5;
-                            let sigma   = ((fbin_hi - fbin_lo) * 0.5).max(0.5);
-                            let mut wsum = 0.0_f32;
-                            let mut weight = 0.0_f32;
-                            for (b_idx, &norm_b) in norms[b_start..=b_end].iter().enumerate() {
-                                let b = b_start + b_idx;
-                                let w = match bar_mapping {
-                                    BarMappingMode::FlatOverlap => {
-                                        (fbin_hi.min(b as f32 + 1.0) - fbin_lo.max(b as f32)).max(0.0)
-                                    }
-                                    BarMappingMode::Gaussian
-                                    | BarMappingMode::Cqt
-                                    | BarMappingMode::Superlet
-                                    | BarMappingMode::TrueCqt(_) => {
-                                        let center_b = b as f32 + 0.5;
-                                        (-(center_b - bc).powi(2) / (2.0 * sigma * sigma)).exp()
-                                    }
-                                };
-                                wsum += norm_b * w; weight += w;
-                            }
-                            if weight > 0.0 { wsum / weight } else { 0.0 }
-                        }
-                    };
-                    let db = 20.0 * (mag / scale).log10().max(-80.0);
-                    ((db + 80.0) / 80.0).clamp(0.0, 1.0)
-                })
-                .collect()
-            };
-
-            let bars = to_bars(&mix_norms);
-            let l = if left_norms.is_empty() { Vec::new() } else { to_bars(&left_norms) };
-            let r = if right_norms.is_empty() { Vec::new() } else { to_bars(&right_norms) };
-
-            let c = done.fetch_add(1, Ordering::Relaxed) + 1;
-            store_progress_max(progress, base + (c * span / nf).min(span));
-            (bars, l, r)
+            }
         })
-        .collect());
+        .collect();
+    let norm_limit = bar_plans
+        .iter()
+        .map(|plan| match plan {
+            PreBarPlan::Cqt(p) => {
+                if p.weight > 0.0 {
+                    p.b_lo + p.w.len()
+                } else {
+                    p.fallback + 1
+                }
+            }
+            PreBarPlan::SubBin(center) => {
+                if half == 0 {
+                    0
+                } else {
+                    let b1 = (center.floor().max(0.0) as usize).min(half - 1);
+                    b1 + 4
+                }
+            }
+            PreBarPlan::Weighted { b_start, weights, .. } => *b_start + weights.len(),
+        })
+        .max()
+        .unwrap_or(0)
+        .min(half);
+    let fft_scratch_len = fft.get_inplace_scratch_len();
+
+    use rayon::prelude::*;
+    // On the analysis pool, like the superlet transform: the user's thread
+    // budget is for pre-processing, not for one method of it. Quantise each
+    // frame directly into pre-sized u16 planes inside the worker so no
+    // whole-track `Vec<Vec<f32>>` intermediate exists on the FFT route either.
+    let mut mix_codes = vec![0u16; num_frames * n_bars];
+    let mut left_codes = if joint { vec![0u16; num_frames * n_bars] } else { Vec::new() };
+    let mut right_codes = if joint { vec![0u16; num_frames * n_bars] } else { Vec::new() };
+    type FftWorkerState = (
+        Vec<Complex<f32>>,
+        Vec<Complex<f32>>,
+        Vec<Complex<f32>>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<f32>,
+    );
+    let init_state = || -> FftWorkerState {
+        (
+            vec![Complex { re: 0.0f32, im: 0.0 }; padded_size],
+            vec![Complex { re: 0.0f32, im: 0.0 }; if right.is_some() { padded_size } else { 0 }],
+            vec![Complex { re: 0.0f32, im: 0.0 }; fft_scratch_len],
+            vec![0.0f32; half],
+            vec![0.0f32; if right.is_some() { half } else { 0 }],
+            vec![0.0f32; if right.is_some() { half } else { 0 }],
+        )
+    };
+    let process_frame = |(buf_a, buf_b, fft_scratch, mix_norms, left_norms, right_norms): &mut FftWorkerState,
+                         fi: usize,
+                         m_out: &mut [u16],
+                         lr_out: Option<(&mut [u16], &mut [u16])>| {
+        #[cfg(test)]
+        cancel_seam::reached(cancel_seam::Phase::FftProducer, cancel_seam::run_id(abort));
+        if abort.load(Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(test)]
+        cancel_seam::reached(cancel_seam::Phase::FftProducerWork, cancel_seam::run_id(abort));
+        let start = fi * hop;
+        let spec_into = |sig: &[f32], buf: &mut [Complex<f32>], scratch: &mut [Complex<f32>]| {
+            transforms.fetch_add(1, Ordering::Relaxed);
+            let slice = &sig[start..start + fft_size];
+            for (dst, (&s, &w)) in buf[..fft_size].iter_mut().zip(slice.iter().zip(window.iter())) {
+                *dst = Complex { re: s * w, im: 0.0 };
+            }
+            buf[fft_size..].fill(Complex { re: 0.0, im: 0.0 });
+            fft.process_with_scratch(buf, scratch);
+        };
+
+        spec_into(signal, buf_a, fft_scratch);
+        match right {
+            None => {
+                for (dst, c) in mix_norms[..norm_limit].iter_mut().zip(&buf_a[..norm_limit]) {
+                    *dst = c.norm();
+                }
+            }
+            Some(r) => {
+                spec_into(r, buf_b, fft_scratch);
+                if mutant {
+                    transforms.fetch_add(1, Ordering::Relaxed);
+                    let mut m: Vec<Complex<f32>> = signal[start..start + fft_size]
+                        .iter()
+                        .zip(&r[start..start + fft_size])
+                        .zip(window.iter())
+                        .map(|((x, y), w)| Complex { re: 0.5 * (x + y) * w, im: 0.0 })
+                        .chain(std::iter::repeat_n(
+                            Complex { re: 0.0, im: 0.0 },
+                            padded_size - fft_size,
+                        ))
+                        .collect();
+                    fft.process(&mut m);
+                }
+                for (((m_dst, l_dst), r_dst), (x, y)) in mix_norms[..norm_limit]
+                    .iter_mut()
+                    .zip(left_norms[..norm_limit].iter_mut())
+                    .zip(right_norms[..norm_limit].iter_mut())
+                    .zip(buf_a[..norm_limit].iter().zip(&buf_b[..norm_limit]))
+                {
+                    let re = 0.5 * (x.re + y.re);
+                    let im = 0.5 * (x.im + y.im);
+                    *m_dst = (re * re + im * im).sqrt();
+                    *l_dst = x.norm();
+                    *r_dst = y.norm();
+                }
+            }
+        }
+
+        let to_bar_codes = |norms: &[f32], dst: &mut [u16]| {
+            for (slot, plan) in dst.iter_mut().zip(bar_plans.iter()) {
+                let mag = match plan {
+                    PreBarPlan::Cqt(p) => {
+                        if p.weight > 0.0 {
+                            let mut wsum = 0.0f32;
+                            for (&norm_b, &w) in norms[p.b_lo..p.b_lo + p.w.len()].iter().zip(&p.w) {
+                                wsum += norm_b * w;
+                            }
+                            (wsum / p.weight).max(0.0)
+                        } else {
+                            norms[p.fallback]
+                        }
+                    }
+                    PreBarPlan::SubBin(center) => interp_sub_bin(norms, *center, interp_mode),
+                    PreBarPlan::Weighted { b_start, weights, weight } => {
+                        let mut wsum = 0.0_f32;
+                        for (&norm_b, &w) in norms[*b_start..*b_start + weights.len()].iter().zip(weights) {
+                            wsum += norm_b * w;
+                        }
+                        if *weight > 0.0 { wsum / *weight } else { 0.0 }
+                    }
+                };
+                let db = 20.0 * (mag / scale).log10().max(-80.0);
+                let val = ((db + 80.0) / 80.0).clamp(0.0, 1.0);
+                *slot = cache::quantise(val, cache::V4_MAX_CODE);
+            }
+        };
+
+        to_bar_codes(mix_norms, m_out);
+        if let Some((l_out, r_out)) = lr_out {
+            to_bar_codes(left_norms, l_out);
+            to_bar_codes(right_norms, r_out);
+        }
+
+        let c = done.fetch_add(1, Ordering::Relaxed) + 1;
+        store_progress_max(progress, base + (c * span / nf).min(span));
+    };
+
+    if n_bars > 0 {
+        gpu_calib::install(|| {
+            if joint {
+                mix_codes
+                    .par_chunks_exact_mut(n_bars)
+                    .zip(
+                        left_codes
+                            .par_chunks_exact_mut(n_bars)
+                            .zip(right_codes.par_chunks_exact_mut(n_bars)),
+                    )
+                    .enumerate()
+                    .for_each_init(init_state, |st, (fi, (m_out, (l_out, r_out)))| {
+                        process_frame(st, fi, m_out, Some((l_out, r_out)));
+                    });
+            } else {
+                mix_codes
+                    .par_chunks_exact_mut(n_bars)
+                    .enumerate()
+                    .for_each_init(init_state, |st, (fi, m_out)| {
+                        process_frame(st, fi, m_out, None);
+                    });
+            }
+        });
+    }
 
     // The FFT path is fast enough that Abort rarely gets a chance to fire, but
     // it must still honour it rather than write a cache the user cancelled.
     if abort.load(Ordering::Relaxed) { return Err(PassFailed::Aborted); }
     store_progress_max(progress, base + span);
 
-    let mut out = Passes {
-        mix: Vec::with_capacity(num_frames),
+    Ok(Passes {
+        mix: Vec::new(),
         left: Vec::new(),
         right: Vec::new(),
-        codes: None,
+        codes: Some((
+            cache::PreFrames::from_v4_codes(mix_codes, num_frames, n_bars),
+            joint.then(|| cache::PreFrames::from_v4_codes(left_codes, num_frames, n_bars)),
+            joint.then(|| cache::PreFrames::from_v4_codes(right_codes, num_frames, n_bars)),
+        )),
         // Observed, not computed from the frame count: a third transform added
         // by mistake would still satisfy `num_frames * channels`, which is
         // exactly the sort of arithmetic that agrees with the bug.
@@ -5760,19 +5988,7 @@ fn preprocess_file_mode(
             frame_transforms: transforms.load(Ordering::Relaxed) as u64,
             ..Default::default()
         },
-    };
-    if joint {
-        out.left.reserve(num_frames);
-        out.right.reserve(num_frames);
-    }
-    for (m, l, r) in frames_all {
-        out.mix.push(m);
-        if joint {
-            out.left.push(l);
-            out.right.push(r);
-        }
-    }
-    Ok(out)
+    })
     };
 
     // ── Phase 3: one analysis, then the files it produces ────────────────
@@ -6089,12 +6305,27 @@ fn level_gain_db(lufs: f32) -> f32 {
     (LEVEL_TARGET_LUFS - lufs).clamp(-6.0, 20.0)
 }
 
-/// A whole song's integrated loudness for "Normalized level": the measure the
-/// analysis reports (K-weighted mono, 400 ms blocks, gated at −70 LUFS), read
-/// in its own pass because a song whose analysis is cached never runs that
-/// one. A song still downloading is read as it arrives. `None` if it cannot
-/// be read, is silent, or `stop` is set.
-fn measure_lufs(path: &Path, dsd_rate: u32, stop: &AtomicBool) -> Option<f32> {
+const LUFS_CACHE_CAP: usize = 256;
+type LufsKey = (store::SourceSnapshot, u32);
+type LufsWaiter = Arc<(Mutex<Option<Option<Option<f32>>>>, std::sync::Condvar)>;
+
+struct LufsRegistry {
+    done: std::collections::VecDeque<(LufsKey, Option<f32>)>,
+    inflight: Vec<(LufsKey, LufsWaiter)>,
+}
+
+static LUFS_REGISTRY: std::sync::OnceLock<Mutex<LufsRegistry>> = std::sync::OnceLock::new();
+
+fn lufs_registry() -> &'static Mutex<LufsRegistry> {
+    LUFS_REGISTRY.get_or_init(|| {
+        Mutex::new(LufsRegistry {
+            done: std::collections::VecDeque::with_capacity(LUFS_CACHE_CAP),
+            inflight: Vec::new(),
+        })
+    })
+}
+
+fn measure_lufs_uncached(path: &Path, dsd_rate: u32, stop: &AtomicBool) -> Option<f32> {
     let (sr, ch, mut samples): (u32, usize, Box<dyn Iterator<Item = f32>>) = if crate::dsd::is_dsd_path(path) {
         let src = crate::dsd::decimate::open_pcm_source_file(std::fs::File::open(path).ok()?, dsd_rate).ok()?;
         (src.out_rate(), src.channels().max(1), Box::new(src))
@@ -6122,6 +6353,480 @@ fn measure_lufs(path: &Path, dsd_rate: u32, stop: &AtomicBool) -> Option<f32> {
     let gated: Vec<f64> = blocks.into_iter().filter(|&b| b > gate).collect();
     if gated.is_empty() { return None; }
     Some((-0.691 + 10.0 * (gated.iter().sum::<f64>() / gated.len() as f64).log10()) as f32)
+}
+
+/// A whole song's integrated loudness for "Normalized level": the measure the
+/// analysis reports (K-weighted mono, 400 ms blocks, gated at −70 LUFS), read
+/// in its own pass because a song whose analysis is cached never runs that
+/// one. A song still downloading is read as it arrives. `None` if it cannot
+/// be read, is silent, or `stop` is set.
+///
+/// Completed unchanging local files are memoized in a bounded in-memory LRU
+/// keyed by `(SourceSnapshot, dsd_rate)` with in-flight deduplication, avoiding
+/// repeated full-track decodes on cached/repeated opens while invalidating
+/// automatically if the file changes on disk.
+fn measure_lufs(path: &Path, dsd_rate: u32, stop: &AtomicBool) -> Option<f32> {
+    #[cfg(test)]
+    if cache::v163r2_piece5_legacy() {
+        return measure_lufs_uncached(path, dsd_rate, stop);
+    }
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let eff_rate = if crate::dsd::is_dsd_path(path) { dsd_rate } else { 0 };
+    let Ok(snap_before) = store::SourceSnapshot::of_path(path) else {
+        return measure_lufs_uncached(path, dsd_rate, stop);
+    };
+    let key: LufsKey = (snap_before.clone(), eff_rate);
+
+    let waiter_or_leader = {
+        let mut reg = lufs_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = reg.done.iter().position(|(k, _)| *k == key) {
+            let entry = reg.done.remove(pos).unwrap();
+            let ans = entry.1;
+            reg.done.push_back(entry);
+            return ans;
+        }
+        if let Some((_, w)) = reg.inflight.iter().find(|(k, _)| *k == key) {
+            Err(Arc::clone(w))
+        } else {
+            let w: LufsWaiter = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+            reg.inflight.push((key.clone(), Arc::clone(&w)));
+            Ok(w)
+        }
+    };
+
+    let leader_waiter = match waiter_or_leader {
+        Err(waiter) => {
+            let (ref lock, ref cvar) = *waiter;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if let Some(outcome) = *guard {
+                    match outcome {
+                        Some(cached_val) => return cached_val,
+                        None => break, // leader aborted or file changed mid-flight; compute independently
+                    }
+                }
+                let (g, _) = cvar
+                    .wait_timeout(guard, std::time::Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
+            return measure_lufs_uncached(path, dsd_rate, stop);
+        }
+        Ok(w) => w,
+    };
+
+    struct LeaderCleanup {
+        key: Option<LufsKey>,
+        waiter: LufsWaiter,
+    }
+    impl Drop for LeaderCleanup {
+        fn drop(&mut self) {
+            if let Some(k) = self.key.take() {
+                let mut reg = lufs_registry().lock().unwrap_or_else(|e| e.into_inner());
+                reg.inflight.retain(|(ek, _)| *ek != k);
+                drop(reg);
+                let (ref lock, ref cvar) = *self.waiter;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+                cvar.notify_all();
+            }
+        }
+    }
+    let mut guard = LeaderCleanup {
+        key: Some(key.clone()),
+        waiter: Arc::clone(&leader_waiter),
+    };
+
+    let val = measure_lufs_uncached(path, dsd_rate, stop);
+    let cancelled = stop.load(Ordering::Relaxed);
+    let unchanged = !cancelled
+        && store::SourceSnapshot::of_path(path).is_ok_and(|after| after == snap_before);
+
+    let k = guard.key.take().unwrap();
+    let mut reg = lufs_registry().lock().unwrap_or_else(|e| e.into_inner());
+    reg.inflight.retain(|(ek, _)| *ek != k);
+    let published_outcome = if unchanged {
+        if let Some(pos) = reg.done.iter().position(|(ek, _)| *ek == k) {
+            reg.done.remove(pos);
+        } else if reg.done.len() >= LUFS_CACHE_CAP {
+            reg.done.pop_front();
+        }
+        reg.done.push_back((k, val));
+        Some(val)
+    } else {
+        None
+    };
+    drop(reg);
+
+    let (lock, cvar) = &*leader_waiter;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(published_outcome);
+    cvar.notify_all();
+    val
+}
+
+#[cfg(test)]
+mod v163r2_piece5_tests {
+    use super::*;
+
+    /// Verbatim 3a03dc0 `measure_lufs`.
+    fn old_3a03dc0_measure_lufs(path: &Path, dsd_rate: u32, stop: &AtomicBool) -> Option<f32> {
+        let (sr, ch, mut samples): (u32, usize, Box<dyn Iterator<Item = f32>>) = if crate::dsd::is_dsd_path(path) {
+            let src = crate::dsd::decimate::open_pcm_source_file(std::fs::File::open(path).ok()?, dsd_rate).ok()?;
+            (src.out_rate(), src.channels().max(1), Box::new(src))
+        } else {
+            let dec = rodio::Decoder::new(std::io::BufReader::new(crate::youtube::stream::open(path).ok()?)).ok()?;
+            (dec.sample_rate(), (dec.channels() as usize).max(1), Box::new(dec.map(|s| s as f32 / 32_768.0)))
+        };
+        let mut kw = KWeightFilter::new(sr);
+        let block = ((sr as f64 * 0.4) as usize).max(1);
+        let (mut sq, mut n, mut frames) = (0.0f64, 0usize, 0usize);
+        let mut blocks = Vec::new();
+        loop {
+            let (mut sum, mut got) = (0.0f32, 0usize);
+            for s in samples.by_ref().take(ch) { sum += s; got += 1; }
+            if got == 0 { break; }
+            let k = kw.process(sum / got as f32);
+            sq += (k * k) as f64;
+            n += 1;
+            if n == block { blocks.push(sq / n as f64); sq = 0.0; n = 0; }
+            frames += 1;
+            if frames % 65_536 == 0 && stop.load(Ordering::Relaxed) { return None; }
+        }
+        if n > 0 { blocks.push(sq / n as f64); }
+        let gate = 10f64.powf((-70.0 + 0.691) / 10.0);
+        let gated: Vec<f64> = blocks.into_iter().filter(|&b| b > gate).collect();
+        if gated.is_empty() { return None; }
+        Some((-0.691 + 10.0 * (gated.iter().sum::<f64>() / gated.len() as f64).log10()) as f32)
+    }
+
+    #[test]
+    fn v163r2_piece5_lufs_cache_parity_and_invalidation() {
+        cache::set_v163r2_piece5_legacy(false);
+        let tmp = std::env::temp_dir().join(format!("moosik_v163r2_p5_lufs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let write_wav = |path: &Path, sr: u32, amp: f32, n: usize| {
+            let mut data = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let s = amp * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin();
+                data.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32_767.0) as i16).to_le_bytes());
+            }
+            let mut out = Vec::with_capacity(44 + data.len());
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+            out.extend_from_slice(b"WAVEfmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&sr.to_le_bytes());
+            out.extend_from_slice(&(sr * 2).to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+            std::fs::write(path, out).unwrap();
+        };
+
+        let wav = tmp.join("tone.wav");
+        write_wav(&wav, 48_000, 0.5, 48_000 * 3);
+        let go = AtomicBool::new(false);
+
+        // 1. Cold & warm calls match verbatim 3a03dc0 bit-for-bit, and cancelled run never poisons cache:
+        let stop_true = AtomicBool::new(true);
+        assert_eq!(measure_lufs(&wav, 88_200, &stop_true), None);
+
+        let ref_val = old_3a03dc0_measure_lufs(&wav, 88_200, &go).unwrap();
+        let cold_val = measure_lufs(&wav, 88_200, &go).unwrap();
+        let warm_val = measure_lufs(&wav, 88_200, &go).unwrap();
+        assert_eq!(cold_val.to_bits(), ref_val.to_bits());
+        assert_eq!(warm_val.to_bits(), ref_val.to_bits());
+
+        // 2. Modifying the file on disk invalidates `SourceSnapshot` automatically:
+        write_wav(&wav, 48_000, 0.125, 48_000 * 3 + 100);
+        let ref_val2 = old_3a03dc0_measure_lufs(&wav, 88_200, &go).unwrap();
+        let new_val2 = measure_lufs(&wav, 88_200, &go).unwrap();
+        assert_ne!(ref_val2.to_bits(), ref_val.to_bits());
+        assert_eq!(new_val2.to_bits(), ref_val2.to_bits());
+
+        // 3. Concurrent callers coalesce onto a single computation and receive bit-identical LUFS:
+        let wav_conc = tmp.join("conc.wav");
+        write_wav(&wav_conc, 48_000, 0.35, 48_000 * 4);
+        let expected_conc = old_3a03dc0_measure_lufs(&wav_conc, 88_200, &go).unwrap();
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let p = wav_conc.clone();
+                let g = &go;
+                handles.push(s.spawn(move || measure_lufs(&p, 88_200, g).unwrap()));
+            }
+            for h in handles {
+                assert_eq!(h.join().unwrap().to_bits(), expected_conc.to_bits());
+            }
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "Piece 5 F2 cached open + V4 codec + LUFS same-executable alternating Old/New benchmark"]
+    fn v163r2_piece5_f2_ab_bench() {
+        use std::hint::black_box;
+
+        struct ResetLegacy;
+        impl Drop for ResetLegacy {
+            fn drop(&mut self) {
+                cache::set_v163r2_piece5_legacy(false);
+            }
+        }
+        let _guard = ResetLegacy;
+
+        let song48 = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Vocaloid\01_02_退廃的人生讃歌.flac");
+        let song192 = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Classical\06. 12 Études, Op. 10_ No. 6 in E-Flat Minor _Lament_.flac");
+        let u16_ref = Path::new(r"C:\Users\PC\Programming\moosik-v160-home\notes-162-analysis\refs_r8t_N\G_mix.u16");
+        assert!(song48.is_file(), "missing song48");
+        assert!(song192.is_file(), "missing song192");
+        assert!(u16_ref.is_file(), "missing G_mix.u16");
+
+        let tmp = std::env::temp_dir().join(format!("moosik_v163r2_p5_f2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache_dir = tmp.join("spec_cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let raw_u16 = std::fs::read(u16_ref).unwrap();
+        let codes48: Vec<u16> = raw_u16.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        drop(raw_u16);
+        let nf48 = codes48.len() / 1024;
+        let frames48 = cache::PreFrames::from_v4_codes(codes48, nf48, 1024);
+
+        let aslt_cfg = aslt::AsltPreset::Standard.config();
+        let mut win_seed = SpectrumWindow::new_fresh_profile();
+        win_seed.analyzer.cache_dir_override = Some(cache_dir.clone());
+        win_seed.bar_mapping = BarMappingMode::Superlet;
+        win_seed.analyzer.bar_mapping = BarMappingMode::Superlet;
+        win_seed.analyzer.aslt_cfg = aslt_cfg.clone();
+        win_seed.analyzer.sample_rate = 48_000;
+        let settings48 = win_seed.analyzer.effective_settings(song48);
+        seed_generation(&cache_dir, &settings48, 48_000, &frames48, None);
+
+        win_seed.analyzer.sample_rate = 192_000;
+        let settings192 = win_seed.analyzer.effective_settings(song192);
+        // Use a realistic 38,322 x 1024 Superlet-180fps / 60fps plane for 192k F2 open:
+        seed_generation(&cache_dir, &settings192, 192_000, &frames48, None);
+
+        let store = Arc::new(store::Store::open(&identity::store_dir(&cache_dir)).unwrap());
+        let rec48 = settings48.record(48_000);
+        let rec192 = settings192.record(192_000);
+
+        // Warm OS page cache by streaming into sink (no full-file Vec) & prime LUFS cache for New:
+        let _ = std::io::copy(&mut std::fs::File::open(song48).unwrap(), &mut std::io::sink());
+        let _ = std::io::copy(&mut std::fs::File::open(song192).unwrap(), &mut std::io::sink());
+        let go = AtomicBool::new(false);
+        cache::set_v163r2_piece5_legacy(false);
+        let lufs48_expect = measure_lufs(song48, 88_200, &go).unwrap();
+        let lufs192_expect = measure_lufs(song192, 88_200, &go).unwrap();
+
+        let mut enc_old = Vec::new();
+        let mut enc_new = Vec::new();
+        let mut f2_open48_old = Vec::new();
+        let mut f2_open48_new = Vec::new();
+        let mut f2_open192_old = Vec::new();
+        let mut f2_open192_new = Vec::new();
+        let mut lufs48_old = Vec::new();
+        let mut lufs48_new = Vec::new();
+        let mut lufs192_old = Vec::new();
+        let mut lufs192_new = Vec::new();
+
+        let f2_open = |settings: &AnalysisSettings, record: &str| -> cache::PreFrames {
+            let snap = store::SourceSnapshot::of_path(&settings.track).unwrap();
+            let desc = store::Descriptor { record: record.to_string(), source: snap };
+            let (pf, _inst, _pay) = lookup_generation(&store, &settings.stem(), &desc, 1024).unwrap();
+            pf
+        };
+
+        for pair in 0..5 {
+            let order = if pair % 2 == 0 { "old->new" } else { "new->old" };
+
+            // 1. V4 `to_v4_with` encode (38,896 x 1024):
+            let (eo, en) = if pair % 2 == 0 {
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let bo = black_box(frames48.to_v4_with(rec48.as_bytes()));
+                let eo = t0.elapsed().as_secs_f64() * 1e3;
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let bn = black_box(frames48.to_v4_with(rec48.as_bytes()));
+                let en = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(bo, bn);
+                (eo, en)
+            } else {
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let bn = black_box(frames48.to_v4_with(rec48.as_bytes()));
+                let en = t1.elapsed().as_secs_f64() * 1e3;
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let bo = black_box(frames48.to_v4_with(rec48.as_bytes()));
+                let eo = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(bo, bn);
+                (eo, en)
+            };
+            enc_old.push(eo);
+            enc_new.push(en);
+
+            // 2. End-to-end F2 `lookup_generation` (SourceSnapshot + Store::lookup_with SHA-256 + decode_v4) on 48k:
+            let (o48, n48) = if pair % 2 == 0 {
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let pfo = black_box(f2_open(&settings48, &rec48));
+                let do_ = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(pfo.len(), nf48);
+                drop(pfo);
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let pfn = black_box(f2_open(&settings48, &rec48));
+                let dn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(pfn, frames48);
+                drop(pfn);
+                (do_, dn)
+            } else {
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let pfn = black_box(f2_open(&settings48, &rec48));
+                let dn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(pfn, frames48);
+                drop(pfn);
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let pfo = black_box(f2_open(&settings48, &rec48));
+                let do_ = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(pfo.len(), nf48);
+                drop(pfo);
+                (do_, dn)
+            };
+            f2_open48_old.push(o48);
+            f2_open48_new.push(n48);
+
+            // 3. End-to-end F2 `lookup_generation` on 192k (113.9 MiB FLAC SourceSnapshot + Store + decode_v4):
+            let (o192, n192) = if pair % 2 == 0 {
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let pfo = black_box(f2_open(&settings192, &rec192));
+                let do_ = t0.elapsed().as_secs_f64() * 1e3;
+                drop(pfo);
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let pfn = black_box(f2_open(&settings192, &rec192));
+                let dn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(pfn, frames48);
+                drop(pfn);
+                (do_, dn)
+            } else {
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let pfn = black_box(f2_open(&settings192, &rec192));
+                let dn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(pfn, frames48);
+                drop(pfn);
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let pfo = black_box(f2_open(&settings192, &rec192));
+                let do_ = t0.elapsed().as_secs_f64() * 1e3;
+                drop(pfo);
+                (do_, dn)
+            };
+            f2_open192_old.push(o192);
+            f2_open192_new.push(n192);
+
+            // 4. F2 `tick_level` (`measure_lufs`) on 48k & 192k:
+            let (lo48, ln48) = if pair % 2 == 0 {
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let vo = measure_lufs(song48, 88_200, &go).unwrap();
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let vn = measure_lufs(song48, 88_200, &go).unwrap();
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(vo.to_bits(), lufs48_expect.to_bits());
+                assert_eq!(vn.to_bits(), lufs48_expect.to_bits());
+                (mo, mn)
+            } else {
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let vn = measure_lufs(song48, 88_200, &go).unwrap();
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let vo = measure_lufs(song48, 88_200, &go).unwrap();
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(vo.to_bits(), lufs48_expect.to_bits());
+                assert_eq!(vn.to_bits(), lufs48_expect.to_bits());
+                (mo, mn)
+            };
+            lufs48_old.push(lo48);
+            lufs48_new.push(ln48);
+
+            let (lo192, ln192) = if pair % 2 == 0 {
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let vo = measure_lufs(song192, 88_200, &go).unwrap();
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let vn = measure_lufs(song192, 88_200, &go).unwrap();
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(vo.to_bits(), lufs192_expect.to_bits());
+                assert_eq!(vn.to_bits(), lufs192_expect.to_bits());
+                (mo, mn)
+            } else {
+                cache::set_v163r2_piece5_legacy(false);
+                let t1 = Instant::now();
+                let vn = measure_lufs(song192, 88_200, &go).unwrap();
+                let mn = t1.elapsed().as_secs_f64() * 1e3;
+                cache::set_v163r2_piece5_legacy(true);
+                let t0 = Instant::now();
+                let vo = measure_lufs(song192, 88_200, &go).unwrap();
+                let mo = t0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(vo.to_bits(), lufs192_expect.to_bits());
+                assert_eq!(vn.to_bits(), lufs192_expect.to_bits());
+                (mo, mn)
+            };
+            lufs192_old.push(lo192);
+            lufs192_new.push(ln192);
+
+            println!(
+                "PIECE5_PAIR [pair#{} {order}]: v4_enc {eo:6.2}->{en:6.2}ms | f2_open48 {o48:6.2}->{n48:6.2}ms | f2_open192 {o192:6.2}->{n192:6.2}ms | lufs48 {lo48:6.2}->{ln48:6.2}ms | lufs192 {lo192:7.2}->{ln192:6.2}ms | diffs=0",
+                pair + 1
+            );
+        }
+
+        let summarize = |name: &str, o: &mut [f64], n: &mut [f64]| {
+            o.sort_by(f64::total_cmp);
+            n.sort_by(f64::total_cmp);
+            let (om, ow) = (o[o.len() / 2], *o.last().unwrap());
+            let (nm, nw) = (n[n.len() / 2], *n.last().unwrap());
+            println!(
+                "PIECE5_SUMMARY [{name:<22}]: med={om:7.2} worst={ow:7.2} -> med={nm:7.2} worst={nw:7.2} ms ({:.2}x, {:+.2} ms)",
+                om / nm.max(1e-6),
+                nm - om,
+            );
+        };
+        summarize("v4_to_v4_with_38896x1024", &mut enc_old, &mut enc_new);
+        summarize("f2_lookup_gen_48k", &mut f2_open48_old, &mut f2_open48_new);
+        summarize("f2_lookup_gen_192k", &mut f2_open192_old, &mut f2_open192_new);
+        summarize("f2_measure_lufs_48k", &mut lufs48_old, &mut lufs48_new);
+        summarize("f2_measure_lufs_192k", &mut lufs192_old, &mut lufs192_new);
+
+        drop(frames48);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 /// The EQ drawn onto the bars: each bar moves by the EQ's gain at its
@@ -7958,9 +8663,16 @@ pub struct SpectrumWindow {
     pub open: bool,
     /// The whole-track view, hosted in the plot area while selected.
     pub whole_track: wholetrack_ui::WholeTrackView,
+    /// 1.6.3 silly extras on the plot: the switches (from the shell), the
+    /// keys of those that showed (taken by the shell), and their state.
+    pub toys: toys::Toys,
+    pub toys_found: Vec<&'static str>,
+    toy_state: toys::ToyState,
     /// A seek the whole-track view asked for, for the player to carry out
     /// through its own seek path. See [`SpectrumWindow::take_seek_request`].
     pending_seek: Option<f64>,
+    /// A box the whole-track view asked to hear (1.6.3), taken once.
+    pending_audition: Option<crate::audition::Region>,
     pub mode: SpectrumMode,
     pub style: VizStyle,
     /// Which channel spectrum to draw. Held as what the user asked for, not as
@@ -8348,7 +9060,11 @@ impl SpectrumWindow {
         let mut w = Self {
             open: false,
             whole_track: wholetrack_ui::WholeTrackView::new(),
+            toys: toys::Toys::default(),
+            toys_found: Vec::new(),
+            toy_state: toys::ToyState::default(),
             pending_seek: None,
+            pending_audition: None,
             mode: SpectrumMode::PreProcess,
             style: VizStyle::Bars,
             channel_view: channels::ChannelView::Mix,
@@ -10181,6 +10897,15 @@ impl SpectrumWindow {
     }
 
     /// Create a new preset from current bands, return its PresetRef.
+    /// The EQs a blind test can choose between (1.6.3): none, the EQ as it
+    /// is now, and every global preset, as (name, bands, preamp).
+    pub fn eq_choices(&self) -> Vec<(String, Vec<EqBand>, f32)> {
+        let now = { let eq = self.eq_state.lock().unwrap(); (eq.bands.clone(), eq.preamp_db) };
+        let mut v = vec![("No EQ".to_string(), Vec::new(), 0.0), ("The EQ as it is now".to_string(), now.0, now.1)];
+        v.extend(self.preset_library.global.iter().map(|p| (p.name.clone(), p.bands.clone(), p.preamp_db)));
+        v
+    }
+
     /// A headphone correction into the EQ: its bands and preamp, switched
     /// on, and kept as a global preset under `name`.
     pub fn apply_correction(&mut self, name: String, preamp: f32, bands: Vec<EqBand>) {
@@ -11077,6 +11802,18 @@ impl SpectrumWindow {
         self.open && self.mode == SpectrumMode::PreProcess && self.whole_track.open
     }
 
+    /// Whether an open but non-playing Spectrum/Analyze view still has an
+    /// asynchronous completion or debounced action waiting for a tick.
+    pub fn has_pending_idle_work(&self) -> bool {
+        self.waveform_rx.is_some()
+            || self.level_rx.is_some()
+            || self.alt_scan_due.is_some()
+            || self.recalibrating.is_some()
+            || self.analyzer.sidecar_outstanding.is_some()
+            || (self.whole_track_shown() && self.whole_track.has_pending_work())
+            || (self.settings_save_at.is_some() && self.snapshot() != self.saved_settings)
+    }
+
     /// A seek the whole-track view asked for, in seconds, taken once. The
     /// player carries it out through its own seek path, as it does for the
     /// seek bar.
@@ -11084,13 +11821,22 @@ impl SpectrumWindow {
         self.pending_seek.take()
     }
 
+    /// A box the whole-track view asked to hear, taken once.
+    pub fn take_audition_request(&mut self) -> Option<crate::audition::Region> {
+        self.pending_audition.take()
+    }
+
     /// Draw the whole-track view in place of the plot, and do what it asks.
     fn whole_track_ui(&mut self, ui: &mut egui::Ui) {
         let pal = Palette::new(self.palette_kind, self.palette_accent);
         let analysing = self.analyzer.analysis_busy()
             .then(|| self.analyzer.analysis_progress.load(Ordering::Relaxed));
+        if self.whole_track.path != self.current_path {
+            self.whole_track.path = self.current_path.clone();
+        }
         match self.whole_track.ui(ui, &self.analyzer, &pal, analysing, self.show_debug) {
             Some(wholetrack_ui::Action::Seek(t)) => self.pending_seek = Some(t),
+            Some(wholetrack_ui::Action::Audition(r)) => self.pending_audition = Some(r),
             Some(wholetrack_ui::Action::AnalyseChannels) => {
                 if let Some(path) = self.current_path.clone() {
                     self.analyzer.pre_stereo_request = Some(path.clone());
@@ -13303,6 +14049,9 @@ The Mix is unaffected.                                  Analysing the track agai
             };
             let drew_diff = uses_diff_axes(ch_view, drew_channels);
 
+            // The extras need the bars after the plot is drawn: a copy, and
+            // only while one of them is switched on.
+            let toy_mags = (self.toys != toys::Toys::default()).then(|| mags.to_vec());
             match self.style {
                 _ if drew_channels => {}
                 VizStyle::Bars => {
@@ -13367,6 +14116,9 @@ The Mix is unaffected.                                  Analysing the track agai
                     // Use the snapshot captured in tick() — no lock or clone here
                     draw_phasescope(&painter, &self.phasescope_frames, plot_rect, self.correlation);
                 }
+            }
+            if let Some(m) = toy_mags {
+                self.draw_toys(&painter, plot_rect, &m, drew_channels);
             }
             // ── Analysis-status overlay ───────────────────────────
             // Shown only when the plot is genuinely dead. DSD is the
@@ -13500,6 +14252,7 @@ The Mix is unaffected.                                  Analysing the track agai
                 let curves = (draw_curve && !bands.is_empty()).then_some((&mut self.eq_gains, plain, at, preamp));
                 draw_eq_overlay(&painter, &bands, curves, plot_rect, lo, hi,
                     self.eq_hovered_node, self.eq_dragging_node, scale);
+                self.draw_smile(&painter, &bands, plot_rect, lo, hi, scale);
 
                 // Mouse hit-test: find nearest node within 14px
 
@@ -23288,5 +24041,1777 @@ mod joint_cost_bench {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod v163_preprocess_fft_bench {
+    use super::*;
+    use rayon::prelude::*;
+
+    fn v162_phase1b_chroma_flux(all_mono: &[f32], sample_rate: u32) -> (Vec<f32>, [f32; 12]) {
+        const CHROMA_FFT: usize = 4096;
+        const CHROMA_HOP: usize = 2048;
+        let chroma_half = CHROMA_FFT / 2;
+        let mut chroma_planner = FftPlanner::<f32>::new();
+        let chroma_fft_plan = chroma_planner.plan_fft_forward(CHROMA_FFT);
+        let chroma_win = make_window(CHROMA_FFT, &WindowFn::Hann);
+        let mut fft_ring: Vec<f32> = Vec::with_capacity(CHROMA_FFT + CHROMA_HOP);
+        let mut chroma_total = [0.0f32; 12];
+        let mut prev_fft_norms = vec![0.0f32; chroma_half];
+        let mut flux_series: Vec<f32> = Vec::new();
+        for &s in all_mono {
+            fft_ring.push(s);
+            if fft_ring.len() >= CHROMA_FFT {
+                let mut buf: Vec<Complex<f32>> = fft_ring[..CHROMA_FFT]
+                    .iter()
+                    .zip(chroma_win.iter())
+                    .map(|(x, w)| Complex { re: x * w, im: 0.0 })
+                    .collect();
+                chroma_fft_plan.process(&mut buf);
+                let norms: Vec<f32> = buf[..chroma_half].iter().map(|c| c.norm()).collect();
+                let flux: f32 = norms.iter().zip(&prev_fft_norms).map(|(&a, &b)| (a - b).max(0.0)).sum();
+                flux_series.push(flux);
+                prev_fft_norms.copy_from_slice(&norms);
+                let fc = compute_chroma(&norms, sample_rate, CHROMA_FFT);
+                for (a, &b) in chroma_total.iter_mut().zip(&fc) {
+                    *a += b;
+                }
+                fft_ring.drain(..CHROMA_HOP);
+            }
+        }
+        (flux_series, chroma_total)
+    }
+
+    fn new_phase1b_chroma_flux(all_mono: &[f32], sample_rate: u32) -> (Vec<f32>, [f32; 12]) {
+        const CHROMA_FFT: usize = 4096;
+        const CHROMA_HOP: usize = 2048;
+        let chroma_half = CHROMA_FFT / 2;
+        let mut chroma_planner = FftPlanner::<f32>::new();
+        let chroma_fft_plan = chroma_planner.plan_fft_forward(CHROMA_FFT);
+        let mut chroma_buf = vec![Complex { re: 0.0f32, im: 0.0 }; CHROMA_FFT];
+        let mut chroma_scratch = vec![Complex { re: 0.0f32, im: 0.0 }; chroma_fft_plan.get_inplace_scratch_len()];
+        let mut chroma_norms = vec![0.0f32; chroma_half];
+        let chroma_win = make_window(CHROMA_FFT, &WindowFn::Hann);
+        let chroma_bins: Vec<(usize, usize)> = (1..chroma_half)
+            .filter_map(|i| {
+                let freq = i as f32 * sample_rate as f32 / CHROMA_FFT as f32;
+                (110.0..=4_186.0).contains(&freq).then(|| {
+                    let pc = ((12.0 * (freq / 261.63_f32).log2()).round() as i32).rem_euclid(12) as usize;
+                    (i, pc)
+                })
+            })
+            .collect();
+        let mut next_chroma_end = CHROMA_FFT;
+        let mut chroma_total = [0.0f32; 12];
+        let mut prev_fft_norms = vec![0.0f32; chroma_half];
+        let mut flux_series: Vec<f32> = Vec::new();
+        for (idx, _) in all_mono.iter().enumerate() {
+            if idx + 1 == next_chroma_end {
+                let win_slice = &all_mono[next_chroma_end - CHROMA_FFT..next_chroma_end];
+                next_chroma_end += CHROMA_HOP;
+                for (dst, (&x, &w)) in chroma_buf.iter_mut().zip(win_slice.iter().zip(chroma_win.iter())) {
+                    *dst = Complex { re: x * w, im: 0.0 };
+                }
+                chroma_fft_plan.process_with_scratch(&mut chroma_buf, &mut chroma_scratch);
+                for (n_dst, c) in chroma_norms.iter_mut().zip(&chroma_buf[..chroma_half]) {
+                    *n_dst = c.norm();
+                }
+                let flux: f32 = chroma_norms.iter().zip(&prev_fft_norms).map(|(&a, &b)| (a - b).max(0.0)).sum();
+                flux_series.push(flux);
+                prev_fft_norms.copy_from_slice(&chroma_norms);
+                let mut fc = [0.0f32; 12];
+                let c_scale = CHROMA_FFT as f32;
+                for &(bin_i, pc) in &chroma_bins {
+                    fc[pc] += (1.0 + chroma_norms[bin_i] * c_scale).log2();
+                }
+                for (a, &b) in chroma_total.iter_mut().zip(&fc) {
+                    *a += b;
+                }
+            }
+        }
+        (flux_series, chroma_total)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn v162_phase2b_fft(
+        signal: &[f32],
+        right: Option<&[f32]>,
+        sample_rate: u32,
+        n_bars: usize,
+        fft_size: usize,
+        padded_size: usize,
+        hop: usize,
+        window_fn: &WindowFn,
+        min_freq: f32,
+        max_freq: f32,
+        bar_mapping: &BarMappingMode,
+        interp_mode: &InterpolationMode,
+        fscale: freq_scale::FreqScale,
+    ) -> Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let half = padded_size / 2;
+        let scale = fft_size as f32;
+        let log_min = min_freq.log10();
+        let log_max = (sample_rate as f32 / 2.0).min(max_freq).log10();
+        let window = make_window(fft_size, window_fn);
+        let mut planner = FftPlanner::new();
+        let fft = planner.plan_fft_forward(padded_size);
+        let num_frames = (signal.len() - fft_size) / hop + 1;
+        let n_octaves_pp = (log_max - log_min) / 2_f32.log10();
+        let bins_per_oct_pp = n_bars as f32 / n_octaves_pp.max(0.1);
+        let cqt_q_pp = 1.0 / (2.0_f32.powf(1.0 / bins_per_oct_pp) - 1.0);
+
+        (0..num_frames)
+            .into_par_iter()
+            .map(|fi| {
+                let start = fi * hop;
+                let spec = |sig: &[f32]| -> Vec<Complex<f32>> {
+                    let slice = &sig[start..start + fft_size];
+                    let mut buf: Vec<Complex<f32>> = slice
+                        .iter()
+                        .zip(window.iter())
+                        .map(|(s, w)| Complex { re: s * w, im: 0.0 })
+                        .chain(std::iter::repeat_n(
+                            Complex { re: 0.0, im: 0.0 },
+                            padded_size - fft_size,
+                        ))
+                        .collect();
+                    fft.process(&mut buf);
+                    buf
+                };
+                let a = spec(signal);
+                let (mix_norms, left_norms, right_norms) = match right {
+                    None => (
+                        a[..half].iter().map(|c| c.norm()).collect::<Vec<f32>>(),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    Some(r) => {
+                        let b = spec(r);
+                        let mix: Vec<f32> = a[..half]
+                            .iter()
+                            .zip(b[..half].iter())
+                            .map(|(x, y)| {
+                                let re = 0.5 * (x.re + y.re);
+                                let im = 0.5 * (x.im + y.im);
+                                (re * re + im * im).sqrt()
+                            })
+                            .collect();
+                        (
+                            mix,
+                            a[..half].iter().map(|c| c.norm()).collect(),
+                            b[..half].iter().map(|c| c.norm()).collect(),
+                        )
+                    }
+                };
+                let to_bars = |norms: &[f32]| -> Vec<f32> {
+                    (0..n_bars)
+                        .map(|bar| {
+                            let mag = if *bar_mapping == BarMappingMode::Cqt {
+                                let tc = (bar as f32 + 0.5) / n_bars as f32;
+                                let f_c = fscale.freq_at(tc, min_freq, max_freq);
+                                let bc = (f_c * padded_size as f32 / sample_rate as f32)
+                                    .clamp(1.0, half as f32 - 1.0);
+                                cqt_kernel(norms, bc, cqt_q_pp, half)
+                            } else {
+                                let t0 = bar as f32 / n_bars as f32;
+                                let t1 = (bar + 1) as f32 / n_bars as f32;
+                                let freq_lo = fscale.freq_at(t0, min_freq, max_freq);
+                                let freq_hi = fscale.freq_at(t1, min_freq, max_freq);
+                                let fbin_lo = (freq_lo * padded_size as f32 / sample_rate as f32).max(1.0);
+                                let fbin_hi = (freq_hi * padded_size as f32 / sample_rate as f32)
+                                    .max(fbin_lo + 0.001)
+                                    .min(half as f32 - 0.001);
+                                if fbin_hi - fbin_lo <= 1.0 {
+                                    let center = (fbin_lo + fbin_hi) * 0.5;
+                                    interp_sub_bin(norms, center, interp_mode)
+                                } else {
+                                    let b_start = fbin_lo.floor() as usize;
+                                    let b_end = (fbin_hi.ceil() as usize).min(half - 1);
+                                    let bc = (fbin_lo + fbin_hi) * 0.5;
+                                    let sigma = ((fbin_hi - fbin_lo) * 0.5).max(0.5);
+                                    let mut wsum = 0.0_f32;
+                                    let mut weight = 0.0_f32;
+                                    for (b_idx, &norm_b) in norms[b_start..=b_end].iter().enumerate() {
+                                        let b = b_start + b_idx;
+                                        let w = match bar_mapping {
+                                            BarMappingMode::FlatOverlap => {
+                                                (fbin_hi.min(b as f32 + 1.0) - fbin_lo.max(b as f32)).max(0.0)
+                                            }
+                                            BarMappingMode::Gaussian
+                                            | BarMappingMode::Cqt
+                                            | BarMappingMode::Superlet
+                                            | BarMappingMode::TrueCqt(_) => {
+                                                let center_b = b as f32 + 0.5;
+                                                (-(center_b - bc).powi(2) / (2.0 * sigma * sigma)).exp()
+                                            }
+                                        };
+                                        wsum += norm_b * w;
+                                        weight += w;
+                                    }
+                                    if weight > 0.0 { wsum / weight } else { 0.0 }
+                                }
+                            };
+                            let db = 20.0 * (mag / scale).log10().max(-80.0);
+                            ((db + 80.0) / 80.0).clamp(0.0, 1.0)
+                        })
+                        .collect()
+                };
+                let bars = to_bars(&mix_norms);
+                let l = if left_norms.is_empty() { Vec::new() } else { to_bars(&left_norms) };
+                let r = if right_norms.is_empty() { Vec::new() } else { to_bars(&right_norms) };
+                (bars, l, r)
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_phase2b_fft(
+        signal: &[f32],
+        right: Option<&[f32]>,
+        sample_rate: u32,
+        n_bars: usize,
+        fft_size: usize,
+        padded_size: usize,
+        hop: usize,
+        window_fn: &WindowFn,
+        min_freq: f32,
+        max_freq: f32,
+        bar_mapping: &BarMappingMode,
+        interp_mode: &InterpolationMode,
+        fscale: freq_scale::FreqScale,
+    ) -> Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let half = padded_size / 2;
+        let scale = fft_size as f32;
+        let log_min = min_freq.log10();
+        let log_max = (sample_rate as f32 / 2.0).min(max_freq).log10();
+        let window = make_window(fft_size, window_fn);
+        let mut planner = FftPlanner::new();
+        let fft = planner.plan_fft_forward(padded_size);
+        let num_frames = (signal.len() - fft_size) / hop + 1;
+        let n_octaves_pp = (log_max - log_min) / 2_f32.log10();
+        let bins_per_oct_pp = n_bars as f32 / n_octaves_pp.max(0.1);
+        let cqt_q_pp = 1.0 / (2.0_f32.powf(1.0 / bins_per_oct_pp) - 1.0);
+
+        enum PreBarPlan {
+            Cqt(CqtBar),
+            SubBin(f32),
+            Weighted {
+                b_start: usize,
+                weights: Vec<f32>,
+                weight: f32,
+            },
+        }
+
+        let bar_plans: Vec<PreBarPlan> = (0..n_bars)
+            .map(|bar| {
+                if *bar_mapping == BarMappingMode::Cqt {
+                    let tc = (bar as f32 + 0.5) / n_bars as f32;
+                    let f_c = fscale.freq_at(tc, min_freq, max_freq);
+                    let bc = (f_c * padded_size as f32 / sample_rate as f32)
+                        .clamp(1.0, half as f32 - 1.0);
+                    PreBarPlan::Cqt(cqt_bar_plan(bc, cqt_q_pp, half))
+                } else {
+                    let t0 = bar as f32 / n_bars as f32;
+                    let t1 = (bar + 1) as f32 / n_bars as f32;
+                    let freq_lo = fscale.freq_at(t0, min_freq, max_freq);
+                    let freq_hi = fscale.freq_at(t1, min_freq, max_freq);
+                    let fbin_lo = (freq_lo * padded_size as f32 / sample_rate as f32).max(1.0);
+                    let fbin_hi = (freq_hi * padded_size as f32 / sample_rate as f32)
+                        .max(fbin_lo + 0.001)
+                        .min(half as f32 - 0.001);
+                    if fbin_hi - fbin_lo <= 1.0 {
+                        PreBarPlan::SubBin((fbin_lo + fbin_hi) * 0.5)
+                    } else {
+                        let b_start = fbin_lo.floor() as usize;
+                        let b_end = (fbin_hi.ceil() as usize).min(half - 1);
+                        let bc = (fbin_lo + fbin_hi) * 0.5;
+                        let sigma = ((fbin_hi - fbin_lo) * 0.5).max(0.5);
+                        let mut weight = 0.0_f32;
+                        let weights: Vec<f32> = (b_start..=b_end)
+                            .map(|b| {
+                                let w = match bar_mapping {
+                                    BarMappingMode::FlatOverlap => {
+                                        (fbin_hi.min(b as f32 + 1.0) - fbin_lo.max(b as f32)).max(0.0)
+                                    }
+                                    BarMappingMode::Gaussian
+                                    | BarMappingMode::Cqt
+                                    | BarMappingMode::Superlet
+                                    | BarMappingMode::TrueCqt(_) => {
+                                        let center_b = b as f32 + 0.5;
+                                        (-(center_b - bc).powi(2) / (2.0 * sigma * sigma)).exp()
+                                    }
+                                };
+                                weight += w;
+                                w
+                            })
+                            .collect();
+                        PreBarPlan::Weighted { b_start, weights, weight }
+                    }
+                }
+            })
+            .collect();
+        let fft_scratch_len = fft.get_inplace_scratch_len();
+
+        (0..num_frames)
+            .into_par_iter()
+            .map_init(
+                || (
+                    vec![Complex { re: 0.0f32, im: 0.0 }; padded_size],
+                    vec![Complex { re: 0.0f32, im: 0.0 }; if right.is_some() { padded_size } else { 0 }],
+                    vec![Complex { re: 0.0f32, im: 0.0 }; fft_scratch_len],
+                    vec![0.0f32; half],
+                    vec![0.0f32; if right.is_some() { half } else { 0 }],
+                    vec![0.0f32; if right.is_some() { half } else { 0 }],
+                ),
+                |(buf_a, buf_b, fft_scratch, mix_norms, left_norms, right_norms), fi| {
+                    let start = fi * hop;
+                    let spec_into = |sig: &[f32], buf: &mut [Complex<f32>], scratch: &mut [Complex<f32>]| {
+                        let slice = &sig[start..start + fft_size];
+                        for (dst, (&s, &w)) in buf[..fft_size].iter_mut().zip(slice.iter().zip(window.iter())) {
+                            *dst = Complex { re: s * w, im: 0.0 };
+                        }
+                        buf[fft_size..].fill(Complex { re: 0.0, im: 0.0 });
+                        fft.process_with_scratch(buf, scratch);
+                    };
+                    spec_into(signal, buf_a, fft_scratch);
+                    match right {
+                        None => {
+                            for (dst, c) in mix_norms.iter_mut().zip(&buf_a[..half]) {
+                                *dst = c.norm();
+                            }
+                        }
+                        Some(r) => {
+                            spec_into(r, buf_b, fft_scratch);
+                            for (((m_dst, l_dst), r_dst), (x, y)) in mix_norms
+                                .iter_mut()
+                                .zip(left_norms.iter_mut())
+                                .zip(right_norms.iter_mut())
+                                .zip(buf_a[..half].iter().zip(&buf_b[..half]))
+                            {
+                                let re = 0.5 * (x.re + y.re);
+                                let im = 0.5 * (x.im + y.im);
+                                *m_dst = (re * re + im * im).sqrt();
+                                *l_dst = x.norm();
+                                *r_dst = y.norm();
+                            }
+                        }
+                    }
+                    let to_bars = |norms: &[f32]| -> Vec<f32> {
+                        bar_plans
+                            .iter()
+                            .map(|plan| {
+                                let mag = match plan {
+                                    PreBarPlan::Cqt(p) => {
+                                        if p.weight > 0.0 {
+                                            let mut wsum = 0.0f32;
+                                            for (&norm_b, &w) in norms[p.b_lo..p.b_lo + p.w.len()].iter().zip(&p.w) {
+                                                wsum += norm_b * w;
+                                            }
+                                            (wsum / p.weight).max(0.0)
+                                        } else {
+                                            norms[p.fallback]
+                                        }
+                                    }
+                                    PreBarPlan::SubBin(center) => interp_sub_bin(norms, *center, interp_mode),
+                                    PreBarPlan::Weighted { b_start, weights, weight } => {
+                                        let mut wsum = 0.0_f32;
+                                        for (&norm_b, &w) in norms[*b_start..*b_start + weights.len()].iter().zip(weights) {
+                                            wsum += norm_b * w;
+                                        }
+                                        if *weight > 0.0 { wsum / *weight } else { 0.0 }
+                                    }
+                                };
+                                let db = 20.0 * (mag / scale).log10().max(-80.0);
+                                ((db + 80.0) / 80.0).clamp(0.0, 1.0)
+                            })
+                            .collect()
+                    };
+                    let bars = to_bars(mix_norms);
+                    let l = if left_norms.is_empty() { Vec::new() } else { to_bars(left_norms) };
+                    let r = if right_norms.is_empty() { Vec::new() } else { to_bars(right_norms) };
+                    (bars, l, r)
+                },
+            )
+            .collect()
+    }
+
+    fn assert_frames_bit_identical(
+        a: &[(Vec<f32>, Vec<f32>, Vec<f32>)],
+        b: &[(Vec<f32>, Vec<f32>, Vec<f32>)],
+        ctx: &str,
+    ) {
+        assert_eq!(a.len(), b.len(), "{ctx}: frame count mismatch");
+        for (fi, ((ma, la, ra), (mb, lb, rb))) in a.iter().zip(b).enumerate() {
+            for (name, va, vb) in [("mix", ma, mb), ("left", la, lb), ("right", ra, rb)] {
+                assert_eq!(va.len(), vb.len(), "{ctx} frame {fi} {name} len");
+                for (bi, (&x, &y)) in va.iter().zip(vb).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{ctx} frame {fi} {name} bar {bi}: v162={x} new={y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preprocess_phase1b_and_phase2b_match_v162_bit_for_bit() {
+        let sr = 48_000u32;
+        let len = 48_000usize; // 1.0s
+        let left: Vec<f32> = (0..len)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.4 * (2.0 * PI * 220.0 * t).sin() + 0.25 * (2.0 * PI * 880.0 * t).cos()
+            })
+            .collect();
+        let right: Vec<f32> = (0..len)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.35 * (2.0 * PI * 330.0 * t).sin() - 0.2 * (2.0 * PI * 1760.0 * t).cos()
+            })
+            .collect();
+        let mono: Vec<f32> = left.iter().zip(&right).map(|(l, r)| (l + r) * 0.5).collect();
+
+        let (flux_old, chroma_old) = v162_phase1b_chroma_flux(&mono, sr);
+        let (flux_new, chroma_new) = new_phase1b_chroma_flux(&mono, sr);
+        assert_eq!(
+            flux_old.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            flux_new.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Phase 1b flux_series bits mismatch"
+        );
+        for (i, (&co, &cn)) in chroma_old.iter().zip(&chroma_new).enumerate() {
+            assert_eq!(co.to_bits(), cn.to_bits(), "Phase 1b chroma_total[{i}] bits mismatch");
+        }
+
+        for mapping in [BarMappingMode::Cqt, BarMappingMode::Gaussian, BarMappingMode::FlatOverlap] {
+            for interp in [InterpolationMode::None, InterpolationMode::Linear, InterpolationMode::CatmullRom] {
+                let old_f = v162_phase2b_fft(
+                    &left, Some(&right), sr, 256, 4096, 8192, 1024, &WindowFn::Hann,
+                    20.0, 24_000.0, &mapping, &interp, freq_scale::FreqScale::Log,
+                );
+                let new_f = new_phase2b_fft(
+                    &left, Some(&right), sr, 256, 4096, 8192, 1024, &WindowFn::Hann,
+                    20.0, 24_000.0, &mapping, &interp, freq_scale::FreqScale::Log,
+                );
+                assert_frames_bit_identical(&old_f, &new_f, &format!("{mapping:?}/{interp:?}"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "same-binary 5-pair alternating A/B benchmark for v1.6.2 vs new preprocess Phase 1b (chroma/flux) and Phase 2b (FFT producer) on song1"]
+    fn v162_preprocess_phase1b_and_phase2b_bit_identical_and_ab_bench() {
+        use std::sync::atomic::AtomicU32;
+        use std::time::Instant;
+
+        let path = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Vocaloid\01_02_退廃的人生讃歌.flac");
+        let cancel = AtomicBool::new(false);
+        let prog = AtomicU32::new(0);
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut mono = Vec::new();
+        let mut sr = 48_000u32;
+        crate::measure::each_block(path, &cancel, &prog, |rate, ch, samples| {
+            sr = rate;
+            for frame in samples.chunks(ch.max(1)) {
+                let l = frame[0];
+                let r = if ch > 1 { frame[1] } else { frame[0] };
+                left.push(l);
+                right.push(r);
+                mono.push((l + r) * 0.5);
+            }
+        }).expect("decode song1");
+
+        let secs = mono.len() as f64 / sr as f64;
+        println!(
+            "\n=== Preprocess Phase 1b (full {:.2}s song1) & Phase 2b (15.0s stereo excerpt, 6 threads) A/B Benchmark ===",
+            secs
+        );
+
+        // 1. Phase 1b (full 216.1s track)
+        let mut p1_old_ms = Vec::with_capacity(5);
+        let mut p1_new_ms = Vec::with_capacity(5);
+        for pair in 0..5 {
+            if pair % 2 == 0 {
+                let t0 = Instant::now();
+                let (fo, co) = v162_phase1b_chroma_flux(&mono, sr);
+                let to = t0.elapsed().as_secs_f64() * 1e3;
+
+                let t1 = Instant::now();
+                let (fn_, cn) = new_phase1b_chroma_flux(&mono, sr);
+                let tn = t1.elapsed().as_secs_f64() * 1e3;
+
+                assert_eq!(
+                    fo.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    fn_.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                for (a, b) in co.iter().zip(&cn) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                p1_old_ms.push(to);
+                p1_new_ms.push(tn);
+                println!("  [Phase 1b] pair {} (v162->new): v162={to:.2}ms, new={tn:.2}ms ({:.2}x, bit_diffs=0)", pair + 1, to / tn);
+            } else {
+                let t1 = Instant::now();
+                let (fn_, cn) = new_phase1b_chroma_flux(&mono, sr);
+                let tn = t1.elapsed().as_secs_f64() * 1e3;
+
+                let t0 = Instant::now();
+                let (fo, co) = v162_phase1b_chroma_flux(&mono, sr);
+                let to = t0.elapsed().as_secs_f64() * 1e3;
+
+                assert_eq!(
+                    fo.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    fn_.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                for (a, b) in co.iter().zip(&cn) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                p1_old_ms.push(to);
+                p1_new_ms.push(tn);
+                println!("  [Phase 1b] pair {} (new->v162): v162={to:.2}ms, new={tn:.2}ms ({:.2}x, bit_diffs=0)", pair + 1, to / tn);
+            }
+        }
+        p1_old_ms.sort_by(f64::total_cmp);
+        p1_new_ms.sort_by(f64::total_cmp);
+        println!(
+            "  [Phase 1b MEDIAN (full {:.1}s track)] v162={:.2}ms -> new={:.2}ms ({:.2}x speedup, -{:.1}%)",
+            secs, p1_old_ms[2], p1_new_ms[2], p1_old_ms[2] / p1_new_ms[2], (1.0 - p1_new_ms[2] / p1_old_ms[2]) * 100.0
+        );
+
+        // 2. Phase 2b (15.0s stereo excerpt, 8192 FFT, pad 2 -> 16384 padded, hop 1024 -> 696 frames x 1024 bars x 3 planes)
+        let s0 = (sr as usize) * 30;
+        let s1 = (sr as usize) * 45;
+        let l15 = &left[s0..s1];
+        let r15 = &right[s0..s1];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(6).build().unwrap();
+
+        for (label, mapping) in [
+            ("Phase 2b FFT+Cqt (15s stereo, 8192x2, 1024 bars)", BarMappingMode::Cqt),
+            ("Phase 2b FFT+Gaussian (15s stereo, 8192x2, 1024 bars)", BarMappingMode::Gaussian),
+        ] {
+            let mut p2_old_ms = Vec::with_capacity(5);
+            let mut p2_new_ms = Vec::with_capacity(5);
+            for pair in 0..5 {
+                pool.install(|| {
+                    if pair % 2 == 0 {
+                        let t0 = Instant::now();
+                        let fo = v162_phase2b_fft(
+                            l15, Some(r15), sr, 1024, 8192, 16384, 1024, &WindowFn::Hann,
+                            20.0, 24_000.0, &mapping, &InterpolationMode::None, freq_scale::FreqScale::Log,
+                        );
+                        let to = t0.elapsed().as_secs_f64() * 1e3;
+
+                        let t1 = Instant::now();
+                        let fn_ = new_phase2b_fft(
+                            l15, Some(r15), sr, 1024, 8192, 16384, 1024, &WindowFn::Hann,
+                            20.0, 24_000.0, &mapping, &InterpolationMode::None, freq_scale::FreqScale::Log,
+                        );
+                        let tn = t1.elapsed().as_secs_f64() * 1e3;
+
+                        assert_frames_bit_identical(&fo, &fn_, label);
+                        p2_old_ms.push(to);
+                        p2_new_ms.push(tn);
+                        println!("  [{label}] pair {} (v162->new): v162={to:.2}ms, new={tn:.2}ms ({:.2}x, bit_diffs=0)", pair + 1, to / tn);
+                    } else {
+                        let t1 = Instant::now();
+                        let fn_ = new_phase2b_fft(
+                            l15, Some(r15), sr, 1024, 8192, 16384, 1024, &WindowFn::Hann,
+                            20.0, 24_000.0, &mapping, &InterpolationMode::None, freq_scale::FreqScale::Log,
+                        );
+                        let tn = t1.elapsed().as_secs_f64() * 1e3;
+
+                        let t0 = Instant::now();
+                        let fo = v162_phase2b_fft(
+                            l15, Some(r15), sr, 1024, 8192, 16384, 1024, &WindowFn::Hann,
+                            20.0, 24_000.0, &mapping, &InterpolationMode::None, freq_scale::FreqScale::Log,
+                        );
+                        let to = t0.elapsed().as_secs_f64() * 1e3;
+
+                        assert_frames_bit_identical(&fo, &fn_, label);
+                        p2_old_ms.push(to);
+                        p2_new_ms.push(tn);
+                        println!("  [{label}] pair {} (new->v162): v162={to:.2}ms, new={tn:.2}ms ({:.2}x, bit_diffs=0)", pair + 1, to / tn);
+                    }
+                });
+            }
+            p2_old_ms.sort_by(f64::total_cmp);
+            p2_new_ms.sort_by(f64::total_cmp);
+            println!(
+                "  [{label} MEDIAN (15.0s measured)] v162={:.2}ms -> new={:.2}ms ({:.2}x speedup, -{:.1}%)",
+                p2_old_ms[2], p2_new_ms[2], p2_old_ms[2] / p2_new_ms[2], (1.0 - p2_new_ms[2] / p2_old_ms[2]) * 100.0
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // v1.6.3r2 Piece 4: Verbatim 3a03dc0 `preprocess_file_mode` oracle,
+    // exhaustive `to_bits()` parity test, and F1 end-to-end A/B benchmark
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn old_3a03dc0_preprocess_file_mode(
+        path: &Path, unit: &Path, store: Option<Arc<store::Store>>, fresh: bool,
+        _sample_rate_hint: u32, n_bars: usize, progress: &Arc<AtomicUsize>, fft_size: usize,
+        pad_factor: usize, overlap: f32, window_fn: &WindowFn, min_freq: f32, max_freq: f32,
+        interp_mode: &InterpolationMode, bar_mapping: &BarMappingMode, dsd_rate: u32,
+        aslt_cfg: &aslt::AsltConfig, pre_fps: f32, abort: &Arc<AtomicBool>,
+        eta_secs: &Arc<AtomicUsize>, stereo_request: StereoRequest, numerics: Numerics,
+        hp_attempt: &hp::Attempt,
+    ) -> PreMessage {
+        let want_stereo = stereo_request.wants_channels();
+        let hp_requested = numerics == Numerics::HighAccuracyGpu;
+        let decode_pair = want_stereo || hp_requested;
+        if abort.load(Ordering::Relaxed) { return PreMessage::Aborted; }
+        if hp_requested {
+            let admission = if *bar_mapping == BarMappingMode::Superlet {
+                aslt::hp::admits(n_bars, min_freq, max_freq, aslt_cfg, pre_fps)
+            } else { Err("High-accuracy GPU requires Superlet".into()) };
+            if let Err(reason) = admission {
+                return PreMessage::HpUnavailable { reason, device: false, cancelled: abort.load(Ordering::Relaxed) };
+            }
+        }
+        let mutant = stereo_request.redundant_mix_transform();
+        let mut source = match store::OpenSource::open(path) {
+            Ok(s) => s,
+            Err(e) => return PreMessage::Error(e.to_string()),
+        };
+        let reader = match source.reader() {
+            Ok(f) => f,
+            Err(e) => return PreMessage::Error(e.to_string()),
+        };
+        let (mut all_mono, lr, sample_rate, decoded) = if crate::dsd::is_dsd_path(path) {
+            let mut src = match crate::dsd::decimate::open_pcm_source_file(reader, dsd_rate) {
+                Ok(s) => s,
+                Err(e) => return PreMessage::Error(e),
+            };
+            let sr = src.out_rate();
+            let ch = src.channels().max(1);
+            let mut digest = store::DecodedDigest::new("dsd-decimated-f32", ch, sr);
+            let total_hint = (src.total_out_samples() / ch as u64) as usize;
+            let mut mono: Vec<f32> = Vec::with_capacity(total_hint.max(1));
+            let mut pair = Channels::new(decode_pair && ch == 2, total_hint);
+            let mut next_publish = if total_hint > 0 { 1usize } else { usize::MAX };
+            loop {
+                let mut sum = 0.0f32;
+                let mut got = 0usize;
+                let mut frame = [0.0f32; 2];
+                for _ in 0..ch {
+                    match src.next() {
+                        Some(s) => {
+                            digest.push_f32(s);
+                            if let Some(slot) = frame.get_mut(got) { *slot = s; }
+                            sum += s; got += 1;
+                        }
+                        None    => break,
+                    }
+                }
+                if got == 0 { break; }
+                mono.push(sum / got as f32);
+                pair.push(&frame, got);
+                if mono.len() >= next_publish {
+                    let pct =
+                        (mono.len() * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
+                    progress.store(pct, Ordering::Relaxed);
+                    next_publish = next_decode_publish(pct, total_hint);
+                }
+                if mono.len() & (DECODE_CANCEL_FRAMES - 1) == 0 {
+                    cancel_seam::reached(cancel_seam::Phase::DsdDecode, cancel_seam::run_id(abort));
+                    if abort.load(Ordering::Relaxed) {
+                        return PreMessage::Aborted;
+                    }
+                }
+            }
+            (mono, pair.take(), sr, digest.finish())
+        } else {
+            use rodio::Decoder;
+            use std::io::BufReader;
+
+            let decoder = match Decoder::new(BufReader::new(reader)) {
+                Ok(d) => d,
+                Err(e) => return PreMessage::Error(e.to_string()),
+            };
+
+            let sr = decoder.sample_rate();
+            let ch = (decoder.channels() as usize).max(1);
+            let mut digest = store::DecodedDigest::new("pcm-i16", ch, sr);
+
+            let total_hint = decoder.total_duration()
+                .map(|d| (d.as_secs_f64() * sr as f64) as usize)
+                .unwrap_or(0);
+
+            let mut mono: Vec<f32> = Vec::with_capacity(total_hint.max(1));
+            let mut pair = Channels::new(decode_pair && ch == 2, total_hint);
+            let mut next_publish = if total_hint > 0 { 1usize } else { usize::MAX };
+            let mut raw_iter = decoder;
+            loop {
+                let mut sum = 0.0f32;
+                let mut got = 0usize;
+                let mut frame = [0.0f32; 2];
+                for _ in 0..ch {
+                    match raw_iter.next() {
+                        Some(s) => {
+                            digest.push_i16(s);
+                            let v = s as f32 / 32_768.0;
+                            if let Some(slot) = frame.get_mut(got) { *slot = v; }
+                            sum += v; got += 1;
+                        }
+                        None    => break,
+                    }
+                }
+                if got == 0 { break; }
+                mono.push(sum / got as f32);
+                pair.push(&frame, got);
+                if mono.len() >= next_publish {
+                    let pct =
+                        (mono.len() * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
+                    progress.store(pct, Ordering::Relaxed);
+                    next_publish = next_decode_publish(pct, total_hint);
+                }
+                if mono.len() & (DECODE_CANCEL_FRAMES - 1) == 0 {
+                    cancel_seam::reached(cancel_seam::Phase::PcmDecode, cancel_seam::run_id(abort));
+                    if abort.load(Ordering::Relaxed) {
+                        return PreMessage::Aborted;
+                    }
+                }
+            }
+            (mono, pair.take(), sr, digest.finish())
+        };
+
+        let is_aslt = *bar_mapping == BarMappingMode::Superlet;
+        let hop = if let BarMappingMode::TrueCqt(cfg) = bar_mapping {
+            if let Err(e) = cfg.validate() { return PreMessage::Error(e.to_string()); }
+            (sample_rate as f64 / cfg.frame_rate as f64).floor().max(1.0) as usize
+        } else if is_aslt {
+            aslt::hop_for_fps(sample_rate, pre_fps)
+        } else {
+            ((fft_size as f32 * (1.0 - overlap)).round() as usize).max(1)
+        };
+        let padded_size = fft_size * pad_factor;
+        let half = padded_size / 2;
+        let scale = fft_size as f32;
+        let log_min = min_freq.log10();
+        let log_max = (sample_rate as f32 / 2.0).min(max_freq).log10();
+
+        const CHROMA_FFT: usize = 4096;
+        const CHROMA_HOP: usize = 2048;
+        let min_len = if is_aslt || matches!(bar_mapping, BarMappingMode::TrueCqt(_)) { CHROMA_FFT } else { fft_size };
+        if all_mono.len() < min_len {
+            return PreMessage::Error("audio too short for analysis".into());
+        }
+        let rows = match bar_mapping {
+            BarMappingMode::TrueCqt(cfg) => match cqt::frame_count(all_mono.len(), sample_rate, cfg.frame_rate) {
+                Ok(rows) => rows,
+                Err(e) => return PreMessage::Error(e.to_string()),
+            },
+            BarMappingMode::Superlet => aslt::frame_count(all_mono.len(), hop),
+            _ => 1 + (all_mono.len() - fft_size) / hop,
+        };
+        if let Err(error) = validate_preprocess_capacity(rows, n_bars) {
+            return PreMessage::Error(error);
+        }
+        progress.store(PROG_DECODE_END + 1, Ordering::Relaxed);
+
+        let waveform_n_cols = 1000usize;
+        let mut kw = KWeightFilter::new(sample_rate);
+
+        let chroma_half = CHROMA_FFT / 2;
+        let mut chroma_planner = FftPlanner::<f32>::new();
+        let chroma_fft_plan = chroma_planner.plan_fft_forward(CHROMA_FFT);
+        let mut chroma_buf = vec![Complex { re: 0.0f32, im: 0.0 }; CHROMA_FFT];
+        let mut chroma_scratch = vec![Complex { re: 0.0f32, im: 0.0 }; chroma_fft_plan.get_inplace_scratch_len()];
+        let mut chroma_norms = vec![0.0f32; chroma_half];
+        let chroma_win = make_window(CHROMA_FFT, &WindowFn::Hann);
+        let chroma_bins: Vec<(usize, usize)> = (1..chroma_half)
+            .filter_map(|i| {
+                let freq = i as f32 * sample_rate as f32 / CHROMA_FFT as f32;
+                (110.0..=4_186.0).contains(&freq).then(|| {
+                    let pc = ((12.0 * (freq / 261.63_f32).log2()).round() as i32).rem_euclid(12) as usize;
+                    (i, pc)
+                })
+            })
+            .collect();
+        let mut next_chroma_end = CHROMA_FFT;
+        let mut chroma_total = [0.0f32; 12];
+        let mut prev_fft_norms = vec![0.0f32; chroma_half];
+        let mut flux_series: Vec<f32> = Vec::new();
+        let flux_rate = sample_rate as f32 / CHROMA_HOP as f32;
+
+        let lhist_block = sample_rate as usize;
+        let mut lhist_sq = 0.0f64;
+        let mut lhist_n  = 0usize;
+        let mut loudness_history: Vec<f32> = Vec::new();
+
+        const CHUNK: usize = 1024;
+        let mut chunks: Vec<f32> = Vec::new();
+        let mut rms_sq = 0.0f32;
+        let mut rms_count = 0usize;
+
+        let block_size = (3 * sample_rate) as usize;
+        let mut dr_blocks: Vec<(f32, f32)> = Vec::new();
+        let mut blk_peak = 0.0f32;
+        let mut blk_sq   = 0.0f32;
+        let mut blk_n    = 0usize;
+
+        let gate_size = (sample_rate as f64 * 0.4) as usize;
+        let mut lufs_blocks: Vec<f32> = Vec::new();
+        let mut gate_sq = 0.0f64;
+        let mut gate_n  = 0usize;
+
+        let mut clip_count = 0u32;
+        let mut clip_positions: Vec<f32> = Vec::new();
+        const CLIP_THRESH: f32 = 0.9999;
+        let total_samples = all_mono.len();
+
+        let loudness_step = (total_samples / 100).max(1);
+        for (idx, &s) in all_mono.iter().enumerate() {
+            if idx % loudness_step == 0 && total_samples > 0 {
+                cancel_seam::reached(cancel_seam::Phase::Statistics, cancel_seam::run_id(abort));
+                if abort.load(Ordering::Relaxed) {
+                    return PreMessage::Aborted;
+                }
+                let span = PROG_LOUDNESS_END - PROG_DECODE_END;
+                progress.store(
+                    PROG_DECODE_END + (idx * span / total_samples).min(span),
+                    Ordering::Relaxed,
+                );
+            }
+            rms_sq += s * s;
+            rms_count += 1;
+            if rms_count >= CHUNK {
+                chunks.push((rms_sq / rms_count as f32).sqrt());
+                rms_sq = 0.0; rms_count = 0;
+            }
+            if s.abs() >= CLIP_THRESH {
+                clip_count += 1;
+                if clip_positions.len() < 500 {
+                    clip_positions.push(if total_samples > 0 { idx as f32 / total_samples as f32 } else { 0.0 });
+                }
+            }
+            blk_peak = blk_peak.max(s.abs());
+            blk_sq  += s * s;
+            blk_n   += 1;
+            if blk_n >= block_size {
+                dr_blocks.push((blk_peak, blk_sq / blk_n as f32));
+                blk_peak = 0.0; blk_sq = 0.0; blk_n = 0;
+            }
+            let kw_s = kw.process(s);
+            gate_sq += (kw_s * kw_s) as f64;
+            gate_n  += 1;
+            if gate_n >= gate_size {
+                lufs_blocks.push((gate_sq / gate_n as f64) as f32);
+                gate_sq = 0.0; gate_n = 0;
+            }
+            lhist_sq += (kw_s * kw_s) as f64;
+            lhist_n  += 1;
+            if lhist_n >= lhist_block {
+                let lufs_s = if lhist_sq / lhist_n as f64 > 1e-10 {
+                    (-0.691 + 10.0 * (lhist_sq / lhist_n as f64).log10()) as f32
+                } else { -70.0 };
+                loudness_history.push(lufs_s);
+                lhist_sq = 0.0; lhist_n = 0;
+            }
+            if idx + 1 == next_chroma_end {
+                let win_slice = &all_mono[next_chroma_end - CHROMA_FFT..next_chroma_end];
+                next_chroma_end += CHROMA_HOP;
+                for (dst, (&x, &w)) in chroma_buf.iter_mut().zip(win_slice.iter().zip(chroma_win.iter())) {
+                    *dst = Complex { re: x * w, im: 0.0 };
+                }
+                chroma_fft_plan.process_with_scratch(&mut chroma_buf, &mut chroma_scratch);
+                for (n_dst, c) in chroma_norms.iter_mut().zip(&chroma_buf[..chroma_half]) {
+                    *n_dst = c.norm();
+                }
+                let flux: f32 = chroma_norms.iter().zip(&prev_fft_norms).map(|(&a, &b)| (a - b).max(0.0)).sum();
+                flux_series.push(flux);
+                prev_fft_norms.copy_from_slice(&chroma_norms);
+                let mut fc = [0.0f32; 12];
+                let c_scale = CHROMA_FFT as f32;
+                for &(bin_i, pc) in &chroma_bins {
+                    fc[pc] += (1.0 + chroma_norms[bin_i] * c_scale).log2();
+                }
+                for (a, &b) in chroma_total.iter_mut().zip(&fc) { *a += b; }
+            }
+        }
+        if rms_count > 0 { chunks.push((rms_sq / rms_count as f32).sqrt()); }
+        if blk_n     > 0 { dr_blocks.push((blk_peak, blk_sq / blk_n as f32)); }
+        if gate_n    > 0 { lufs_blocks.push((gate_sq / gate_n as f64) as f32); }
+        if lhist_n   > 0 {
+            let lufs_s = if lhist_sq / lhist_n as f64 > 1e-10 {
+                (-0.691 + 10.0 * (lhist_sq / lhist_n as f64).log10()) as f32
+            } else { -70.0 };
+            loudness_history.push(lufs_s);
+        }
+
+        let waveform: Vec<f32> = if chunks.is_empty() {
+            vec![0.0; waveform_n_cols]
+        } else {
+            let peak = chunks.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
+            (0..waveform_n_cols).map(|i| {
+                let idx = (i * chunks.len() / waveform_n_cols).min(chunks.len() - 1);
+                (chunks[idx] / peak).clamp(0.0, 1.0)
+            }).collect()
+        };
+
+        let peak_dbfs = dr_blocks.iter().map(|&(p, _)| p).fold(0.0f32, f32::max);
+        let peak_db   = if peak_dbfs > 0.0 { 20.0 * peak_dbfs.log10() } else { -144.0 };
+        let dr_score = if dr_blocks.len() >= 2 {
+            dr_blocks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top_n = ((dr_blocks.len() as f32 * 0.2).ceil() as usize).max(1);
+            let loud_mean_sq = dr_blocks[..top_n].iter().map(|&(_, sq)| sq).sum::<f32>() / top_n as f32;
+            let loud_rms_db = if loud_mean_sq > 0.0 { 20.0 * loud_mean_sq.sqrt().log10() } else { -144.0 };
+            ((peak_db - loud_rms_db).round() as i32).clamp(0, 20) as u32
+        } else { 0 };
+
+        let abs_gate_sq = 10_f32.powf((-70.0 + 0.691) / 10.0);
+        let gated: Vec<f32> = lufs_blocks.into_iter().filter(|&sq| sq > abs_gate_sq).collect();
+        let integrated_lufs = if gated.is_empty() {
+            f32::NEG_INFINITY
+        } else {
+            let mean_sq = gated.iter().sum::<f32>() / gated.len() as f32;
+            -0.691 + 10.0 * (mean_sq as f64).log10() as f32
+        };
+
+        let key_name = detect_key(&chroma_total);
+        let bpm = detect_bpm(&flux_series, flux_rate);
+
+        let analysis = TrackAnalysis {
+            integrated_lufs, dr_score, peak_dbfs: peak_db,
+            clip_count, clip_positions, bpm, key_name,
+            loudness_history,
+        };
+
+        let run_pass = |input: aslt::Input<'_>, base: usize, span: usize| -> Result<Passes, PassFailed> {
+            let joint = input.is_joint();
+            let channels = if joint { 2 } else { 1 };
+            let (signal, right) = match input {
+                aslt::Input::Mono(s) => (s, None),
+                aslt::Input::Joint { left, right } => (left, Some(right)),
+            };
+            if let BarMappingMode::TrueCqt(cfg) = bar_mapping {
+                return cqt_pipeline::run(input, sample_rate, n_bars, min_freq, max_freq,
+                    cfg, abort, progress, eta_secs, base, span);
+            }
+            if is_aslt {
+                use std::sync::atomic::AtomicU64;
+
+                if hp_requested {
+                    let Some(right) = right else {
+                        return Err(PassFailed::HpUnavailable {
+                            reason: "High-accuracy GPU requires a two-channel source".into(), device: false,
+                            cancelled: abort.load(Ordering::Relaxed),
+                        });
+                    };
+                    let update = |bars: usize| {
+                        if !abort.load(Ordering::Relaxed) {
+                            store_progress_max(progress, base + bars.min(n_bars) * span / n_bars.max(1));
+                        }
+                    };
+                    let result = hp_attempt.run(signal, right, sample_rate, n_bars, min_freq, max_freq,
+                        aslt_cfg, pre_fps, abort, &update);
+                    let health = aslt::hp::take_device_failure();
+                    return match result {
+                        Ok(([mix, left, right], frames)) if !abort.load(Ordering::Relaxed) && health.is_none() => {
+                            if frames == 0 || mix.len() != frames * n_bars
+                                || left.len() != mix.len() || right.len() != mix.len()
+                                || mix.iter().chain(&left).chain(&right).any(|&c| c > 4095)
+                            {
+                                return Err(PassFailed::HpUnavailable {
+                                    reason: "High-accuracy GPU returned invalid dimensions or codes".into(),
+                                    device: true, cancelled: abort.load(Ordering::Relaxed),
+                                });
+                            }
+                            let plane = |v| cache::PreFrames::from_v4_codes(v, frames, n_bars);
+                            Ok(Passes { mix: Vec::new(), left: Vec::new(), right: Vec::new(),
+                                codes: Some((plane(mix), want_stereo.then(|| plane(left)), want_stereo.then(|| plane(right)))),
+                                work: aslt::WorkCount::default() })
+                        }
+                        Ok(_) => match health {
+                            Some(reason) => Err(PassFailed::HpUnavailable { reason, device: true, cancelled: abort.load(Ordering::Relaxed) }),
+                            None => Err(PassFailed::Aborted),
+                        },
+                        Err(aslt::hp::HpError::Cancelled) if health.is_none() => Err(PassFailed::Aborted),
+                        Err(error) => {
+                            let device = health.is_some() || matches!(error, aslt::hp::HpError::Device(_));
+                            let cancelled = abort.load(Ordering::Relaxed) || error == aslt::hp::HpError::Cancelled;
+                            Err(PassFailed::HpUnavailable { reason: health.unwrap_or_else(|| format!("{error:?}")), device, cancelled })
+                        }
+                    };
+                }
+
+                let a_max = (sample_rate as f32 / 2.0).min(max_freq);
+                let per_frame = aslt::bar_taps_per_frame(sample_rate, n_bars, min_freq, a_max, aslt_cfg);
+                let n_frames = aslt::frame_count(signal.len(), hop) as f64;
+                let total_taps = (per_frame.iter().sum::<f64>() * n_frames * channels as f64).max(1.0);
+                let done_taps = AtomicU64::new(0);
+                let started = Instant::now();
+                let rate_window = std::sync::Mutex::new((0.0f64, 0.0f64, 0.0f64));
+                eta_secs.store((total_taps / aslt::TAPS_PER_SEC_HINT) as usize, Ordering::Relaxed);
+                let credited: Vec<AtomicU64> = (0..n_bars).map(|_| AtomicU64::new(0)).collect();
+                let publish = |done: f64| {
+                    store_progress_max(
+                        progress,
+                        base + ((done / total_taps).clamp(0.0, 1.0) * span as f64) as usize,
+                    );
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let recent = {
+                        let mut g = rate_window.lock().unwrap_or_else(|e| e.into_inner());
+                        let (last_done, last_at, ema) = *g;
+                        if elapsed - last_at >= 1.0 && done > last_done {
+                            let inst = (done - last_done) / (elapsed - last_at);
+                            let next = if ema <= 0.0 { inst } else { ema * 0.6 + inst * 0.4 };
+                            *g = (done, elapsed, next);
+                            next
+                        } else {
+                            ema
+                        }
+                    };
+                    let rate = if recent > 0.0 {
+                        recent
+                    } else if done > total_taps * 0.02 && elapsed > 0.5 {
+                        done / elapsed
+                    } else {
+                        aslt::TAPS_PER_SEC_HINT
+                    };
+                    eta_secs.store(((total_taps - done).max(0.0) / rate) as usize, Ordering::Relaxed);
+                };
+                let raw = gpu_calib::install(|| aslt::analyze_input_codes(
+                    input, sample_rate, n_bars, min_freq, a_max, hop, aslt_cfg,
+                    &|| {
+                        cancel_seam::reached(cancel_seam::Phase::AnalysisPoll, cancel_seam::run_id(abort));
+                        !abort.load(Ordering::Relaxed)
+                    },
+                    &|bar| {
+                        cancel_seam::reached(cancel_seam::Phase::AnalysisBar, cancel_seam::run_id(abort));
+                        let cost = (per_frame[bar] * n_frames * channels as f64) as u64;
+                        let already = credited[bar].swap(cost, Ordering::Relaxed).min(cost);
+                        let done = done_taps.fetch_add(cost - already, Ordering::Relaxed) as f64 + (cost - already) as f64;
+                        publish(done);
+                    },
+                    &|bar, fraction| {
+                        let cost = per_frame[bar] * n_frames * channels as f64;
+                        let target = ((cost * fraction.clamp(0.0, 1.0) as f64) as u64).min(cost as u64);
+                        let before = credited[bar].fetch_max(target, Ordering::Relaxed);
+                        if target > before {
+                            let done = done_taps.fetch_add(target - before, Ordering::Relaxed) as f64 + (target - before) as f64;
+                            publish(done);
+                        }
+                    },
+                    &aslt_code,
+                ));
+                gpu_calib::flush();
+                if abort.load(Ordering::Relaxed) { return Err(PassFailed::Aborted); }
+                let Some(([mix, left, right], frames)) = raw.codes.filter(|(_, frames)| *frames > 0) else {
+                    return Err(PassFailed::Failed("superlet analysis produced no frames".into()));
+                };
+                let plane = |c: Vec<u16>| (!c.is_empty()).then(|| cache::PreFrames::from_v4_codes(c, frames, n_bars));
+                store_progress_max(progress, base + span);
+                return Ok(Passes {
+                    work: raw.work,
+                    mix: Vec::new(), left: Vec::new(), right: Vec::new(),
+                    codes: Some((cache::PreFrames::from_v4_codes(mix, frames, n_bars), plane(left), plane(right))),
+                });
+            }
+
+            let window = make_window(fft_size, window_fn);
+            let mut planner = FftPlanner::new();
+            let fft = planner.plan_fft_forward(padded_size);
+            let num_frames = (signal.len() - fft_size) / hop + 1;
+            let transforms = AtomicUsize::new(0);
+            let done = AtomicUsize::new(0);
+            let nf   = num_frames.max(1);
+
+            let n_octaves_pp = (log_max - log_min) / 2_f32.log10();
+            let bins_per_oct_pp = n_bars as f32 / n_octaves_pp.max(0.1);
+            let cqt_q_pp = 1.0 / (2.0_f32.powf(1.0 / bins_per_oct_pp) - 1.0);
+
+            enum PreBarPlan {
+                Cqt(CqtBar),
+                SubBin(f32),
+                Weighted {
+                    b_start: usize,
+                    weights: Vec<f32>,
+                    weight: f32,
+                },
+            }
+
+            let fscale = aslt_cfg.scale;
+            let bar_plans: Vec<PreBarPlan> = (0..n_bars)
+                .map(|bar| {
+                    if *bar_mapping == BarMappingMode::Cqt {
+                        let tc  = (bar as f32 + 0.5) / n_bars as f32;
+                        let f_c = fscale.freq_at(tc, min_freq, max_freq);
+                        let bc  = (f_c * padded_size as f32 / sample_rate as f32).clamp(1.0, half as f32 - 1.0);
+                        PreBarPlan::Cqt(cqt_bar_plan(bc, cqt_q_pp, half))
+                    } else {
+                        let t0 = bar as f32 / n_bars as f32;
+                        let t1 = (bar + 1) as f32 / n_bars as f32;
+                        let freq_lo = fscale.freq_at(t0, min_freq, max_freq);
+                        let freq_hi = fscale.freq_at(t1, min_freq, max_freq);
+                        let fbin_lo = (freq_lo * padded_size as f32 / sample_rate as f32).max(1.0);
+                        let fbin_hi = (freq_hi * padded_size as f32 / sample_rate as f32)
+                            .max(fbin_lo + 0.001).min(half as f32 - 0.001);
+                        if fbin_hi - fbin_lo <= 1.0 {
+                            PreBarPlan::SubBin((fbin_lo + fbin_hi) * 0.5)
+                        } else {
+                            let b_start = fbin_lo.floor() as usize;
+                            let b_end   = (fbin_hi.ceil() as usize).min(half - 1);
+                            let bc      = (fbin_lo + fbin_hi) * 0.5;
+                            let sigma   = ((fbin_hi - fbin_lo) * 0.5).max(0.5);
+                            let mut weight = 0.0_f32;
+                            let weights: Vec<f32> = (b_start..=b_end)
+                                .map(|b| {
+                                    let w = match bar_mapping {
+                                        BarMappingMode::FlatOverlap => {
+                                            (fbin_hi.min(b as f32 + 1.0) - fbin_lo.max(b as f32)).max(0.0)
+                                        }
+                                        BarMappingMode::Gaussian
+                                        | BarMappingMode::Cqt
+                                        | BarMappingMode::Superlet
+                                        | BarMappingMode::TrueCqt(_) => {
+                                            let center_b = b as f32 + 0.5;
+                                            (-(center_b - bc).powi(2) / (2.0 * sigma * sigma)).exp()
+                                        }
+                                    };
+                                    weight += w;
+                                    w
+                                })
+                                .collect();
+                            PreBarPlan::Weighted { b_start, weights, weight }
+                        }
+                    }
+                })
+                .collect();
+            let fft_scratch_len = fft.get_inplace_scratch_len();
+
+            use rayon::prelude::*;
+            let frames_all: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = gpu_calib::install(|| (0..num_frames)
+                .into_par_iter()
+                .map_init(
+                    || (
+                        vec![Complex { re: 0.0f32, im: 0.0 }; padded_size],
+                        vec![Complex { re: 0.0f32, im: 0.0 }; if right.is_some() { padded_size } else { 0 }],
+                        vec![Complex { re: 0.0f32, im: 0.0 }; fft_scratch_len],
+                        vec![0.0f32; half],
+                        vec![0.0f32; if right.is_some() { half } else { 0 }],
+                        vec![0.0f32; if right.is_some() { half } else { 0 }],
+                    ),
+                    |(buf_a, buf_b, fft_scratch, mix_norms, left_norms, right_norms), fi| {
+                        cancel_seam::reached(cancel_seam::Phase::FftProducer, cancel_seam::run_id(abort));
+                        if abort.load(Ordering::Relaxed) {
+                            return (Vec::new(), Vec::new(), Vec::new());
+                        }
+                        cancel_seam::reached(cancel_seam::Phase::FftProducerWork, cancel_seam::run_id(abort));
+                        let start = fi * hop;
+                        let spec_into = |sig: &[f32], buf: &mut [Complex<f32>], scratch: &mut [Complex<f32>]| {
+                            transforms.fetch_add(1, Ordering::Relaxed);
+                            let slice = &sig[start..start + fft_size];
+                            for (dst, (&s, &w)) in buf[..fft_size].iter_mut().zip(slice.iter().zip(window.iter())) {
+                                *dst = Complex { re: s * w, im: 0.0 };
+                            }
+                            buf[fft_size..].fill(Complex { re: 0.0, im: 0.0 });
+                            fft.process_with_scratch(buf, scratch);
+                        };
+
+                        spec_into(signal, buf_a, fft_scratch);
+                        match right {
+                            None => {
+                                for (dst, c) in mix_norms.iter_mut().zip(&buf_a[..half]) {
+                                    *dst = c.norm();
+                                }
+                            }
+                            Some(r) => {
+                                spec_into(r, buf_b, fft_scratch);
+                                if mutant {
+                                    transforms.fetch_add(1, Ordering::Relaxed);
+                                    let mut m: Vec<Complex<f32>> = signal[start..start + fft_size]
+                                        .iter()
+                                        .zip(&r[start..start + fft_size])
+                                        .zip(window.iter())
+                                        .map(|((x, y), w)| Complex { re: 0.5 * (x + y) * w, im: 0.0 })
+                                        .chain(std::iter::repeat_n(
+                                            Complex { re: 0.0, im: 0.0 }, padded_size - fft_size))
+                                        .collect();
+                                    fft.process(&mut m);
+                                }
+                                for (((m_dst, l_dst), r_dst), (x, y)) in mix_norms
+                                    .iter_mut()
+                                    .zip(left_norms.iter_mut())
+                                    .zip(right_norms.iter_mut())
+                                    .zip(buf_a[..half].iter().zip(&buf_b[..half]))
+                                {
+                                    let re = 0.5 * (x.re + y.re);
+                                    let im = 0.5 * (x.im + y.im);
+                                    *m_dst = (re * re + im * im).sqrt();
+                                    *l_dst = x.norm();
+                                    *r_dst = y.norm();
+                                }
+                            }
+                        }
+
+                        let to_bars = |norms: &[f32]| -> Vec<f32> {
+                            bar_plans
+                                .iter()
+                                .map(|plan| {
+                                    let mag = match plan {
+                                        PreBarPlan::Cqt(p) => {
+                                            if p.weight > 0.0 {
+                                                let mut wsum = 0.0f32;
+                                                for (&norm_b, &w) in norms[p.b_lo..p.b_lo + p.w.len()].iter().zip(&p.w) {
+                                                    wsum += norm_b * w;
+                                                }
+                                                (wsum / p.weight).max(0.0)
+                                            } else {
+                                                norms[p.fallback]
+                                            }
+                                        }
+                                        PreBarPlan::SubBin(center) => interp_sub_bin(norms, *center, interp_mode),
+                                        PreBarPlan::Weighted { b_start, weights, weight } => {
+                                            let mut wsum = 0.0_f32;
+                                            for (&norm_b, &w) in norms[*b_start..*b_start + weights.len()].iter().zip(weights) {
+                                                wsum += norm_b * w;
+                                            }
+                                            if *weight > 0.0 { wsum / *weight } else { 0.0 }
+                                        }
+                                    };
+                                    let db = 20.0 * (mag / scale).log10().max(-80.0);
+                                    ((db + 80.0) / 80.0).clamp(0.0, 1.0)
+                                })
+                                .collect()
+                        };
+
+                        let bars = to_bars(mix_norms);
+                        let l = if left_norms.is_empty() { Vec::new() } else { to_bars(left_norms) };
+                        let r = if right_norms.is_empty() { Vec::new() } else { to_bars(right_norms) };
+
+                        let c = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        store_progress_max(progress, base + (c * span / nf).min(span));
+                        (bars, l, r)
+                    },
+                )
+                .collect());
+
+            if abort.load(Ordering::Relaxed) { return Err(PassFailed::Aborted); }
+            store_progress_max(progress, base + span);
+
+            let mut out = Passes {
+                mix: Vec::with_capacity(num_frames),
+                left: Vec::new(),
+                right: Vec::new(),
+                codes: None,
+                work: aslt::WorkCount {
+                    frame_transforms: transforms.load(Ordering::Relaxed) as u64,
+                    ..Default::default()
+                },
+            };
+            if joint {
+                out.left.reserve(num_frames);
+                out.right.reserve(num_frames);
+            }
+            for (m, l, r) in frames_all {
+                out.mix.push(m);
+                if joint {
+                    out.left.push(l);
+                    out.right.push(r);
+                }
+            }
+            Ok(out)
+        };
+
+        let identity = settings_for(
+            path, n_bars, fft_size, pad_factor, overlap, window_fn, min_freq, max_freq,
+            bar_mapping, interp_mode, dsd_rate, aslt_cfg, pre_fps,
+        )
+        .with_numerics(numerics)
+        .identity();
+        let span = 100 - PROG_LOUDNESS_END - 1;
+        let base = PROG_LOUDNESS_END + 1;
+        if lr.is_some() {
+            all_mono = Vec::new();
+        }
+        let input = match lr.as_ref() {
+            Some((l, r)) => aslt::Input::Joint { left: l, right: r },
+            None => aslt::Input::Mono(&all_mono),
+        };
+        let joint = input.is_joint();
+
+        let got = match run_pass(input, base, span) {
+            Ok(p) => p,
+            Err(PassFailed::Aborted) => return PreMessage::Aborted,
+            Err(PassFailed::Failed(e)) => return PreMessage::Error(e),
+            Err(PassFailed::HpUnavailable { reason, device, cancelled }) => return PreMessage::HpUnavailable { reason, device, cancelled },
+        };
+        drop(all_mono);
+        drop(lr);
+
+        let frame_rate = match bar_mapping {
+            BarMappingMode::TrueCqt(cfg) => cfg.frame_rate as f64,
+            _ => sample_rate as f64 / hop as f64,
+        };
+        let settings = settings_for(
+            path, n_bars, fft_size, pad_factor, overlap, window_fn, min_freq, max_freq,
+            bar_mapping, interp_mode, dsd_rate, aslt_cfg, pre_fps,
+        ).with_numerics(numerics);
+        let record = settings.record(sample_rate);
+        let Passes { mix, left, right, work, codes } = got;
+        let (derived, coded_l, coded_r) = match codes {
+            Some((m, l, r)) => (m, l, r),
+            None => (cache::PreFrames::from_analysis(&mix), None, None),
+        };
+        drop(mix);
+
+        let desc = store::Descriptor { record: record.clone(), source: source.snapshot.clone() };
+        let stem = settings.stem();
+        let kept = (want_stereo && !fresh)
+            .then(|| store.as_ref().and_then(|st| lookup_generation(st, &stem, &desc, n_bars)))
+            .flatten()
+            .filter(|(_, inst, _)| inst.envelope.decoded == decoded)
+            .filter(|(f, ..)| f.len() == derived.len() && f.bars() == derived.bars());
+        let cancelled = || abort.load(Ordering::Relaxed);
+        let (compact, mix_bytes) = match kept {
+            Some((existing, kept_pin, payload)) => {
+                drop(kept_pin);
+                drop(derived);
+                (existing, Some(payload))
+            }
+            None => {
+                let bytes = (store.is_some() && !cancelled() && !derived.is_empty()).then(|| derived.to_bytes_with(record.as_bytes(), None));
+                if bytes.is_some() {
+                    cache::fault::run(cache::fault::Hook::CacheEncoded);
+                }
+                (derived, bytes.map(store::Payload::from))
+            }
+        };
+
+        let has_pair = (coded_l.is_some() && coded_r.is_some()) || (!left.is_empty() && !right.is_empty());
+        let stereo = if joint && has_pair {
+            let l = coded_l.unwrap_or_else(|| cache::PreFrames::from_analysis(&left));
+            drop(left);
+            let r = coded_r.unwrap_or_else(|| cache::PreFrames::from_analysis(&right));
+            drop(right);
+            stereo::Stereo::new(l, r).filter(|p| !p.is_empty()).map(Box::new)
+        } else {
+            None
+        };
+        let lr_bytes = match (&stereo, &mix_bytes) {
+            (Some(p), Some(_)) if !cancelled() => {
+                let b = stereo::encode(identity, &compact, p);
+                cache::fault::run(cache::fault::Hook::SidecarEncoded);
+                Some(b)
+            }
+            _ => None,
+        };
+        cache::fault::run(cache::fault::Hook::Committing);
+        let published = match (&store, &mix_bytes) {
+            (Some(st), Some(mix)) => match st.publish(&desc, &settings.canonical(), decoded, mix, lr_bytes.as_deref(), &mut source, &cancelled) {
+                Ok(p) => Some(p),
+                Err(store::PublishError::SourceChanged { cleanup_pending }) => {
+                    return PreMessage::Error(format!(
+                        "the file changed while it was being analysed; nothing was cached or shown{}",
+                        if cleanup_pending { " (an uncommitted copy is left for a later cleanup)" } else { "" },
+                    ));
+                }
+                Err(store::PublishError::SourceCheck { error, cleanup_pending }) => {
+                    return PreMessage::Error(format!(
+                        "could not confirm the file was unchanged ({error}); nothing was cached or shown{}",
+                        if cleanup_pending { " (an uncommitted copy is left for a later cleanup)" } else { "" },
+                    ));
+                }
+                Err(store::PublishError::Cancelled { .. }) => None,
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        drop(mix_bytes);
+        drop(lr_bytes);
+
+        progress.store(100, Ordering::Relaxed);
+        eta_secs.store(0, Ordering::Relaxed);
+        PreMessage::Done {
+            frames: compact,
+            stereo,
+            frame_rate,
+            waveform,
+            analysis,
+            meta: Box::new(DoneMeta {
+                work,
+                unit: unit.to_path_buf(),
+                identity,
+                source: source.snapshot.clone(),
+                published,
+                store,
+            }),
+        }
+    }
+
+    fn assert_pre_message_bit_identical(old: &PreMessage, new: &PreMessage, ctx: &str) {
+        match (old, new) {
+            (
+                PreMessage::Done {
+                    frames: fo,
+                    stereo: so,
+                    frame_rate: fro,
+                    waveform: wo,
+                    analysis: ao,
+                    meta: mo,
+                },
+                PreMessage::Done {
+                    frames: fn_,
+                    stereo: sn,
+                    frame_rate: frn,
+                    waveform: wn,
+                    analysis: an,
+                    meta: mn,
+                },
+            ) => {
+                assert_eq!(fro.to_bits(), frn.to_bits(), "[{ctx}] frame_rate bit mismatch");
+                assert_eq!(wo.len(), wn.len(), "[{ctx}] waveform len mismatch");
+                for (i, (&a, &b)) in wo.iter().zip(wn.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "[{ctx}] waveform[{i}] bit mismatch");
+                }
+                assert_eq!(ao.integrated_lufs.to_bits(), an.integrated_lufs.to_bits(), "[{ctx}] integrated_lufs bit mismatch");
+                assert_eq!(ao.dr_score, an.dr_score, "[{ctx}] dr_score mismatch");
+                assert_eq!(ao.peak_dbfs.to_bits(), an.peak_dbfs.to_bits(), "[{ctx}] peak_dbfs bit mismatch");
+                assert_eq!(ao.clip_count, an.clip_count, "[{ctx}] clip_count mismatch");
+                assert_eq!(ao.clip_positions.len(), an.clip_positions.len(), "[{ctx}] clip_positions len mismatch");
+                for (i, (&a, &b)) in ao.clip_positions.iter().zip(an.clip_positions.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "[{ctx}] clip_positions[{i}] bit mismatch");
+                }
+                assert_eq!(ao.bpm.to_bits(), an.bpm.to_bits(), "[{ctx}] bpm bit mismatch");
+                assert_eq!(ao.key_name, an.key_name, "[{ctx}] key_name mismatch");
+                assert_eq!(ao.loudness_history.len(), an.loudness_history.len(), "[{ctx}] loudness_history len mismatch");
+                for (i, (&a, &b)) in ao.loudness_history.iter().zip(an.loudness_history.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "[{ctx}] loudness_history[{i}] bit mismatch");
+                }
+                assert_eq!(fo.len(), fn_.len(), "[{ctx}] mix frames len mismatch");
+                assert_eq!(fo.bars(), fn_.bars(), "[{ctx}] mix bars mismatch");
+                for r in 0..fo.len() {
+                    assert_eq!(fo.row(r), fn_.row(r), "[{ctx}] mix row {r} u16 codes mismatch");
+                }
+                assert_eq!(so.is_some(), sn.is_some(), "[{ctx}] stereo presence mismatch");
+                if let (Some(so), Some(sn)) = (so, sn) {
+                    assert_eq!(so.left().len(), sn.left().len(), "[{ctx}] left len mismatch");
+                    assert_eq!(so.right().len(), sn.right().len(), "[{ctx}] right len mismatch");
+                    for r in 0..so.left().len() {
+                        assert_eq!(so.left().row(r), sn.left().row(r), "[{ctx}] left row {r} mismatch");
+                        assert_eq!(so.right().row(r), sn.right().row(r), "[{ctx}] right row {r} mismatch");
+                    }
+                }
+                assert_eq!(mo.work, mn.work, "[{ctx}] WorkCount mismatch");
+                assert_eq!(mo.identity, mn.identity, "[{ctx}] identity mismatch");
+            }
+            (PreMessage::Error(eo), PreMessage::Error(en)) => {
+                assert_eq!(eo, en, "[{ctx}] Error mismatch");
+            }
+            _ => panic!("[{ctx}] PreMessage variant mismatch"),
+        }
+    }
+
+    #[test]
+    fn v163r2_piece4_exact_parity_against_3a03dc0() {
+        let tmp = std::env::temp_dir().join(format!("moosik_v163r2_p4_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let write_stereo_i16 = |path: &Path, sr: u32, left: &[i16], right: &[i16]| {
+            let mut data = Vec::with_capacity(left.len() * 4);
+            for (&l, &r) in left.iter().zip(right.iter()) {
+                data.extend_from_slice(&l.to_le_bytes());
+                data.extend_from_slice(&r.to_le_bytes());
+            }
+            let mut out = Vec::with_capacity(44 + data.len());
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+            out.extend_from_slice(b"WAVEfmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&sr.to_le_bytes());
+            out.extend_from_slice(&(sr * 4).to_le_bytes());
+            out.extend_from_slice(&4u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+            std::fs::write(path, out).unwrap();
+        };
+
+        // 1. 7.0s stereo 192 kHz signal with >500 clipped samples (exercises clip cap + norm_limit < 25% of half!)
+        let sr192 = 192_000u32;
+        let n192 = (sr192 as usize) * 7 + 517;
+        let mut l192 = Vec::with_capacity(n192);
+        let mut r192 = Vec::with_capacity(n192);
+        for i in 0..n192 {
+            let t = i as f32 / sr192 as f32;
+            let env = if (i / 48_000) % 2 == 0 { 0.85 } else { 0.25 };
+            let mut lv = env * ((std::f32::consts::TAU * 440.0 * t).sin() * 0.6
+                + (std::f32::consts::TAU * 3520.0 * t).sin() * 0.3
+                + (std::f32::consts::TAU * 14_000.0 * t).sin() * 0.1);
+            let mut rv = env * ((std::f32::consts::TAU * 554.37 * t).sin() * 0.55
+                + (std::f32::consts::TAU * 2217.46 * t).sin() * 0.3
+                + (std::f32::consts::TAU * 18_500.0 * t).sin() * 0.15);
+            if i % 1000 == 13 {
+                // i16::MIN / 32768.0 == -1.0 -> abs() == 1.0 >= 0.9999!
+                lv = -1.0;
+                rv = -1.0;
+            }
+            l192.push(if lv <= -1.0 { i16::MIN } else { (lv.clamp(-1.0, 1.0) * 32_767.0) as i16 });
+            r192.push(if rv <= -1.0 { i16::MIN } else { (rv.clamp(-1.0, 1.0) * 32_767.0) as i16 });
+        }
+        let wav192 = tmp.join("synth_192k.wav");
+        write_stereo_i16(&wav192, sr192, &l192, &r192);
+        drop(l192);
+        drop(r192);
+
+        let aslt_cfg = aslt::AsltPreset::Standard.config();
+        let abort = Arc::new(AtomicBool::new(false));
+        let hp_att = hp::Attempt::default();
+
+        for (label, mapping, interp, max_f, stereo_req, pad) in [
+            ("192k_cqt_joint", BarMappingMode::Cqt, InterpolationMode::None, 20_000.0, StereoRequest::Joint, 4),
+            ("192k_cqt_mix", BarMappingMode::Cqt, InterpolationMode::None, 20_000.0, StereoRequest::MixOnly, 4),
+            ("192k_gauss_lanczos_joint", BarMappingMode::Gaussian, InterpolationMode::Lanczos, 20_000.0, StereoRequest::Joint, 2),
+            ("192k_flat_akima_mix", BarMappingMode::FlatOverlap, InterpolationMode::Akima, 22_000.0, StereoRequest::MixOnly, 2),
+            ("192k_gauss_pchip_mix", BarMappingMode::Gaussian, InterpolationMode::Pchip, 16_000.0, StereoRequest::MixOnly, 2),
+            ("192k_superlet_joint", BarMappingMode::Superlet, InterpolationMode::CatmullRom, 20_000.0, StereoRequest::Joint, 2),
+        ] {
+            let store_o = Arc::new(store::Store::open(&tmp.join(format!("st_o_{label}"))).unwrap());
+            let store_n = Arc::new(store::Store::open(&tmp.join(format!("st_n_{label}"))).unwrap());
+            let unit_o = tmp.join(format!("u_o_{label}.spectrumcache"));
+            let unit_n = tmp.join(format!("u_n_{label}.spectrumcache"));
+            let prog_o = Arc::new(AtomicUsize::new(0));
+            let prog_n = Arc::new(AtomicUsize::new(0));
+            let eta_o = Arc::new(AtomicUsize::new(usize::MAX));
+            let eta_n = Arc::new(AtomicUsize::new(usize::MAX));
+
+            let old_res = old_3a03dc0_preprocess_file_mode(
+                &wav192, &unit_o, Some(store_o), true, sr192, 256, &prog_o, 4096,
+                pad, 0.75, &WindowFn::Hann, 20.0, max_f, &interp, &mapping, 88_200,
+                &aslt_cfg, 60.0, &abort, &eta_o, stereo_req, Numerics::Standard, &hp_att,
+            );
+            let new_res = preprocess_file_mode(
+                &wav192, &unit_n, Some(store_n), true, sr192, 256, &prog_n, 4096,
+                pad, 0.75, &WindowFn::Hann, 20.0, max_f, &interp, &mapping, 88_200,
+                &aslt_cfg, 60.0, &abort, &eta_n, stereo_req, Numerics::Standard, &hp_att,
+            );
+            assert_pre_message_bit_identical(&old_res, &new_res, label);
+        }
+
+        // 2. Short audio error parity (< 4096 samples):
+        let wav_short = tmp.join("short.wav");
+        write_stereo_i16(&wav_short, 48_000, &vec![100i16; 2000], &vec![-100i16; 2000]);
+        let prog_s = Arc::new(AtomicUsize::new(0));
+        let eta_s = Arc::new(AtomicUsize::new(0));
+        let old_err = old_3a03dc0_preprocess_file_mode(
+            &wav_short, &tmp.join("s_o"), None, true, 48_000, 128, &prog_s, 4096,
+            2, 0.75, &WindowFn::Hann, 20.0, 20_000.0, &InterpolationMode::None, &BarMappingMode::Superlet,
+            88_200, &aslt_cfg, 60.0, &abort, &eta_s, StereoRequest::Joint, Numerics::Standard, &hp_att,
+        );
+        let new_err = preprocess_file_mode(
+            &wav_short, &tmp.join("s_n"), None, true, 48_000, 128, &prog_s, 4096,
+            2, 0.75, &WindowFn::Hann, 20.0, 20_000.0, &InterpolationMode::None, &BarMappingMode::Superlet,
+            88_200, &aslt_cfg, 60.0, &abort, &eta_s, StereoRequest::Joint, Numerics::Standard, &hp_att,
+        );
+        assert_pre_message_bit_identical(&old_err, &new_err, "short_error");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "Piece 4 F1 end-to-end same-executable alternating Old/New benchmark"]
+    fn v163r2_piece4_f1_ab_bench() {
+        fn proc_private_bytes() -> u64 {
+            use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            unsafe {
+                GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb);
+            }
+            pmc.PagefileUsage as u64
+        }
+
+        fn measure_peak_delta_mib<T>(f: impl FnOnce() -> T) -> (T, f64, f64) {
+            let base = proc_private_bytes();
+            let stop = Arc::new(AtomicBool::new(false));
+            let peak = Arc::new(std::sync::atomic::AtomicU64::new(base));
+            let s2 = Arc::clone(&stop);
+            let p2 = Arc::clone(&peak);
+            let sampler = std::thread::spawn(move || {
+                while !s2.load(Ordering::Relaxed) {
+                    let cur = proc_private_bytes();
+                    p2.fetch_max(cur, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+            });
+            let t0 = Instant::now();
+            let out = f();
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let end_cur = proc_private_bytes();
+            peak.fetch_max(end_cur, Ordering::Relaxed);
+            stop.store(true, Ordering::Relaxed);
+            let _ = sampler.join();
+            let pk = peak.load(Ordering::Relaxed);
+            let delta_mib = pk.saturating_sub(base) as f64 / (1024.0 * 1024.0);
+            (out, ms, delta_mib)
+        }
+
+        let song48 = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Vocaloid\01_02_退廃的人生讃歌.flac");
+        let song192 = Path::new(r"C:\Users\PC\Documents\ASYN\Audio Archive\Classical\06. 12 Études, Op. 10_ No. 6 in E-Flat Minor _Lament_.flac");
+        assert!(song48.is_file(), "missing song48");
+        assert!(song192.is_file(), "missing song192");
+
+        let tmp = std::env::temp_dir().join(format!("moosik_v163r2_p4_f1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let aslt_cfg = aslt::AsltPreset::Standard.config();
+        let abort = Arc::new(AtomicBool::new(false));
+        let hp_att = hp::Attempt::default();
+
+        let cases: &[(&str, &Path, u32, BarMappingMode, usize, usize, StereoRequest)] = &[
+            // Exact Phase 1 F1 FFT-CQT (1024 bars, 8192*16 at 48k, 32768*16 at 192k, max_freq=24000, overlap=0.875):
+            ("f1_48k_cqt_mix", song48, 48_000, BarMappingMode::Cqt, 8192, 16, StereoRequest::MixOnly),
+            ("f1_48k_cqt_joint", song48, 48_000, BarMappingMode::Cqt, 8192, 16, StereoRequest::Joint),
+            ("f1_192k_cqt_mix", song192, 192_000, BarMappingMode::Cqt, 32768, 16, StereoRequest::MixOnly),
+            ("f1_192k_cqt_joint", song192, 192_000, BarMappingMode::Cqt, 32768, 16, StereoRequest::Joint),
+            // Exact Phase 1 F1 Standard Superlet CPU (1024 bars, 60 fps) on 48k (MixOnly & Joint):
+            ("f1_48k_superlet_mix", song48, 48_000, BarMappingMode::Superlet, 8192, 16, StereoRequest::MixOnly),
+            ("f1_48k_superlet_joint", song48, 48_000, BarMappingMode::Superlet, 8192, 16, StereoRequest::Joint),
+        ];
+
+        for &(label, song, sr, ref mapping, fft_sz, pad, stereo_req) in cases {
+            // Warm OS page cache for this FLAC file before alternating pairs:
+            let _ = std::fs::read(song);
+
+            let mut old_ms = Vec::new();
+            let mut new_ms = Vec::new();
+            let mut old_pk = Vec::new();
+            let mut new_pk = Vec::new();
+
+            for pair in 0..3 {
+                let st_o_dir = tmp.join(format!("st_{label}_o_{pair}"));
+                let st_n_dir = tmp.join(format!("st_{label}_n_{pair}"));
+                let st_o = Arc::new(store::Store::open(&st_o_dir).unwrap());
+                let st_n = Arc::new(store::Store::open(&st_n_dir).unwrap());
+                let unit_o = st_o_dir.join("u.spectrumcache");
+                let unit_n = st_n_dir.join("u.spectrumcache");
+
+                let run_old = || {
+                    let prog = Arc::new(AtomicUsize::new(0));
+                    let eta = Arc::new(AtomicUsize::new(usize::MAX));
+                    measure_peak_delta_mib(|| {
+                        old_3a03dc0_preprocess_file_mode(
+                            song, &unit_o, Some(st_o), true, sr, 1024, &prog, fft_sz,
+                            pad, 0.875, &WindowFn::Hann, DEFAULT_MIN_FREQ, DEFAULT_MAX_FREQ, &InterpolationMode::None,
+                            mapping, 88_200, &aslt_cfg, 60.0, &abort, &eta, stereo_req,
+                            Numerics::Standard, &hp_att,
+                        )
+                    })
+                };
+                let run_new = || {
+                    let prog = Arc::new(AtomicUsize::new(0));
+                    let eta = Arc::new(AtomicUsize::new(usize::MAX));
+                    measure_peak_delta_mib(|| {
+                        preprocess_file_mode(
+                            song, &unit_n, Some(st_n), true, sr, 1024, &prog, fft_sz,
+                            pad, 0.875, &WindowFn::Hann, DEFAULT_MIN_FREQ, DEFAULT_MAX_FREQ, &InterpolationMode::None,
+                            mapping, 88_200, &aslt_cfg, 60.0, &abort, &eta, stereo_req,
+                            Numerics::Standard, &hp_att,
+                        )
+                    })
+                };
+
+                // Note: never hold two decoded songs in memory at once; verify row hashes + analysis fields,
+                // dropping each PreMessage immediately after extracting small summary digests!
+                let summarize = |msg: PreMessage| -> (u64, u64, TrackAnalysis, Vec<f32>, aslt::WorkCount) {
+                    match msg {
+                        PreMessage::Done { frames, stereo, waveform, analysis, meta, .. } => {
+                            use std::hash::{Hash, Hasher};
+                            let mut hm = std::collections::hash_map::DefaultHasher::new();
+                            frames.len().hash(&mut hm);
+                            frames.bars().hash(&mut hm);
+                            for r in 0..frames.len() {
+                                frames.row(r).unwrap().hash(&mut hm);
+                            }
+                            let mut hs = std::collections::hash_map::DefaultHasher::new();
+                            if let Some(st) = stereo {
+                                for r in 0..st.left().len() {
+                                    st.left().row(r).unwrap().hash(&mut hs);
+                                    st.right().row(r).unwrap().hash(&mut hs);
+                                }
+                            }
+                            (hm.finish(), hs.finish(), analysis, waveform, meta.work)
+                        }
+                        other => panic!("[{label}] expected Done, got {}", match other {
+                            PreMessage::Aborted => "Aborted",
+                            PreMessage::Error(_) => "Error",
+                            PreMessage::HpUnavailable { .. } => "HpUnavailable",
+                            PreMessage::Done { .. } => unreachable!(),
+                        }),
+                    }
+                };
+
+                let ((so, to_ms, po_mib), (sn, tn_ms, pn_mib), order) = if pair % 2 == 0 {
+                    let (mo, to_ms, po_mib) = run_old();
+                    let so = summarize(mo);
+                    let (mn, tn_ms, pn_mib) = run_new();
+                    let sn = summarize(mn);
+                    ((so, to_ms, po_mib), (sn, tn_ms, pn_mib), "old->new")
+                } else {
+                    let (mn, tn_ms, pn_mib) = run_new();
+                    let sn = summarize(mn);
+                    let (mo, to_ms, po_mib) = run_old();
+                    let so = summarize(mo);
+                    ((so, to_ms, po_mib), (sn, tn_ms, pn_mib), "new->old")
+                };
+
+                assert_eq!(so.0, sn.0, "[{label}] mix u16 hash mismatch");
+                assert_eq!(so.1, sn.1, "[{label}] stereo u16 hash mismatch");
+                assert_eq!(so.2.integrated_lufs.to_bits(), sn.2.integrated_lufs.to_bits(), "[{label}] lufs mismatch");
+                assert_eq!(so.2.dr_score, sn.2.dr_score, "[{label}] dr mismatch");
+                assert_eq!(so.2.peak_dbfs.to_bits(), sn.2.peak_dbfs.to_bits(), "[{label}] peak mismatch");
+                assert_eq!(so.2.clip_count, sn.2.clip_count, "[{label}] clip_count mismatch");
+                assert_eq!(so.2.bpm.to_bits(), sn.2.bpm.to_bits(), "[{label}] bpm mismatch");
+                assert_eq!(so.2.key_name, sn.2.key_name, "[{label}] key mismatch");
+                for (a, b) in so.3.iter().zip(sn.3.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "[{label}] waveform bit mismatch");
+                }
+                assert_eq!(so.4, sn.4, "[{label}] work mismatch");
+
+                let _ = std::fs::remove_dir_all(&st_o_dir);
+                let _ = std::fs::remove_dir_all(&st_n_dir);
+
+                println!(
+                    "PIECE4_PAIR [{label:<24} pair#{} {order}]: time {to_ms:8.1} -> {tn_ms:8.1} ms ({:.2}x, {:+.1} ms) | peak_delta {po_mib:6.1} -> {pn_mib:6.1} MiB ({:+.1} MiB) | bit_diffs=0",
+                    pair + 1,
+                    to_ms / tn_ms,
+                    tn_ms - to_ms,
+                    pn_mib - po_mib,
+                );
+                old_ms.push(to_ms);
+                new_ms.push(tn_ms);
+                old_pk.push(po_mib);
+                new_pk.push(pn_mib);
+            }
+
+            let mw = |v: &mut [f64]| -> (f64, f64) {
+                v.sort_by(f64::total_cmp);
+                (v[v.len() / 2], *v.last().unwrap())
+            };
+            let (om, ow) = mw(&mut old_ms);
+            let (nm, nw) = mw(&mut new_ms);
+            let (opm, opw) = mw(&mut old_pk);
+            let (npm, npw) = mw(&mut new_pk);
+            println!(
+                "PIECE4_SUMMARY [{label:<24}]: time med={om:8.1} worst={ow:8.1} -> med={nm:8.1} worst={nw:8.1} ms ({:.2}x, {:+.1} ms) | peak_delta med={opm:6.1} worst={opw:6.1} -> med={npm:6.1} worst={npw:6.1} MiB ({:+.1} MiB)",
+                om / nm,
+                nm - om,
+                npm - opm,
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

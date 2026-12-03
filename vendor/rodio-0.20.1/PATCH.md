@@ -37,3 +37,19 @@ and its two constructors in `decoder/mod.rs`:
 The demuxer is still responsible for providing enough pre-roll and correct packet
 trims/timestamps. This consumer cannot invent correct history when a container
 reader begins too late. No audio device or hardware test is implied by unit tests.
+
+## 1.6.3: a format change ends the frame; a stream without a device
+
+* `queue.rs`: where the next sound in a queue has another sample rate or
+  channel count, the queue gives `None` at the boundary until the format is
+  asked for again, so the mixer's converter never reads a sample of the new
+  sound in the old format. Same format, or a reader that never asks for the
+  format: as upstream. `source/uniform.rs` takes that `None` as the end of
+  its frame and reads the format again (bounded, so a source flipping format
+  without samples cannot hold the audio thread).
+* `stream.rs`: `OutputStream::detached(channels, rate)` makes a stream with no
+  device behind it and returns its `DynamicMixer`, which Moosik's own
+  exclusive output renders at the rate it opened the DAC at (Upsampled
+  output). `OutputStreamHandle::sample_rate()` and
+  `DynamicMixer::sample_rate()` report the rate a stream runs at.
+* Existing streams and sinks behave as before.

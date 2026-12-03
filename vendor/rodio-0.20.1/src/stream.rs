@@ -14,7 +14,8 @@ use cpal::{Sample, SupportedStreamConfig};
 /// If this is dropped playback will end & attached `OutputStreamHandle`s will no longer work.
 pub struct OutputStream {
     mixer: Arc<DynamicMixerController<f32>>,
-    _stream: cpal::Stream,
+    /// None for a detached stream (Moosik patch, 1.6.3): see `OutputStream::detached`.
+    _stream: Option<cpal::Stream>,
 }
 
 /// More flexible handle to a `OutputStream` that provides playback.
@@ -45,7 +46,7 @@ impl OutputStream {
     ) -> Result<(Self, OutputStreamHandle), StreamError> {
         let (mixer, _stream) = device.try_new_output_stream_config(config)?;
         _stream.play().map_err(StreamError::PlayStreamError)?;
-        let out = Self { mixer, _stream };
+        let out = Self { mixer, _stream: Some(_stream) };
         let handle = OutputStreamHandle {
             mixer: Arc::downgrade(&out.mixer),
         };
@@ -76,7 +77,31 @@ impl OutputStream {
     }
 }
 
+impl OutputStream {
+    /// A mixer with no device behind it (Moosik patch, 1.6.3): the caller
+    /// pulls the returned `DynamicMixer` and renders it itself (Moosik's own
+    /// exclusive output at a chosen rate). Sinks made from the handle work as
+    /// on any stream; dropping the `OutputStream` ends the handle as usual.
+    pub fn detached(
+        channels: u16,
+        sample_rate: u32,
+    ) -> (Self, OutputStreamHandle, dynamic_mixer::DynamicMixer<f32>) {
+        let (mixer, source) = dynamic_mixer::mixer::<f32>(channels, sample_rate);
+        let out = Self { mixer, _stream: None };
+        let handle = OutputStreamHandle {
+            mixer: Arc::downgrade(&out.mixer),
+        };
+        (out, handle, source)
+    }
+}
+
 impl OutputStreamHandle {
+    /// The rate of the stream this handle plays into, as it was opened
+    /// (Moosik patch, 1.6.3); None once the stream is gone.
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.mixer.upgrade().map(|m| m.sample_rate())
+    }
+
     /// Plays a source with a device until it ends.
     pub fn play_raw<S>(&self, source: S) -> Result<(), PlayError>
     where

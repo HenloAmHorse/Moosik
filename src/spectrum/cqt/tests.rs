@@ -2614,3 +2614,289 @@ fn bench_cqt_ab_real_music() {
         track216_old - track216_new
     );
 }
+
+fn v162_kernel(
+    bin: Bin,
+    n: usize,
+    sr: u32,
+    window: Window,
+    should_continue: &dyn Fn() -> bool,
+) -> Result<Vec<Complex<f64>>, Error> {
+    let mut spectrum = zeroed::<Complex<f64>>(n)?;
+    let mut sum = 0.0;
+    if 2 * bin.half < n {
+        for i in 0..=bin.half {
+            if i % 4096 == 0 {
+                poll(should_continue)?;
+            }
+            let j = i as f64 - bin.half as f64;
+            let w = window.at(PI * j / bin.half as f64);
+            sum += w;
+            spectrum[bin.half - i].re = w;
+        }
+        for i in (bin.half + 1)..=2 * bin.half {
+            if i % 4096 == 0 {
+                poll(should_continue)?;
+            }
+            let j = i as f64 - bin.half as f64;
+            let w = window.at(PI * j / bin.half as f64);
+            sum += w;
+            spectrum[n + bin.half - i].re = w;
+        }
+        let gain = 2.0 / sum;
+        for i in 0..=bin.half {
+            if i % 4096 == 0 {
+                poll(should_continue)?;
+            }
+            let j = i as f64 - bin.half as f64;
+            let at = bin.half - i;
+            let amplitude = gain * spectrum[at].re;
+            let angle = -TAU * bin.frequency * j / f64::from(sr);
+            spectrum[at] = Complex::new(amplitude * angle.cos(), amplitude * angle.sin());
+        }
+        for i in (bin.half + 1)..=2 * bin.half {
+            if i % 4096 == 0 {
+                poll(should_continue)?;
+            }
+            let j = i as f64 - bin.half as f64;
+            let at = n + bin.half - i;
+            let amplitude = gain * spectrum[at].re;
+            let angle = -TAU * bin.frequency * j / f64::from(sr);
+            spectrum[at] = Complex::new(amplitude * angle.cos(), amplitude * angle.sin());
+        }
+    } else {
+        for i in 0..=2 * bin.half {
+            if i % 4096 == 0 {
+                poll(should_continue)?;
+            }
+            let j = i as f64 - bin.half as f64;
+            let w = window.at(PI * j / bin.half as f64);
+            sum += w;
+            let at = (n + bin.half - i) % n;
+            spectrum[at].re = w;
+        }
+        let gain = 2.0 / sum;
+        for i in 0..=2 * bin.half {
+            if i % 4096 == 0 {
+                poll(should_continue)?;
+            }
+            let j = i as f64 - bin.half as f64;
+            let at = (n + bin.half - i) % n;
+            let amplitude = gain * spectrum[at].re;
+            let angle = -TAU * bin.frequency * j / f64::from(sr);
+            spectrum[at] = Complex::new(amplitude * angle.cos(), amplitude * angle.sin());
+        }
+    }
+    Ok(spectrum)
+}
+
+#[test]
+fn kernel_symmetry_matches_v162_bit_for_bit_across_all_windows_and_bins() {
+    let sr = 48_000u32;
+    for window in [Window::Hann, Window::Hamming, Window::Blackman, Window::BlackmanHarris] {
+        let cfg = Config {
+            bins_per_octave: 48,
+            window,
+            frame_rate: 180.0,
+            bass_limit_s: None,
+        };
+        for idx in (0..1024).step_by(31) {
+            let freq = 20.0 * (24_000.0_f64 / 20.0).powf((idx as f64 + 0.5) / 1024.0);
+            let half = cfg.half_support(freq, sr).ceil() as usize;
+            let n = (2 * half + 1).next_power_of_two();
+            let bin = Bin { index: idx, half, frequency: freq };
+            let k_old = v162_kernel(bin, n, sr, window, &|| true).unwrap();
+            let k_new = kernel(bin, n, sr, window, &|| true).unwrap();
+            assert_eq!(k_old.len(), k_new.len());
+            for (ti, (&a, &b)) in k_old.iter().zip(&k_new).enumerate() {
+                assert_eq!(
+                    (a.re.to_bits(), a.im.to_bits()),
+                    (b.re.to_bits(), b.im.to_bits()),
+                    "window={window:?} bin={idx} freq={freq} tap={ti}: v162={a:?} new={b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "same-binary 5-pair alternating A/B benchmark for v1.6.2 vs new CQT kernel synthesis across all 1024 bars"]
+fn v162_cqt_kernel_bit_identical_and_ab_bench() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let sr = 48_000u32;
+    let bars = 1024usize;
+    let cfg = Config::default(); // 48 bpo, Blackman, 180 fps
+    let bins: Vec<(Bin, usize)> = (0..bars)
+        .map(|i| {
+            let frequency = 20.0 * (24_000.0_f64 / 20.0).powf((i as f64 + 0.5) / bars as f64);
+            let half = cfg.half_support(frequency, sr).ceil() as usize;
+            let n = (2 * half + 1).next_power_of_two();
+            (Bin { index: i, half, frequency }, n)
+        })
+        .collect();
+
+    println!(
+        "\n=== CQT Kernel Synthesis A/B Benchmark (1024 bars @ 48 kHz, Blackman, 48 bpo) ==="
+    );
+
+    let run_old = || -> (f64, u64) {
+        let t0 = Instant::now();
+        let mut xor = 0u64;
+        for &(bin, n) in &bins {
+            let k = v162_kernel(black_box(bin), n, sr, cfg.window, &|| true).unwrap();
+            xor ^= k[0].re.to_bits() ^ k[bin.half].re.to_bits().rotate_left(13) ^ k[n - 1].im.to_bits().rotate_left(29);
+        }
+        (t0.elapsed().as_secs_f64() * 1e3, xor)
+    };
+
+    let run_new = || -> (f64, u64) {
+        let t0 = Instant::now();
+        let mut xor = 0u64;
+        for &(bin, n) in &bins {
+            let k = kernel(black_box(bin), n, sr, cfg.window, &|| true).unwrap();
+            xor ^= k[0].re.to_bits() ^ k[bin.half].re.to_bits().rotate_left(13) ^ k[n - 1].im.to_bits().rotate_left(29);
+        }
+        (t0.elapsed().as_secs_f64() * 1e3, xor)
+    };
+
+    // Warmup & full bit-for-bit check across all 1024 kernels
+    for &(bin, n) in &bins {
+        let ko = v162_kernel(bin, n, sr, cfg.window, &|| true).unwrap();
+        let kn = kernel(bin, n, sr, cfg.window, &|| true).unwrap();
+        for (a, b) in ko.iter().zip(&kn) {
+            assert_eq!(a.re.to_bits(), b.re.to_bits());
+            assert_eq!(a.im.to_bits(), b.im.to_bits());
+        }
+    }
+
+    let mut old_ms = Vec::with_capacity(5);
+    let mut new_ms = Vec::with_capacity(5);
+    for pair in 0..5 {
+        let (to, tn) = if pair % 2 == 0 {
+            let (to, xo) = run_old();
+            let (tn, xn) = run_new();
+            assert_eq!(xo, xn);
+            (to, tn)
+        } else {
+            let (tn, xn) = run_new();
+            let (to, xo) = run_old();
+            assert_eq!(xo, xn);
+            (to, tn)
+        };
+        println!(
+            "  pair {} ({}): v162={to:.2}ms, new={tn:.2}ms ({:.2}x, bit_diffs=0)",
+            pair + 1,
+            if pair % 2 == 0 { "v162->new" } else { "new->v162" },
+            to / tn
+        );
+        old_ms.push(to);
+        new_ms.push(tn);
+    }
+    old_ms.sort_by(f64::total_cmp);
+    new_ms.sort_by(f64::total_cmp);
+    println!(
+        "  MEDIAN: v162={:.2}ms -> new={:.2}ms ({:.2}x speedup, -{:.1}%)",
+        old_ms[2], new_ms[2], old_ms[2] / new_ms[2], (1.0 - new_ms[2] / old_ms[2]) * 100.0
+    );
+}
+
+/// The kernel's mirrored half is exact only if the C library's `cos` is even
+/// and its `sin` odd, bit for bit. Checked here over the arguments the kernel
+/// can produce (windows within ±3π, phases out to thousands of radians) and
+/// arbitrary magnitudes beside them; the long run, with both of the UCRT's
+/// paths, is `libm_is_symmetric_on_both_ucrt_paths`.
+fn libm_symmetry_failures(count: u64, seed: u64) -> Vec<f64> {
+    let mut s = seed;
+    let mut bad = Vec::new();
+    for k in 0..count {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        // Exponents from 2^-30 to 2^14, every mantissa equally likely; every
+        // fourth draw uniform within ±3π instead.
+        let x = if k % 4 == 0 {
+            (((s >> 11) as f64) / (1u64 << 53) as f64 * 2.0 - 1.0) * 3.0 * PI
+        } else {
+            let e = 1023 - 30 + (s >> 58) % 45;
+            f64::from_bits((e << 52) | (s >> 12))
+        };
+        // Opaque to the optimiser, which otherwise folds cos(-x) to cos(x)
+        // and sin(-x) to -sin(x) and compares nothing.
+        let (x, nx) = (std::hint::black_box(x), std::hint::black_box(-x));
+        let (c, cn) = (x.cos(), nx.cos());
+        let (sn, snn) = (x.sin(), nx.sin());
+        if c.to_bits() != cn.to_bits() || sn.to_bits() != (-snn).to_bits() {
+            bad.push(x);
+        }
+    }
+    bad
+}
+
+#[test]
+fn libm_cos_is_even_and_sin_odd_bit_for_bit() {
+    let bad = libm_symmetry_failures(2_000_000, 0x5EED);
+    assert!(bad.is_empty(), "{} asymmetric arguments, first {:?}", bad.len(), &bad[..bad.len().min(8)]);
+}
+
+#[test]
+#[ignore = "long; toggles the UCRT's FMA3 path for the whole process, so run alone"]
+fn libm_is_symmetric_on_both_ucrt_paths() {
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    unsafe extern "C" {
+        fn _set_FMA3_enable(flag: i32) -> i32;
+        fn _get_FMA3_enable() -> i32;
+    }
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    let paths: Vec<i32> = {
+        // SAFETY: reads a process-global flag.
+        let was = unsafe { _get_FMA3_enable() };
+        vec![was, 1 - was]
+    };
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+    let paths: Vec<i32> = vec![-1];
+    for (round, &path) in paths.iter().enumerate() {
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        // SAFETY: sets a process-global flag; this test runs alone.
+        unsafe {
+            _set_FMA3_enable(path);
+        }
+        let bad = libm_symmetry_failures(200_000_000, 0xC0FFEE + round as u64);
+        println!("FMA3 path {path}: 200000000 arguments, {} asymmetric", bad.len());
+        assert!(bad.is_empty(), "FMA3 {path}: first {:?}", &bad[..bad.len().min(8)]);
+    }
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    // SAFETY: as above, back to how it started.
+    unsafe {
+        _set_FMA3_enable(paths[0]);
+    }
+}
+
+/// Every kernel of every bin, at six sample rates, four windows and four
+/// densities, against 1.6.2's construction, bit for bit.
+#[test]
+#[ignore = "long; every kernel of 96 layouts"]
+fn kernel_symmetry_matches_v162_across_rates_windows_and_densities() {
+    let mut kernels = 0usize;
+    for sr in [44_100u32, 48_000, 88_200, 96_000, 176_400, 192_000] {
+        for window in [Window::Hann, Window::Hamming, Window::Blackman, Window::BlackmanHarris] {
+            for (bpo, bars) in [(12u16, 120usize), (24, 240), (48, 1024), (96, 2048)] {
+                let cfg = Config { bins_per_octave: bpo, window, ..Config::default() };
+                let top = (f64::from(sr) * 0.49).min(24_000.0);
+                let freqs: Vec<f64> = (0..bars).map(|i| 20.0 * (top / 20.0).powf((i as f64 + 0.5) / bars as f64)).collect();
+                let groups = layout(&freqs, sr, &cfg, Limits::default()).unwrap();
+                for (&n, bins) in &groups {
+                    for &bin in bins {
+                        let old = v162_kernel(bin, n, sr, window, &|| true).unwrap();
+                        let new = kernel(bin, n, sr, window, &|| true).unwrap();
+                        let same = old.iter().zip(&new).all(|(a, b)| {
+                            a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits()
+                        });
+                        assert!(same && old.len() == new.len(), "sr {sr} {window:?} bpo {bpo} bin {}", bin.index);
+                        kernels += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("{kernels} kernels identical");
+}

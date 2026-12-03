@@ -12,10 +12,15 @@ pub const FIRST_BIN: usize = 18;
 pub const SPEC: usize = 252;
 /// Head sizes, in output order.
 pub const HEADS: [usize; 6] = [73, 13, 4, 4, 3, 3];
-const HIDDEN: usize = 96;
+pub(super) const HIDDEN: usize = 96;
+pub(super) const FEAT_DIM: usize = 240;
+
+const CONV_TILE: usize = 16;
 
 struct Conv {
-    w: Vec<f32>, // [dt*3+df][in][out], packed in `from_state` for contiguous out-channel SIMD
+    // When `cout` is a multiple of `CONV_TILE` (true for all 10 ChordNet layers):
+    // `[out_tile][dt*3+df][in][CONV_TILE]`; otherwise `[dt*3+df][in][out]`.
+    w: Vec<f32>,
     b: Vec<f32>,
     cin: usize,
     cout: usize,
@@ -36,10 +41,24 @@ pub struct Net {
 
 fn pack_conv_weights(raw: &[f32], cin: usize, cout: usize) -> Vec<f32> {
     let mut w = vec![0f32; 9 * cin * cout];
-    for o in 0..cout {
-        for i in 0..cin {
+    if cout > 0 && cout.is_multiple_of(CONV_TILE) {
+        let tiles = cout / CONV_TILE;
+        for t_idx in 0..tiles {
             for tap in 0..9 {
-                w[(tap * cin + i) * cout + o] = raw[(o * cin + i) * 9 + tap];
+                for i in 0..cin {
+                    for lane in 0..CONV_TILE {
+                        let o = t_idx * CONV_TILE + lane;
+                        w[((t_idx * 9 + tap) * cin + i) * CONV_TILE + lane] = raw[(o * cin + i) * 9 + tap];
+                    }
+                }
+            }
+        }
+    } else {
+        for o in 0..cout {
+            for i in 0..cin {
+                for tap in 0..9 {
+                    w[(tap * cin + i) * cout + o] = raw[(o * cin + i) * 9 + tap];
+                }
             }
         }
     }
@@ -101,23 +120,44 @@ impl Net {
         Ok(Net { convs, lstm, fc_w_tr, fc_b })
     }
 
-    /// Per frame, the six heads' probabilities, concatenated (100 values).
-    pub fn forward(&self, cqt: &[[f32; super::cqt::BINS]]) -> Vec<[f32; 100]> {
+    pub(super) fn max_cnn_buf_len(t: usize) -> usize {
+        t * SPEC * 16
+    }
+
+    pub(super) fn forward_cnn(&self, cqt: &[[f32; super::cqt::BINS]], buf_a: &mut Vec<f32>, buf_b: &mut Vec<f32>) -> Vec<f32> {
         let t = cqt.len();
         if t == 0 {
             return Vec::new();
         }
+        let max_len = Self::max_cnn_buf_len(t);
+        if buf_a.len() < max_len {
+            buf_a.resize(max_len, 0.0);
+        }
+        if buf_b.len() < max_len {
+            buf_b.resize(max_len, 0.0);
+        }
         // [time][freq][channel]
         let mut f = SPEC;
-        let mut x: Vec<f32> = cqt.iter().flat_map(|r| r[FIRST_BIN..FIRST_BIN + SPEC].iter().copied()).collect();
-        let mut c = 1;
+        let mut c = 1usize;
+        buf_a[..t * f]
+            .par_chunks_mut(f)
+            .zip(cqt.par_iter())
+            .with_min_len(64)
+            .for_each(|(dst, r)| dst.copy_from_slice(&r[FIRST_BIN..FIRST_BIN + SPEC]));
+        let mut cur_len = t * f * c;
         for (i, conv) in self.convs.iter().enumerate() {
             debug_assert_eq!(conv.cin, c);
             let fo = f + 2 * conv.pad_f - 2;
-            x = conv2d(&x, conv, t, f, fo);
+            let out_len = t * fo * conv.cout;
+            if out_len > buf_b.len() {
+                buf_b.resize(out_len, 0.0);
+            }
+            conv2d_into(&buf_a[..cur_len], conv, t, f, fo, &mut buf_b[..out_len]);
+            std::mem::swap(buf_a, buf_b);
             f = fo;
             c = conv.cout;
-            instance_norm_selu(&mut x, c);
+            cur_len = out_len;
+            instance_norm_selu(&mut buf_a[..cur_len], c);
             // max-pool along frequency after 1c, 2c and 3b
             let pool = match i {
                 2 | 5 => 3,
@@ -126,33 +166,64 @@ impl Net {
             };
             if pool > 1 {
                 let fp = f / pool;
-                let mut y = vec![0f32; t * fp * c];
-                y.par_chunks_mut(fp * c).enumerate().with_min_len(16).for_each(|(ti, row)| {
+                let pool_len = t * fp * c;
+                if pool_len > buf_b.len() {
+                    buf_b.resize(pool_len, 0.0);
+                }
+                let src_all = &buf_a[..cur_len];
+                buf_b[..pool_len].par_chunks_mut(fp * c).enumerate().with_min_len(16).for_each(|(ti, row)| {
                     for (j, out) in row.chunks_exact_mut(c).enumerate() {
                         let base = (ti * f + j * pool) * c;
-                        out.copy_from_slice(&x[base..base + c]);
+                        out.copy_from_slice(&src_all[base..base + c]);
                         for k in 1..pool {
-                            let src = &x[base + k * c..base + (k + 1) * c];
+                            let src = &src_all[base + k * c..base + (k + 1) * c];
                             out.iter_mut().zip(src).for_each(|(o, s)| *o = o.max(*s));
                         }
                     }
                 });
-                x = y;
+                std::mem::swap(buf_a, buf_b);
                 f = fp;
+                cur_len = pool_len;
             }
         }
         // Features per frame: channel-major (c * f + freq), 80 x 3 = 240.
         let n_in = c * f;
+        debug_assert_eq!(n_in, FEAT_DIM);
         let mut feat = vec![0f32; t * n_in];
+        let src_all = &buf_a[..cur_len];
         feat.par_chunks_mut(n_in).enumerate().with_min_len(64).for_each(|(ti, dst)| {
-            let src = &x[ti * n_in..];
+            let src = &src_all[ti * n_in..];
             for ci in 0..c {
                 for fi in 0..f {
                     dst[ci * f + fi] = src[fi * c + ci];
                 }
             }
         });
-        let outs: Vec<Vec<f32>> = self.lstm.par_iter().enumerate().map(|(d, w)| lstm_dir(&feat, n_in, t, w, d == 1)).collect();
+        feat
+    }
+
+    pub(super) fn forward_lstm_dir_seq(&self, feat: &[f32], t: usize, reverse: bool) -> Vec<f32> {
+        let dir = usize::from(reverse);
+        lstm_dir(feat, FEAT_DIM, t, &self.lstm[dir], reverse, false)
+    }
+
+    #[inline(always)]
+    pub(super) fn apply_fc_softmax(&self, h: &[f32; 2 * HIDDEN]) -> [f32; 100] {
+        fc_softmax(h, &self.fc_w_tr, &self.fc_b)
+    }
+
+    /// Per frame, the six heads' probabilities, concatenated (100 values).
+    pub fn forward(&self, cqt: &[[f32; super::cqt::BINS]]) -> Vec<[f32; 100]> {
+        let t = cqt.len();
+        if t == 0 {
+            return Vec::new();
+        }
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        let feat = self.forward_cnn(cqt, &mut buf_a, &mut buf_b);
+        drop(buf_a);
+        drop(buf_b);
+        let outs: Vec<Vec<f32>> = self.lstm.par_iter().enumerate().map(|(d, w)| lstm_dir(&feat, FEAT_DIM, t, w, d == 1, true)).collect();
         let mut probs = vec![[0f32; 100]; t];
         probs.par_chunks_mut(16).enumerate().for_each(|(blk_i, chunk)| {
             let base_t = blk_i * 16;
@@ -161,7 +232,7 @@ impl Net {
                 let mut h = [0f32; 2 * HIDDEN];
                 h[..HIDDEN].copy_from_slice(&outs[0][ti * HIDDEN..(ti + 1) * HIDDEN]);
                 h[HIDDEN..].copy_from_slice(&outs[1][ti * HIDDEN..(ti + 1) * HIDDEN]);
-                *out_z = fc_softmax(&h, &self.fc_w_tr, &self.fc_b);
+                *out_z = self.apply_fc_softmax(&h);
             }
         });
         probs
@@ -211,83 +282,143 @@ fn fc_softmax_any(h: &[f32; 2 * HIDDEN], fc_w_tr: &[f32], fc_b: &[f32]) -> [f32;
 }
 
 /// 3x3 convolution, time padded by one, frequency by `pad_f`, channels
-/// last, using pre-packed `[dt*3+df][in][out]` weights from `Net::from_state`.
-fn conv2d(x: &[f32], k: &Conv, t: usize, f: usize, fo: usize) -> Vec<f32> {
-    if t == 0 || fo == 0 {
-        return Vec::new();
+/// last, writing directly into `y` (`t * fo * k.cout` floats).
+fn conv2d_into(x: &[f32], k: &Conv, t: usize, f: usize, fo: usize, y: &mut [f32]) {
+    if t == 0 || fo == 0 || k.cout == 0 {
+        return;
     }
-    let mut y = vec![0f32; t * fo * k.cout];
+    let row_len = fo * k.cout;
+    debug_assert_eq!(y.len(), t * row_len);
     #[cfg(target_arch = "x86_64")]
     let has_avx2 = is_x86_feature_detected!("avx2");
-    y.par_chunks_mut(fo * k.cout).enumerate().with_min_len(16).for_each(|(to, row)| {
+    y.par_chunks_mut(4 * row_len).enumerate().with_min_len(4).for_each(|(blk_i, chunk)| {
+        let to = blk_i * 4;
         #[cfg(target_arch = "x86_64")]
         if has_avx2 {
             // SAFETY: AVX2 availability verified once outside the parallel loop.
-            unsafe { conv_row_avx2(x, k, t, f, fo, to, row) };
+            unsafe { conv_chunk_avx2(x, k, t, f, fo, to, chunk) };
             return;
         }
-        conv_row_any(x, k, t, f, fo, to, row);
+        conv_chunk_any(x, k, t, f, fo, to, chunk);
     });
-    y
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn conv_row_avx2(x: &[f32], k: &Conv, t: usize, f: usize, fo: usize, to: usize, row: &mut [f32]) {
-    conv_row_any(x, k, t, f, fo, to, row)
+unsafe fn conv_chunk_avx2(x: &[f32], k: &Conv, t: usize, f: usize, fo: usize, to: usize, chunk: &mut [f32]) {
+    conv_chunk_any(x, k, t, f, fo, to, chunk)
 }
 
-/// The network's channel counts get a fixed-size accumulator that stays in
-/// registers; any other count takes the general loop.
 #[inline(always)]
-fn conv_row_any(x: &[f32], k: &Conv, t: usize, f: usize, fo: usize, to: usize, row: &mut [f32]) {
-    match k.cout {
-        16 => conv_row_n::<16>(x, k, t, f, fo, to, row),
-        32 => conv_row_n::<32>(x, k, t, f, fo, to, row),
-        64 => conv_row_n::<64>(x, k, t, f, fo, to, row),
-        80 => conv_row_n::<80>(x, k, t, f, fo, to, row),
-        _ => conv_row_dyn(x, k, t, f, to, row),
+fn conv_chunk_any(x: &[f32], k: &Conv, t: usize, f: usize, fo: usize, to: usize, chunk: &mut [f32]) {
+    let row_len = fo * k.cout;
+    if k.cout.is_multiple_of(CONV_TILE) {
+        let m = chunk.len() / row_len;
+        if m == 4 && to >= 1 && to + 4 < t {
+            conv_4rows_tiled(x, k, f, fo, to, chunk);
+        } else {
+            for (r, row) in chunk.chunks_exact_mut(row_len).enumerate() {
+                conv_1row_tiled(x, k, t, f, fo, to + r, row);
+            }
+        }
+    } else {
+        for (r, row) in chunk.chunks_exact_mut(row_len).enumerate() {
+            conv_row_dyn(x, k, t, f, to + r, row);
+        }
     }
 }
 
+/// Interior 4-frame × 16-channel register-fused 3x3 convolution:
+/// keeps 4 × `[f32; 16]` accumulators (8 YMM registers) live across all 9 taps
+/// in exact `(dt=0..3, df=0..3, ci=0..cin)` order, sharing each 2-YMM weight load
+/// across 4 consecutive time frames with zero intermediate row stores.
 #[inline(always)]
-fn conv_tap<const C: usize>(acc: &mut [f32; C], xin: &[f32], wt: &[f32]) {
-    for (xv, wi) in xin.iter().zip(wt.chunks_exact(C)) {
-        let wi: &[f32; C] = wi.try_into().unwrap();
-        for o in 0..C {
-            acc[o] += xv * wi[o];
+fn conv_4rows_tiled(x: &[f32], k: &Conv, f: usize, fo: usize, to: usize, chunk: &mut [f32]) {
+    let (cin, cout) = (k.cin, k.cout);
+    let row_len = fo * cout;
+    let (row0, rest) = chunk.split_at_mut(row_len);
+    let (row1, rest) = rest.split_at_mut(row_len);
+    let (row2, row3) = rest.split_at_mut(row_len);
+    let in_stride = f * cin;
+    let tiles = cout / CONV_TILE;
+    let pad_f = k.pad_f as isize;
+    for t_idx in 0..tiles {
+        let o_off = t_idx * CONV_TILE;
+        let b_tile: [f32; CONV_TILE] = k.b[o_off..o_off + CONV_TILE].try_into().unwrap();
+        let w_tile = &k.w[t_idx * 9 * cin * CONV_TILE..(t_idx + 1) * 9 * cin * CONV_TILE];
+        for j in 0..fo {
+            let (mut a0, mut a1, mut a2, mut a3) = (b_tile, b_tile, b_tile, b_tile);
+            for dt in 0..3 {
+                let base_t = to + dt - 1;
+                let df_wt = &w_tile[dt * 3 * cin * CONV_TILE..(dt + 1) * 3 * cin * CONV_TILE];
+                for df in 0..3 {
+                    let fi_s = j as isize + df as isize - pad_f;
+                    if fi_s < 0 || fi_s >= f as isize {
+                        continue;
+                    }
+                    let f_off = fi_s as usize * cin;
+                    let x0 = &x[base_t * in_stride + f_off..][..cin];
+                    let x1 = &x[(base_t + 1) * in_stride + f_off..][..cin];
+                    let x2 = &x[(base_t + 2) * in_stride + f_off..][..cin];
+                    let x3 = &x[(base_t + 3) * in_stride + f_off..][..cin];
+                    let wt = &df_wt[df * cin * CONV_TILE..(df + 1) * cin * CONV_TILE];
+                    for ((((&v0, &v1), &v2), &v3), wi) in x0.iter().zip(x1).zip(x2).zip(x3).zip(wt.chunks_exact(CONV_TILE)) {
+                        let wi: &[f32; CONV_TILE] = wi.try_into().unwrap();
+                        for lane in 0..CONV_TILE {
+                            let wk = wi[lane];
+                            a0[lane] += v0 * wk;
+                            a1[lane] += v1 * wk;
+                            a2[lane] += v2 * wk;
+                            a3[lane] += v3 * wk;
+                        }
+                    }
+                }
+            }
+            let dst_off = j * cout + o_off;
+            row0[dst_off..dst_off + CONV_TILE].copy_from_slice(&a0);
+            row1[dst_off..dst_off + CONV_TILE].copy_from_slice(&a1);
+            row2[dst_off..dst_off + CONV_TILE].copy_from_slice(&a2);
+            row3[dst_off..dst_off + CONV_TILE].copy_from_slice(&a3);
         }
     }
 }
 
 #[inline(always)]
-fn conv_row_n<const C: usize>(x: &[f32], k: &Conv, t: usize, f: usize, fo: usize, to: usize, row: &mut [f32]) {
-    let cin = k.cin;
-    let w = &k.w;
-    let b: [f32; C] = k.b[..C].try_into().unwrap();
-    for out in row.chunks_exact_mut(C) {
-        out.copy_from_slice(&b);
-    }
-    for dt in 0..3 {
-        let ti = to as isize + dt as isize - 1;
-        if ti < 0 || ti >= t as isize {
-            continue;
-        }
-        let x_row = &x[ti as usize * f * cin..];
-        for df in 0..3 {
-            let pad = k.pad_f as isize - df as isize;
-            let j_lo = pad.max(0).min(fo as isize) as usize;
-            let j_hi = (f as isize + pad).max(0).min(fo as isize) as usize;
-            if j_lo >= j_hi {
-                continue;
+fn conv_1row_tiled(x: &[f32], k: &Conv, t: usize, f: usize, fo: usize, to: usize, row: &mut [f32]) {
+    let (cin, cout) = (k.cin, k.cout);
+    let in_stride = f * cin;
+    let tiles = cout / CONV_TILE;
+    let pad_f = k.pad_f as isize;
+    for t_idx in 0..tiles {
+        let o_off = t_idx * CONV_TILE;
+        let b_tile: [f32; CONV_TILE] = k.b[o_off..o_off + CONV_TILE].try_into().unwrap();
+        let w_tile = &k.w[t_idx * 9 * cin * CONV_TILE..(t_idx + 1) * 9 * cin * CONV_TILE];
+        for j in 0..fo {
+            let mut a0 = b_tile;
+            for dt in 0..3 {
+                let ti = to as isize + dt as isize - 1;
+                if ti < 0 || ti >= t as isize {
+                    continue;
+                }
+                let df_wt = &w_tile[dt * 3 * cin * CONV_TILE..(dt + 1) * 3 * cin * CONV_TILE];
+                for df in 0..3 {
+                    let fi_s = j as isize + df as isize - pad_f;
+                    if fi_s < 0 || fi_s >= f as isize {
+                        continue;
+                    }
+                    let f_off = fi_s as usize * cin;
+                    let x0 = &x[ti as usize * in_stride + f_off..][..cin];
+                    let wt = &df_wt[df * cin * CONV_TILE..(df + 1) * cin * CONV_TILE];
+                    for (&v0, wi) in x0.iter().zip(wt.chunks_exact(CONV_TILE)) {
+                        let wi: &[f32; CONV_TILE] = wi.try_into().unwrap();
+                        for lane in 0..CONV_TILE {
+                            a0[lane] += v0 * wi[lane];
+                        }
+                    }
+                }
             }
-            let fi_lo = (j_lo as isize - pad) as usize;
-            let wt = &w[(dt * 3 + df) * cin * C..][..cin * C];
-            for (out, xin) in row[j_lo * C..j_hi * C].chunks_exact_mut(C).zip(x_row[fi_lo * cin..].chunks_exact(cin)) {
-                let mut acc: [f32; C] = out.try_into().unwrap();
-                conv_tap(&mut acc, xin, wt);
-                out.copy_from_slice(&acc);
-            }
+            let dst_off = j * cout + o_off;
+            row[dst_off..dst_off + CONV_TILE].copy_from_slice(&a0);
         }
     }
 }
@@ -453,22 +584,34 @@ fn instance_norm_selu_dyn(x: &mut [f32], c: usize) {
 }
 
 /// One direction of the LSTM over the whole sequence (gates i, f, g, o).
-fn lstm_dir(x: &[f32], n_in: usize, t: usize, (wi, wh, b): &(Vec<f32>, Vec<f32>, Vec<f32>), reverse: bool) -> Vec<f32> {
+fn lstm_dir(
+    x: &[f32],
+    n_in: usize,
+    t: usize,
+    (wi, wh, b): &(Vec<f32>, Vec<f32>, Vec<f32>),
+    reverse: bool,
+    parallel_pre: bool,
+) -> Vec<f32> {
     let g4 = 4 * HIDDEN;
     #[cfg(target_arch = "x86_64")]
     let has_avx2 = is_x86_feature_detected!("avx2");
     // Input projections for every frame at once (8 frames per chunk so wi tile + x + output fit in L1D).
     let mut pre = vec![0f32; t * g4];
-    pre.par_chunks_mut(8 * g4).enumerate().for_each(|(blk_i, chunk)| {
+    let compute_pre_chunk = |(blk_i, chunk): (usize, &mut [f32])| {
         let f_start = blk_i * 8;
         #[cfg(target_arch = "x86_64")]
         if has_avx2 {
-            // SAFETY: AVX2 availability checked once outside parallel loop; lengths verified below.
+            // SAFETY: AVX2 availability checked once outside loop; lengths verified below.
             unsafe { lstm_pre_chunk_avx2(chunk, &x[f_start * n_in..], n_in, wi, b) };
             return;
         }
         lstm_pre_chunk_any(chunk, &x[f_start * n_in..], n_in, wi, b);
-    });
+    };
+    if parallel_pre {
+        pre.par_chunks_mut(8 * g4).enumerate().for_each(compute_pre_chunk);
+    } else {
+        pre.chunks_mut(8 * g4).enumerate().for_each(compute_pre_chunk);
+    }
     let mut out = vec![0f32; t * HIDDEN];
     let (mut h, mut cs) = ([0f32; HIDDEN], [0f32; HIDDEN]);
     let mut gates = [0f32; 4 * HIDDEN];
@@ -918,6 +1061,220 @@ pub mod old_de4fcb3 {
     fn old_axpy_rows_any(acc: &mut [f32], xs: &[f32], w: &[f32]) {
         for (xv, row) in xs.iter().zip(w.chunks_exact(acc.len())) {
             acc.iter_mut().zip(row).for_each(|(a, b)| *a += xv * b);
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod old_3a03dc0 {
+    use super::*;
+
+    struct Conv3a03 {
+        w: Vec<f32>,
+        b: Vec<f32>,
+        cin: usize,
+        cout: usize,
+        pad_f: usize,
+    }
+
+    pub struct Net3a03 {
+        convs: Vec<Conv3a03>,
+        lstm: [(Vec<f32>, Vec<f32>, Vec<f32>); 2],
+        fc_w_tr: Vec<f32>,
+        fc_b: Vec<f32>,
+    }
+
+    fn pack_conv_weights_3a03(raw: &[f32], cin: usize, cout: usize) -> Vec<f32> {
+        let mut w = vec![0f32; 9 * cin * cout];
+        for o in 0..cout {
+            for i in 0..cin {
+                for tap in 0..9 {
+                    w[(tap * cin + i) * cout + o] = raw[(o * cin + i) * 9 + tap];
+                }
+            }
+        }
+        w
+    }
+
+    impl Net3a03 {
+        pub fn from_state(mut t: HashMap<String, Tensor>) -> Result<Net3a03, String> {
+            let spec = [
+                ("1a", 1, 16, 1),
+                ("1b", 16, 16, 1),
+                ("1c", 16, 16, 1),
+                ("2a", 16, 32, 1),
+                ("2b", 32, 32, 1),
+                ("2c", 32, 32, 1),
+                ("3a", 32, 64, 1),
+                ("3b", 64, 64, 1),
+                ("4a", 64, 80, 0),
+                ("4b", 80, 80, 0),
+            ];
+            let mut convs = Vec::new();
+            for (n, cin, cout, pad_f) in spec {
+                let w_raw = take(&mut t, &format!("audio_feature_block.conv{n}.weight"), &[cout, cin, 3, 3])?;
+                let b = take(&mut t, &format!("audio_feature_block.conv{n}.bias"), &[cout])?;
+                let w = pack_conv_weights_3a03(&w_raw, cin, cout);
+                convs.push(Conv3a03 { w, b, cin, cout, pad_f });
+            }
+            let mut dir = |suffix: &str| -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+                let wi = take(&mut t, &format!("lstm1.weight_ih_l0{suffix}"), &[4 * HIDDEN, 240])?;
+                let wh = take(&mut t, &format!("lstm1.weight_hh_l0{suffix}"), &[4 * HIDDEN, HIDDEN])?;
+                let bi = take(&mut t, &format!("lstm1.bias_ih_l0{suffix}"), &[4 * HIDDEN])?;
+                let bh = take(&mut t, &format!("lstm1.bias_hh_l0{suffix}"), &[4 * HIDDEN])?;
+                Ok((pack_lstm_tiled(&wi, 240, PRE_TILE), pack_lstm_tiled(&wh, HIDDEN, REC_TILE), bi.iter().zip(&bh).map(|(a, b)| a + b).collect()))
+            };
+            let lstm = [dir("")?, dir("_reverse")?];
+            let fc_w = take(&mut t, "final_fc1.weight", &[100, 2 * HIDDEN])?;
+            let fc_b = take(&mut t, "final_fc1.bias", &[100])?;
+            let n_fc = 2 * HIDDEN;
+            let mut fc_w_tr = vec![0f32; n_fc * 100];
+            for o in 0..100 {
+                for i in 0..n_fc {
+                    fc_w_tr[i * 100 + o] = fc_w[o * n_fc + i];
+                }
+            }
+            Ok(Net3a03 { convs, lstm, fc_w_tr, fc_b })
+        }
+
+        /// Verbatim `3a03dc0` `Net::forward`.
+        pub fn forward(&self, cqt: &[[f32; super::super::cqt::BINS]]) -> Vec<[f32; 100]> {
+            let t = cqt.len();
+            if t == 0 {
+                return Vec::new();
+            }
+            let mut f = SPEC;
+            let mut x: Vec<f32> = cqt.iter().flat_map(|r| r[FIRST_BIN..FIRST_BIN + SPEC].iter().copied()).collect();
+            let mut c = 1;
+            for (i, conv) in self.convs.iter().enumerate() {
+                debug_assert_eq!(conv.cin, c);
+                let fo = f + 2 * conv.pad_f - 2;
+                x = conv2d_3a03(&x, conv, t, f, fo);
+                f = fo;
+                c = conv.cout;
+                instance_norm_selu(&mut x, c);
+                let pool = match i {
+                    2 | 5 => 3,
+                    7 => 4,
+                    _ => 1,
+                };
+                if pool > 1 {
+                    let fp = f / pool;
+                    let mut y = vec![0f32; t * fp * c];
+                    y.par_chunks_mut(fp * c).enumerate().with_min_len(16).for_each(|(ti, row)| {
+                        for (j, out) in row.chunks_exact_mut(c).enumerate() {
+                            let base = (ti * f + j * pool) * c;
+                            out.copy_from_slice(&x[base..base + c]);
+                            for k in 1..pool {
+                                let src = &x[base + k * c..base + (k + 1) * c];
+                                out.iter_mut().zip(src).for_each(|(o, s)| *o = o.max(*s));
+                            }
+                        }
+                    });
+                    x = y;
+                    f = fp;
+                }
+            }
+            let n_in = c * f;
+            let mut feat = vec![0f32; t * n_in];
+            feat.par_chunks_mut(n_in).enumerate().with_min_len(64).for_each(|(ti, dst)| {
+                let src = &x[ti * n_in..];
+                for ci in 0..c {
+                    for fi in 0..f {
+                        dst[ci * f + fi] = src[fi * c + ci];
+                    }
+                }
+            });
+            let outs: Vec<Vec<f32>> = self.lstm.par_iter().enumerate().map(|(d, w)| lstm_dir(&feat, n_in, t, w, d == 1, true)).collect();
+            let mut probs = vec![[0f32; 100]; t];
+            probs.par_chunks_mut(16).enumerate().for_each(|(blk_i, chunk)| {
+                let base_t = blk_i * 16;
+                for (k, out_z) in chunk.iter_mut().enumerate() {
+                    let ti = base_t + k;
+                    let mut h = [0f32; 2 * HIDDEN];
+                    h[..HIDDEN].copy_from_slice(&outs[0][ti * HIDDEN..(ti + 1) * HIDDEN]);
+                    h[HIDDEN..].copy_from_slice(&outs[1][ti * HIDDEN..(ti + 1) * HIDDEN]);
+                    *out_z = fc_softmax(&h, &self.fc_w_tr, &self.fc_b);
+                }
+            });
+            probs
+        }
+    }
+
+    fn conv2d_3a03(x: &[f32], k: &Conv3a03, t: usize, f: usize, fo: usize) -> Vec<f32> {
+        if t == 0 || fo == 0 {
+            return Vec::new();
+        }
+        let mut y = vec![0f32; t * fo * k.cout];
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        y.par_chunks_mut(fo * k.cout).enumerate().with_min_len(16).for_each(|(to, row)| {
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 {
+                unsafe { conv_row_avx2_3a03(x, k, t, f, fo, to, row) };
+                return;
+            }
+            conv_row_any_3a03(x, k, t, f, fo, to, row);
+        });
+        y
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn conv_row_avx2_3a03(x: &[f32], k: &Conv3a03, t: usize, f: usize, fo: usize, to: usize, row: &mut [f32]) {
+        conv_row_any_3a03(x, k, t, f, fo, to, row)
+    }
+
+    #[inline(always)]
+    fn conv_row_any_3a03(x: &[f32], k: &Conv3a03, t: usize, f: usize, fo: usize, to: usize, row: &mut [f32]) {
+        match k.cout {
+            16 => conv_row_n_3a03::<16>(x, k, t, f, fo, to, row),
+            32 => conv_row_n_3a03::<32>(x, k, t, f, fo, to, row),
+            64 => conv_row_n_3a03::<64>(x, k, t, f, fo, to, row),
+            80 => conv_row_n_3a03::<80>(x, k, t, f, fo, to, row),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn conv_tap_3a03<const C: usize>(acc: &mut [f32; C], xin: &[f32], wt: &[f32]) {
+        for (xv, wi) in xin.iter().zip(wt.chunks_exact(C)) {
+            let wi: &[f32; C] = wi.try_into().unwrap();
+            for o in 0..C {
+                acc[o] += xv * wi[o];
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn conv_row_n_3a03<const C: usize>(x: &[f32], k: &Conv3a03, t: usize, f: usize, fo: usize, to: usize, row: &mut [f32]) {
+        let cin = k.cin;
+        let w = &k.w;
+        let b: [f32; C] = k.b[..C].try_into().unwrap();
+        for out in row.chunks_exact_mut(C) {
+            out.copy_from_slice(&b);
+        }
+        for dt in 0..3 {
+            let ti = to as isize + dt as isize - 1;
+            if ti < 0 || ti >= t as isize {
+                continue;
+            }
+            let x_row = &x[ti as usize * f * cin..];
+            for df in 0..3 {
+                let pad = k.pad_f as isize - df as isize;
+                let j_lo = pad.max(0).min(fo as isize) as usize;
+                let j_hi = (f as isize + pad).max(0).min(fo as isize) as usize;
+                if j_lo >= j_hi {
+                    continue;
+                }
+                let fi_lo = (j_lo as isize - pad) as usize;
+                let wt = &w[(dt * 3 + df) * cin * C..][..cin * C];
+                for (out, xin) in row[j_lo * C..j_hi * C].chunks_exact_mut(C).zip(x_row[fi_lo * cin..].chunks_exact(cin)) {
+                    let mut acc: [f32; C] = out.try_into().unwrap();
+                    conv_tap_3a03(&mut acc, xin, wt);
+                    out.copy_from_slice(&acc);
+                }
+            }
         }
     }
 }

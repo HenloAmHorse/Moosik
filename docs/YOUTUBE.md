@@ -49,6 +49,16 @@ is written beside them when they are installed.
   song is; both are filled in once a song is fetched.
 - Thumbnails come from YouTube's image server, `i.ytimg.com`.
 
+## Playlists and radio (1.6.3)
+
+- A pasted playlist link (youtube.com/playlist or music.youtube.com/playlist)
+  lists its songs, up to 200.
+- **Radio** on a result lists YouTube's mix started from it (YouTube Music's
+  for a Music result), up to 50; some videos have no mix, and the panel says
+  so.
+- **Queue all** fetches every listed result into the queue. At most three
+  fetches run at once; the rest show *waiting…* until a place is free.
+
 ## Play, Queue, Download
 
 - **Play** starts the song once enough of it is in (about 768 KB, some 45

@@ -1,6 +1,146 @@
 # Changelog
 
-## [Unreleased]
+## [1.6.3] - 2026-12-03
+
+- **Upsampled output, one click:** the output badge (or Settings → Sound →
+  Output) offers Off, ×2, Highest, or a fixed rate from the list your DAC
+  supports. Moosik opens the DAC itself, exclusively, at that rate and plays
+  through the certified upsampler: no Windows sound setting to change. It
+  never goes below the song's own rate; a song is moved to a new rate at
+  once, mid-song included; songs in the same rate family stay gapless.
+  If the DAC refuses, playback falls back to the Windows mixer and says
+  why. Bit-perfect, when on, takes precedence and leaves the file as it is.
+- **Settings in four tabs** (Sound, Look, Library, Tools) with a search box;
+  the drawer is as wide as you drag it (double-click resets it), and
+  Visuals and motion has a one-click reset. Dialogs resize and wrap their
+  text instead of clipping it.
+- **A livelier player bar:** play and pause morph into each other and give
+  a little when pressed, the arrows nudge, dragging the volume shows its
+  value in a bubble, the seek bar glows under the pointer with the time and
+  ripples where clicked, and titles cross-fade. Messages float above the
+  bar as cards that pause under the pointer, close on a click or a swipe
+  and fold repeats into ×2.
+- **Drag playlist rows** to a new place, several at once, with auto-scroll
+  near the edges, Esc to cancel and Ctrl+Z to undo; the playing song keeps
+  playing.
+- **Labs (Settings → Sound, prototypes, all off):** a safety limiter with
+  1 ms look-ahead, Mono and balance, stereo width, bass mono for
+  headphones, loudness compensation at low volume (ISO 226), and live
+  loudness (BS.1770) and correlation meters. Off, the audio is untouched
+  bit for bit; Labs is never in bit-perfect output. Switching the limiter
+  mid-song adds or drops no samples, and a limited ending carries its gain
+  into the next gapless song.
+- **Lighter:** a song's lyrics are looked up once a session, and "not found"
+  is remembered for 30 days (a retagged song is looked up again); the
+  whole-track view keeps the last 32 songs' lanes; ABX stops decoding at its
+  clip's length and the EQ blind test holds two copies instead of three;
+  bit-perfect devices are scanned at start only when wanted; one fewer
+  64 MB copy of the CJK font; decorations repaint at 60 Hz, and a still
+  player (animations off) about four times a second.
+- **Smoother:** the position and lyrics glide under bit-perfect output
+  (the picture only; the audio is untouched); at most two covers upload a
+  frame; a slider drag saves once, when it ends; one clock for every
+  animation. **Match the screen's refresh rate** (off) moves things more
+  smoothly on a fast screen, at some CPU.
+- **Upsampling, with every bound proven:** right-click a song → Upsample to
+  a file… writes it at a higher rate (×2, ×4, ×8, or 44.1 ↔ 48 kHz
+  families) through a filter whose passband (±0.0001 dB) and stopband
+  (150 dB down) are certified on its actual coefficients, rounding
+  included. Three filters: stopband from Nyquist, keep the original
+  samples (they come out bit for bit), or apodizing (150 dB down from
+  where the recording's own filter may start, so its ringing goes too);
+  linear or minimum phase (minimum: stopband filter only). WAV 24-bit
+  (dithered or rounded), 32-bit float, or 16-bit (noise shaped above
+  20 kHz at 88.2 kHz and up). A file loud enough to clip between its
+  samples is turned down by exactly enough, never clipped. Settings →
+  Sound → Output can also play through it (off by default; bit-perfect
+  untouched), and Upsampled output above sets the DAC's rate for it.
+  Minimum phase is offered only where its proof holds (12 rate pairs);
+  elsewhere the choice gives way to linear phase, saying why. A filter is
+  built in the background the first time; until it is ready, playback
+  goes on as before.
+- **Music folders:** choose them in Settings → Library; Moosik reads them in
+  the background once a session (and on Rescan), reading a file again only
+  when its size or modified time changed.
+- **Browse:** an album wall with covers, album pages with Play and Queue,
+  artists, and a searchable list of every song.
+- **Smart lists:** most played, recently added, never played.
+- **YouTube:** Radio on any result lists YouTube's mix from it, and Queue
+  all takes the whole mix, in order.
+- **More smart lists:** recently played, forgotten favourites (played five
+  times or more, not in three months), and on this day (heard on today's
+  date in an earlier year).
+- **Your year:** a listen log (a song counts once half of it, or four
+  minutes, has played; it stays on the computer) and a page that adds it up:
+  songs, hours, days, the longest streak, top artists, songs and albums, and
+  the hours you listen at.
+- **Right-click a song** in the queue or the library: Play next, Add or
+  Remove, Play songs like this, Go to album or artist, Show in folder.
+  **Undo** (or Ctrl+Z) takes back a removal or Clear All.
+- **Play songs like this:** a queue from the library by genre, artist, year
+  and, where the beats were worked out before, tempo.
+- **Shuffle,** keeping one artist's songs apart; a **mini player** kept above
+  other windows; **pick up where you stopped** after closing mid-song.
+- **Playlists in and out:** M3U/M3U8 import and export; drop files, folders
+  or playlists on the window.
+- **ListenBrainz scrobbling,** off by default, showing the exact JSON first.
+- **Keyboard shortcuts:** 1/2/3 for the modes, S, L, Ctrl+M, F11, Ctrl+Z;
+  **?** lists them all.
+- **The sleep timer fades out** over its last half minute instead of stopping
+  mid-note.
+- **Lighter:** the album wall asks only for covers on screen, keeps at most
+  256, and lays out only the rows on screen; the Songs search and smart lists
+  are worked out once rather than every frame. See
+  [Performance](docs/PERFORMANCE.md).
+- **Fixed:** moving or deleting songs in the queue left the gapless
+  successor armed by its old position, so the display could roll over to the
+  wrong song.
+- **Eight more silly extras, for the 1.6.2 tools:** a snail crosses the
+  window at half speed in Practice and a hare at the top speed; the logo's
+  wave follows Practice's tempo and key; eight out of eight in a blind test
+  earns golden ears; Measure greets a song squashed to DR6 or less with
+  boxing gloves, and a file it catches out with a magnifying glass; a DSD
+  file turns the logo into a one-bit pulse train; and the speaker wears
+  headphones while an AutoEq correction is the EQ in use. Each is found by
+  doing what its hint says and has its own switch, like the others.
+- **Whole track, more to read:** the pointer's frequency, note and cents in
+  the readout; a harmonic ruler (right-drag) with ×2 to ×16 of a
+  fundamental; lines at the key's notes; a band with the song's parts and
+  chords. Note labels are larger and sit on a dark backing.
+- **Whole track lanes:** loudness (momentary and short-term LUFS, red ticks
+  where a sample reaches −1 dBFS), brightness (spectral centroid and flux)
+  and stereo width per octave; and the song's tuning, A4 in Hz and how far it
+  drifts.
+- **Listen to a box:** Ctrl+drag a box of time and frequency and hear only
+  that (through the ordinary output, never the bit-perfect route). Alt+click
+  leaves a note on the picture, kept in `~/.moosik`. **Save picture…** saves
+  the view as a PNG.
+- **Compare with another version:** a second file of the same song, lined up
+  in time and level, as a map of where it is louder or quieter.
+- **Pro tools:** Match EQ (from Compare, as an EQ preset), an EQ blind test
+  (ABX of two EQs, level-matched), test signals (left/right, polarity, sweep,
+  pink noise; −30 dBFS to start, −12 at most), a how-high-can-you-hear game
+  (not a hearing test), and a whole-library check for fake lossless,
+  clipping, low DR and duplicates, which can stop and carry on and saves a
+  CSV.
+- **Library key and tempo:** songs whose chords and beats were worked out
+  show their Camelot key and BPM, and **Mixes with this song** lists those
+  next to the playing one in key and tempo.
+- **Library sizes:** album tiles, the album page's cover, the list text and
+  both side columns are set in Settings → Look → Visuals and motion.
+- **Eleven more silly extras,** all off except the birthday: a cake on
+  March 28, a cow for typing moo, spectral graffiti, a cat on the bars, a
+  smiling EQ curve, a Nyquist wall, fish in the waterfall, an ant at the
+  deepest zoom, a heart in the phasescope, a skipper on the peaks and a
+  tuner pleased with 440.
+- **Faster, with the same results:** a library of 100 000 songs scans in
+  1.3 s instead of 10.7; covers on screen appear about 0.1 s after a fast
+  scroll instead of 1 s; almost no CPU while minimized or idle on a still
+  page; less memory when analysing high-rate files; loudness of an analysed
+  song read from the cache; Practice's audio callback without allocation;
+  removing half of a 20 000-song queue in 6 ms instead of 1.6 s; Shuffle in
+  linear time with the same order; a faster AutoEq search; the whole-track
+  width lane painted once per view.
 
 ## [1.6.2] - 2026-11-23
 

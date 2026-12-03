@@ -320,6 +320,65 @@ pub fn decode(probs: &[[f32; 100]]) -> Vec<(usize, usize, &'static str, f32)> {
     if t == 0 {
         return Vec::new();
     }
+    const N_CHORDS: usize = CHORDS.len();
+    let n = N_CHORDS;
+    let starts = [0usize, 73, 86, 90, 94, 97];
+    let obs_ln = |ln_p: &[f64; 100], c: usize| -> f64 {
+        let a = CHORDS[c].1;
+        let mut s = ln_p[a[0] as usize] + ln_p[starts[1] + a[1] as usize];
+        for i in 2..6 {
+            if a[i] >= 0 {
+                s += ln_p[starts[i] + a[i] as usize];
+            }
+        }
+        s
+    };
+    // Each frame's 100 logs once, rather than once per chord that reads them.
+    let ln_of = |p: &[f32; 100]| -> [f64; 100] { std::array::from_fn(|k| (p[k] as f64).ln()) };
+    let mut dp = [f64::NEG_INFINITY; N_CHORDS];
+    dp[0] = obs_ln(&ln_of(&probs[0]), 0);
+    let mut next = [0.0f64; N_CHORDS];
+    let mut back = vec![0u16; t * n];
+    let argmax = |v: &[f64]| (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b });
+    for ti in 1..t {
+        let best = argmax(&dp);
+        let change = dp[best] - CHANGE_PENALTY;
+        let p = &probs[ti];
+        let ln_p = ln_of(p);
+        let back_row = &mut back[ti * n..(ti + 1) * n];
+        for c in 0..n {
+            let stay = dp[c] > change;
+            back_row[c] = if stay { c } else { best } as u16;
+            next[c] = (if stay { dp[c] } else { change }) + obs_ln(&ln_p, c);
+        }
+        dp = next;
+    }
+    let mut path = vec![0usize; t];
+    path[t - 1] = argmax(&dp);
+    for ti in (0..t - 1).rev() {
+        path[ti] = back[(ti + 1) * n + path[ti + 1]] as usize;
+    }
+    let mut out: Vec<(usize, usize, &'static str, f32)> = Vec::new();
+    for (ti, &c) in path.iter().enumerate() {
+        let p = probs[ti][CHORDS[c].1[0] as usize];
+        match out.last_mut() {
+            Some(last) if last.2 == CHORDS[c].0 => {
+                last.1 = ti + 1;
+                last.3 += p;
+            }
+            _ => out.push((ti, ti + 1, CHORDS[c].0, p)),
+        }
+    }
+    out.iter_mut().for_each(|s| s.3 /= (s.1 - s.0) as f32);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn v162_decode(probs: &[[f32; 100]]) -> Vec<(usize, usize, &'static str, f32)> {
+    let t = probs.len();
+    if t == 0 {
+        return Vec::new();
+    }
     let n = CHORDS.len();
     let starts = [0usize, 73, 86, 90, 94, 97];
     let ln = |v: f32| (v as f64).ln();

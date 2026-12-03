@@ -40,6 +40,9 @@ pub mod asio_dsd;
 mod cpal_out;
 #[cfg(windows)]
 mod wasapi_out;
+/// 1.6.3: the shared route rendered to an exclusive stream at a chosen rate.
+#[cfg(windows)]
+pub(crate) mod upsampled_out;
 
 /// True when a native-DSD backend (ASIO on Windows, ALSA on Linux) is
 /// compiled in — the gate for the shared ring-feed loop below.

@@ -9,9 +9,12 @@ use super::romaji::Word;
 use crate::pal;
 use eframe::egui;
 use egui::RichText;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 /// What the viewer did, for tests and measurement. Test builds only.
 #[cfg(test)]
@@ -118,6 +121,11 @@ pub enum LyricsAction {
 }
 
 /// Everything the window needs to know about the playing track.
+/// What a lookup asks for a track: its tags, as they are now.
+fn query_of(t: &TrackRef) -> String {
+    format!("{}|{}|{}", t.artist, t.title, t.album)
+}
+
 pub struct TrackRef<'a> {
     pub path: &'a Path,
     pub title: &'a str,
@@ -450,11 +458,38 @@ enum Fetched {
     Failed(String),
 }
 
+/// What a lookup of a track said, kept for the session.
+enum AutoOutcome {
+    /// Shown again on return, without asking anyone.
+    Found(Box<Hit>),
+    NotFound,
+    /// A source could not answer; asked again after [`RETRY_AFTER`].
+    Failed(Instant),
+}
+
+/// How long a failed lookup stands before the track is looked up again.
+const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// The online lookup: artist, title, album, duration, stop.
+type Finder = fn(&str, &str, &str, Option<Duration>, &AtomicBool) -> Result<Option<Hit>, String>;
+
 pub struct LyricsWindow {
     /// The 1.6.0 page colour (set by the app each frame); None is the classic look.
     pub page_fill: Option<egui::Color32>,
-    /// The track last looked up unasked, so it is looked up once.
-    auto_tried: Option<PathBuf>,
+    /// What each track's lookup said this session, so going back to a track
+    /// does not look it up again. Keyed by the tags asked with too
+    /// (`query_of`), so a track retagged this session is looked up again.
+    // ponytail: grows by one entry per track looked up; a session plays a few
+    // thousand at most.
+    looked_up: HashMap<(PathBuf, String), AutoOutcome>,
+    /// Tracks every source had nothing for, on disk across sessions.
+    misses: super::miss::Misses,
+    /// The track the lookup under way is for, and its stop flag. `None` for a
+    /// search row being filled in, which is not a lookup of the track.
+    fetch_for: Option<(PathBuf, String)>,
+    fetch_stop: Option<Arc<AtomicBool>>,
+    /// [`super::find_anywhere`]; tests put a fake here.
+    finder: Finder,
     /// Private: every show/hide goes through [`LyricsWindow::set_open`], so
     /// the main toolbar cannot hide the window without its translation
     /// lifecycle.
@@ -633,7 +668,11 @@ impl Default for LyricsWindow {
             open: false,
             raise: false,
             loaded_for: None,
-            auto_tried: None,
+            looked_up: HashMap::new(),
+            misses: super::miss::Misses::new(super::miss::default_file()),
+            fetch_for: None,
+            fetch_stop: None,
+            finder: super::find_anywhere,
             lyrics: None,
             status: String::new(),
             fetch_rx: None,
@@ -694,13 +733,24 @@ impl LyricsWindow {
     /// Look `track` up online, once, if it has no lyrics of its own and no
     /// lookup is under way ("Find lyrics automatically"). Found lyrics show
     /// at once and are saved only if the user saves them.
+    ///
+    /// Once means once a session, and not at all for a track every source
+    /// recently had nothing for. A lookup that failed is tried again after
+    /// [`RETRY_AFTER`].
     pub fn find_if_missing(&mut self, track: TrackRef) {
         if self.loaded_for.as_deref() != Some(track.path) {
             self.load_local(&track);
         }
-        if self.lyrics.is_none() && !self.busy() && self.auto_tried.as_deref() != Some(track.path) {
-            self.auto_tried = Some(track.path.to_path_buf());
-            self.start_fetch(&track);
+        if self.lyrics.is_some() || self.busy() { return; }
+        let key = (track.path.to_path_buf(), query_of(&track));
+        match self.looked_up.get(&key) {
+            Some(AutoOutcome::Found(h)) => { let h = h.clone(); self.apply(&h); }
+            Some(AutoOutcome::NotFound) => {}
+            Some(AutoOutcome::Failed(at)) if at.elapsed() < RETRY_AFTER => {}
+            _ if self.misses.is_fresh(track.path, &key.1, SystemTime::now()) => {
+                self.looked_up.insert(key, AutoOutcome::NotFound);
+            }
+            _ => self.start_fetch(&track),
         }
     }
 
@@ -713,8 +763,11 @@ impl LyricsWindow {
     fn load_local(&mut self, track: &TrackRef) {
         self.cancel_translation();
         self.translation.clear_sheet();
-        // An old lookup must not install a sheet on a different track.
+        // An old lookup must not install a sheet on a different track, and
+        // need not ask its remaining sources.
         self.fetch_rx = None;
+        self.fetch_for = None;
+        if let Some(stop) = self.fetch_stop.take() { stop.store(true, Ordering::Relaxed); }
         self.search_rx = None;
         self.lyrics = super::load(track.path, super::embedded_text(track.path).as_deref());
         self.loaded_for = Some(track.path.to_path_buf());
@@ -742,8 +795,12 @@ impl LyricsWindow {
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, t, al, d) = (track.artist.to_string(), track.title.to_string(),
                              track.album.to_string(), track.duration);
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(old) = self.fetch_stop.replace(stop.clone()) { old.store(true, Ordering::Relaxed); }
+        self.fetch_for = Some((track.path.to_path_buf(), query_of(track)));
+        let finder = self.finder;
         std::thread::spawn(move || {
-            let msg = match super::find_anywhere(&a, &t, &al, d) {
+            let msg = match finder(&a, &t, &al, d, &stop) {
                 Ok(Some(h)) => Fetched::Hit(Box::new(h)),
                 Ok(None) => Fetched::Nothing,
                 Err(e) => Fetched::Failed(e),
@@ -806,6 +863,7 @@ impl LyricsWindow {
     fn choose(&mut self, hit: Hit) {
         if self.translation.is_editing() { return; }
         if hit.best_text().is_some() { self.apply(&hit); return; }
+        self.fetch_for = None;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut h = hit;
@@ -1258,6 +1316,20 @@ impl LyricsWindow {
 
     pub fn is_open(&self) -> bool { self.open }
 
+    /// How long, in song time, until the timed lines drawn at `pos` next
+    /// change: the next line's start, or a short beat while karaoke fills the
+    /// current one. None without a timed sheet or after its last line.
+    pub fn next_change(&self, pos: Duration) -> Option<Duration> {
+        let l = self.lyrics.as_ref()?;
+        if self.karaoke && l.active_index(pos).is_some_and(|i| !l.lines[i].marks.is_empty()) {
+            // ponytail: 33 ms keeps the word fill smooth; waking at the next mark would be exact.
+            return Some(Duration::from_millis(33));
+        }
+        let now = pos.as_millis() as i64 + l.offset_ms;
+        l.lines.iter().filter_map(|x| x.at).map(|t| t.as_millis() as i64 - now).find(|&d| d > 0)
+            .map(|d| Duration::from_millis(d as u64))
+    }
+
     /// The main toolbar's Lyrics button.
     pub fn toggle(&mut self) { self.set_open(!self.open); }
 
@@ -1282,6 +1354,26 @@ impl LyricsWindow {
         if let Some(rx) = &self.fetch_rx
             && let Ok(msg) = rx.try_recv() {
             self.fetch_rx = None;
+            self.fetch_stop = None;
+            // A lookup of the track, rather than a search row being filled in:
+            // remember what it said.
+            if let Some((p, q)) = self.fetch_for.take() {
+                let outcome = match &msg {
+                    Fetched::Hit(h) => {
+                        let _ = self.misses.forget(&p, &q);
+                        AutoOutcome::Found(h.clone())
+                    }
+                    // Only here, never on Failed: every source answered.
+                    // ponytail: written on the UI thread; one small file.
+                    Fetched::Nothing => {
+                        let _ = self.misses.record(&p, &q, SystemTime::now());
+                        AutoOutcome::NotFound
+                    }
+                    Fetched::Failed(_) => AutoOutcome::Failed(Instant::now()),
+                };
+                // Under the tags the lookup was started with.
+                self.looked_up.insert((p, q), outcome);
+            }
             match msg {
                 Fetched::Hit(h) => self.apply(&h),
                 Fetched::Nothing => self.status =
@@ -2675,5 +2767,150 @@ mod tests {
         let saved = s.read("song.translation.lrc").unwrap_or_default();
         assert!(saved.contains("我们说过这些话") && saved.contains("爱与梦") && !saved.contains("我們"),
                 "the saved translation is not the source's: {saved}");
+    }
+
+    /// The online lookup, faked: a title says what it answers ("found…",
+    /// "fail…", anything else nothing), and every call is noted by title.
+    static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn fake_finder(_: &str, title: &str, _: &str, _: Option<Duration>, _: &AtomicBool)
+        -> Result<Option<Hit>, String>
+    {
+        ASKED.lock().unwrap_or_else(|p| p.into_inner()).push(title.to_string());
+        if title.starts_with("found") {
+            Ok(Some(Hit { source: "Fake", synced: Some("[00:01.00]words".into()), ..Default::default() }))
+        } else if title.starts_with("fail") {
+            Err("down".into())
+        } else {
+            Ok(None)
+        }
+    }
+    fn asked(title: &str) -> usize {
+        ASKED.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|t| *t == title).count()
+    }
+    fn titled<'a>(p: &'a Path, title: &'a str) -> TrackRef<'a> {
+        TrackRef { path: p, title, artist: "a", album: "", duration: None }
+    }
+    /// The `looked_up` key of `titled(p, title)`.
+    fn key(p: &Path, title: &str) -> (PathBuf, String) {
+        (p.to_path_buf(), query_of(&titled(p, title)))
+    }
+    /// A window with the fake lookup and its misses file in the scratch folder.
+    fn lookup_window(s: &Scratch) -> LyricsWindow {
+        LyricsWindow {
+            finder: fake_finder,
+            misses: super::super::miss::Misses::new(s.0.join("lyrics-miss.json")),
+            ..Default::default()
+        }
+    }
+    /// Wait for the lookup under way to answer, and take the answer.
+    fn settle(w: &mut LyricsWindow) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while w.fetch_rx.is_some() {
+            assert!(Instant::now() < end, "the lookup never answered");
+            std::thread::sleep(Duration::from_millis(1));
+            w.poll();
+        }
+    }
+
+    /// A→B→A asks once per track, and A's find is shown again unasked.
+    #[test]
+    fn going_back_to_a_track_does_not_look_it_up_again() {
+        let s = Scratch::new("lookup_back");
+        let (a, b) = (s.0.join("a.flac"), s.0.join("b.flac"));
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "found back a"));
+        settle(&mut w);
+        assert!(w.lyrics.is_some());
+        w.find_if_missing(titled(&b, "none back b"));
+        settle(&mut w);
+        assert!(w.lyrics.is_none());
+        w.find_if_missing(titled(&a, "found back a"));
+        assert!(w.fetch_rx.is_none(), "A was looked up again");
+        assert_eq!(w.lyrics.as_ref().map(|l| l.lines[0].text.as_str()), Some("words"),
+                   "A's lyrics were not shown again");
+        w.find_if_missing(titled(&b, "none back b"));
+        assert!(w.fetch_rx.is_none(), "B was looked up again");
+        assert_eq!((asked("found back a"), asked("none back b")), (1, 1));
+    }
+
+    /// A real nothing is kept on disk, and a later session does not ask.
+    #[test]
+    fn a_track_nothing_had_is_not_looked_up_next_session() {
+        let s = Scratch::new("lookup_disk");
+        let a = s.0.join("a.flac");
+        std::fs::write(&a, b"not audio").unwrap();
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "none disk a"));
+        settle(&mut w);
+        assert!(s.0.join("lyrics-miss.json").exists(), "the nothing was not kept");
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "none disk a"));
+        assert!(w.fetch_rx.is_none(), "looked up despite a fresh miss");
+        assert_eq!(asked("none disk a"), 1);
+        // The button always asks, and still records.
+        w.start_fetch(&titled(&a, "none disk a"));
+        settle(&mut w);
+        assert_eq!(asked("none disk a"), 2);
+        assert!(matches!(w.looked_up.get(&key(&a, "none disk a")), Some(AutoOutcome::NotFound)));
+    }
+
+    /// Tags fixed in the same session make the track a new question: it is
+    /// looked up again rather than held to the old tags' nothing.
+    #[test]
+    fn retagged_track_is_looked_up_again_in_the_same_session() {
+        let s = Scratch::new("lookup_retag");
+        let a = s.0.join("a.flac");
+        std::fs::write(&a, b"not audio").unwrap();
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "none retag a"));
+        settle(&mut w);
+        assert!(w.lyrics.is_none());
+        // The user fixes the title and comes back to the track.
+        w.find_if_missing(titled(&a, "found retag a"));
+        settle(&mut w);
+        assert!(w.lyrics.is_some(), "the retagged track was held to its old tags' lookup");
+        assert_eq!((asked("none retag a"), asked("found retag a")), (1, 1));
+        // The old tags still have their answer: back to them, no new question.
+        w.lyrics = None;
+        w.find_if_missing(titled(&a, "none retag a"));
+        assert!(w.fetch_rx.is_none(), "the old tags were looked up again");
+    }
+
+    /// A failure is not a miss: not kept on disk, and tried again after
+    /// `RETRY_AFTER` but not before.
+    #[test]
+    fn a_failed_lookup_is_retried_later_and_never_kept() {
+        let s = Scratch::new("lookup_fail");
+        let a = s.0.join("a.flac");
+        std::fs::write(&a, b"not audio").unwrap();
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "fail retry a"));
+        settle(&mut w);
+        assert!(!s.0.join("lyrics-miss.json").exists(), "a failure was kept as a miss");
+        w.find_if_missing(titled(&a, "fail retry a"));
+        assert!(w.fetch_rx.is_none(), "retried at once");
+        assert_eq!(asked("fail retry a"), 1);
+        if let Some(AutoOutcome::Failed(at)) = w.looked_up.get_mut(&key(&a, "fail retry a")) {
+            *at = Instant::now().checked_sub(RETRY_AFTER + Duration::from_secs(1)).expect("uptime");
+        }
+        w.find_if_missing(titled(&a, "fail retry a"));
+        settle(&mut w);
+        assert_eq!(asked("fail retry a"), 2);
+    }
+
+    /// Moving to another track stops the old lookup, and its answer is not
+    /// recorded against either track.
+    #[test]
+    fn a_track_change_stops_the_old_lookup() {
+        let s = Scratch::new("lookup_stop");
+        let (a, b) = (s.0.join("a.flac"), s.0.join("b.flac"));
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "found stop a"));
+        let stop = w.fetch_stop.clone().expect("a lookup under way");
+        w.find_if_missing(titled(&b, "none stop b"));
+        assert!(stop.load(Ordering::Relaxed), "the old lookup was not stopped");
+        settle(&mut w);
+        assert!(!w.looked_up.contains_key(&key(&a, "found stop a")));
+        assert!(matches!(w.looked_up.get(&key(&b, "none stop b")), Some(AutoOutcome::NotFound)));
     }
 }
