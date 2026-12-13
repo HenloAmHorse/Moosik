@@ -99,8 +99,18 @@ pub fn width_image(w: usize, v: &View, g: &Geometry, lanes: &crate::lanes::Lanes
     let r = Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, 1.0));
     for (x, rg) in columns(r, v, g, lanes.width.len()) {
         let x = (x as usize).min(w - 1);
-        for b in 0..rows {
-            let c = lanes.width[rg.clone()].iter().map(|w| w[b]).filter(|c| !c.is_nan()).fold(f32::INFINITY, f32::min);
+        // One walk per column: each octave's least value, folded in the same
+        // order as a walk per octave would, skipping silent (NaN) steps.
+        let mut least = [f32::INFINITY; crate::lanes::WIDTH_BANDS.len()];
+        for step in &lanes.width[rg] {
+            for b in 0..rows {
+                let c = step[b];
+                if !c.is_nan() {
+                    least[b] = f32::min(least[b], c);
+                }
+            }
+        }
+        for (b, &c) in least.iter().enumerate() {
             if c.is_finite() {
                 px[(rows - 1 - b) * w + x] = width_colour(c);
             }
@@ -340,14 +350,27 @@ fn columns(r: Rect, v: &View, g: &Geometry, len: usize) -> Vec<(f32, std::ops::R
         .collect()
 }
 
+/// `columns` for `len`, reusing `held` when it was made for that length
+/// (the same view, rect and geometry within one `draw_lane`).
+fn columns_held<'a>(held: &'a mut Option<(usize, Vec<(f32, std::ops::Range<usize>)>)>, r: Rect, v: &View, g: &Geometry, len: usize)
+    -> &'a [(f32, std::ops::Range<usize>)] {
+    if held.as_ref().is_none_or(|(n, _)| *n != len) {
+        *held = Some((len, columns(r, v, g, len)));
+    }
+    &held.as_ref().expect("just made").1
+}
+
 pub fn draw_lane(p: &egui::Painter, r: Rect, v: &View, g: &Geometry, lanes: &crate::lanes::Lanes, lane: Lane) {
     p.rect_filled(r, 0.0, Color32::from_rgb(10, 12, 18));
-    let line = |vals: &[f32], lo: f32, hi: f32, f: &dyn Fn(f32) -> f32, w: f32, c: Color32| {
-        let pts: Vec<Pos2> = columns(r, v, g, vals.len()).into_iter()
+    // Each lane length's columns, made once per draw: the lanes are
+    // normally all one length, so a lane makes them once, not per series.
+    let mut held: Option<(usize, Vec<(f32, std::ops::Range<usize>)>)> = None;
+    let line = |cols: &[(f32, std::ops::Range<usize>)], vals: &[f32], lo: f32, hi: f32, f: &dyn Fn(f32) -> f32, w: f32, c: Color32| {
+        let pts: Vec<Pos2> = cols.iter()
             .map(|(x, rg)| {
-                let m = vals[rg].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let m = vals[rg.clone()].iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let k = ((f(m) - f(lo)) / (f(hi) - f(lo))).clamp(0.0, 1.0);
-                Pos2::new(x, r.bottom() - k * r.height())
+                Pos2::new(*x, r.bottom() - k * r.height())
             })
             .collect();
         if pts.len() > 1 {
@@ -361,21 +384,23 @@ pub fn draw_lane(p: &egui::Painter, r: Rect, v: &View, g: &Geometry, lanes: &cra
                 let y = r.bottom() - (db + 40.0) / 40.0 * r.height();
                 p.line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], Stroke::new(0.5, Color32::from_gray(40)));
             }
-            line(&lanes.momentary, -40.0, 0.0, &id, 1.0, Color32::from_rgba_unmultiplied(148, 177, 255, 150));
-            line(&lanes.short, -40.0, 0.0, &id, 1.8, Color32::from_rgb(200, 215, 255));
-            for (x, rg) in columns(r, v, g, lanes.peak.len()) {
-                if lanes.peak[rg].iter().any(|&pk| pk >= -1.0) {
+            line(columns_held(&mut held, r, v, g, lanes.momentary.len()), &lanes.momentary, -40.0, 0.0, &id, 1.0, Color32::from_rgba_unmultiplied(148, 177, 255, 150));
+            line(columns_held(&mut held, r, v, g, lanes.short.len()), &lanes.short, -40.0, 0.0, &id, 1.8, Color32::from_rgb(200, 215, 255));
+            for (x, rg) in columns_held(&mut held, r, v, g, lanes.peak.len()) {
+                let x = *x;
+                if lanes.peak[rg.clone()].iter().any(|&pk| pk >= -1.0) {
                     p.line_segment([Pos2::new(x, r.top()), Pos2::new(x, r.top() + 5.0)], Stroke::new(1.0, Color32::from_rgb(255, 90, 80)));
                 }
             }
         }
         Lane::Brightness => {
-            for (x, rg) in columns(r, v, g, lanes.flux.len()) {
-                let f = lanes.flux[rg].iter().copied().fold(0.0f32, f32::max);
+            for (x, rg) in columns_held(&mut held, r, v, g, lanes.flux.len()) {
+                let x = *x;
+                let f = lanes.flux[rg.clone()].iter().copied().fold(0.0f32, f32::max);
                 p.line_segment([Pos2::new(x, r.bottom()), Pos2::new(x, r.bottom() - (f * 2.0).min(1.0) * r.height())],
                     Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 200, 120, 50)));
             }
-            line(&lanes.centroid, 100.0, 10_000.0, &|x: f32| x.max(1.0).log10(), 1.4, Color32::from_rgb(255, 214, 102));
+            line(columns_held(&mut held, r, v, g, lanes.centroid.len()), &lanes.centroid, 100.0, 10_000.0, &|x: f32| x.max(1.0).log10(), 1.4, Color32::from_rgb(255, 214, 102));
         }
         Lane::Width => {
             // One picture, made again only when the view or the lanes

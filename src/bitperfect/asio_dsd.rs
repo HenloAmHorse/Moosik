@@ -603,7 +603,8 @@ impl Drop for AsioSession {
 
 struct AsioShared {
     session: Mutex<Option<AsioSession>>,
-    paused: AtomicBool,
+    paused: Arc<AtomicBool>,
+    pause_wake: Arc<super::PauseWake>,
     /// Which track is playing and how it ended, in one word — see the PCM
     /// `Shared::play` for why these may not be two.
     ///
@@ -1174,9 +1175,15 @@ const FIRST_CALLBACK_TIMEOUT: Duration = Duration::from_millis(1500);
 /// schedule stands at.
 ///
 /// Returns the byte-frames taken, the session they belong to (zero if none was
-/// reached, and nothing is accounted against zero), and whether this call is
-/// the one that started the drain.
-fn take_session_frames(sh: &AsioShared, scratch: &mut [u8], frames: usize) -> (usize, u64, bool) {
+/// reached, and nothing is accounted against zero), whether this call is
+/// the one that started the drain, and — when this call held the slot —
+/// whether the slot was empty as it let go (`None` when it never held it:
+/// paused, or a lock miss).
+fn take_session_frames(
+    sh: &AsioShared,
+    scratch: &mut [u8],
+    frames: usize,
+) -> (usize, u64, bool, Option<bool>) {
     let mut got = 0usize;
     // Whether *this* callback is the one that hands the driver the last of the
     // audio. It must not also count that buffer as played — see the caller.
@@ -1184,6 +1191,10 @@ fn take_session_frames(sh: &AsioShared, scratch: &mut [u8], frames: usize) -> (u
     // The session these frames belong to, established while the slot is held.
     // Zero means no session was reached, and nothing is accounted.
     let mut session_at = 0u64;
+    // Read under the guard below, so the drain check after the write needs no
+    // second `try_lock` — one a UI-held slot would miss, reading as "not
+    // empty" and ending the track a buffer late.
+    let mut slot_empty = None;
 
     if !sh.paused.load(Ordering::Relaxed) {
         #[cfg(test)]
@@ -1251,6 +1262,7 @@ fn take_session_frames(sh: &AsioShared, scratch: &mut [u8], frames: usize) -> (u
                         sh.priming.store(false, Ordering::Relaxed);
                     }
                 }
+                slot_empty = Some(guard.is_none());
             }
             Err(_) => {
                 // A miss that coincides with a pause is the UI thread holding
@@ -1265,7 +1277,7 @@ fn take_session_frames(sh: &AsioShared, scratch: &mut [u8], frames: usize) -> (u
             }
         }
     }
-    (got, session_at, just_began_drain)
+    (got, session_at, just_began_drain, slot_empty)
 }
 
 /// Fill one channel's device buffer: payload for the byte-frames the session
@@ -1302,7 +1314,7 @@ unsafe fn fill_buffers(ctx: &mut CallbackCtx, index: i32) {
     // One relaxed store; the host thread turns it into a log line, because
     // this function may not.
     sh.first_switch.store(true, Ordering::Relaxed);
-    let (got, session_at, just_began_drain) =
+    let (got, session_at, just_began_drain, slot_empty) =
         take_session_frames(&sh, &mut ctx.scratch[..frames * ch], frames);
     let mut written = 0usize;
     for (c, info) in ctx.buffer_infos.iter().enumerate() {
@@ -1350,7 +1362,10 @@ unsafe fn fill_buffers(ctx: &mut CallbackCtx, index: i32) {
     // the next track's begins over the tail of this one.
     if written == ch
         && !just_began_drain
-        && sh.session.try_lock().map(|g| g.is_none()).unwrap_or(false)
+        // What the slot held as this callback let go of it; asked afresh only
+        // when it never held it (paused, or a miss), exactly as before.
+        && slot_empty
+            .unwrap_or_else(|| sh.session.try_lock().map(|g| g.is_none()).unwrap_or(false))
     {
         sh.advance_drain(frames);
     }
@@ -1574,7 +1589,8 @@ impl AsioDsdStream {
         let clsid = driver_clsid(driver_name)?;
         let shared = Arc::new(AsioShared {
             session: Mutex::new(None),
-            paused: AtomicBool::new(false),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_wake: Arc::new(super::PauseWake::new()),
             play: AtomicU64::new(super::stamped_pack(0, super::done_code::RUNNING)),
             draining: AtomicBool::new(false),
             drain_frames: AtomicU64::new(0),
@@ -1667,6 +1683,11 @@ impl AsioDsdStream {
                 stop: session_stop,
             });
         }
+        self.shared.pause_wake.wake();
+    }
+
+    pub(crate) fn pause_gate(&self) -> (Arc<AtomicBool>, Arc<super::PauseWake>) {
+        (Arc::clone(&self.shared.paused), Arc::clone(&self.shared.pause_wake))
     }
 
     /// Everything about `at`, read by `at`'s own stamps.
@@ -1695,7 +1716,10 @@ impl AsioDsdStream {
     /// `Release`, so that the callback's `Acquire` re-read after it has the
     /// session slot cannot see a stale `false` — see `take_session_frames`.
     pub fn pause(&self)  { self.shared.paused.store(true,  Ordering::Release); }
-    pub fn resume(&self) { self.shared.paused.store(false, Ordering::Release); }
+    pub fn resume(&self) {
+        self.shared.paused.store(false, Ordering::Release);
+        self.shared.pause_wake.wake();
+    }
     pub fn is_paused(&self) -> bool { self.shared.paused.load(Ordering::Relaxed) }
     /// How this session ended — the only thing that may advance a playlist is
     /// `Completion::CleanEof`.
@@ -1722,6 +1746,10 @@ impl AsioDsdStream {
 
 impl Drop for AsioDsdStream {
     fn drop(&mut self) {
+        if let Ok(mut g) = self.shared.session.lock() {
+            *g = None;
+        }
+        self.shared.pause_wake.wake();
         self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() { let _ = j.join(); }
     }
@@ -2672,7 +2700,7 @@ mod tests {
         install(&sh, cons, false, false);
 
         go.wait();
-        let ((got, session_at, began_drain), scratch) = callback.join().unwrap();
+        let ((got, session_at, began_drain, _), scratch) = callback.join().unwrap();
 
         assert_eq!(got, 0, "a paused session gave up byte-frames");
         assert_eq!(session_at, 0, "and it was not accounted against a session");
@@ -2745,7 +2773,7 @@ mod tests {
         // raced for.
         let guard = sh.session.lock().unwrap();
         go.wait();
-        let (got, _, _) = callback.join().unwrap();
+        let (got, _, _, _) = callback.join().unwrap();
         drop(guard);
 
         assert_eq!(got, 0);
@@ -2769,7 +2797,8 @@ mod tests {
         Arc::new(AsioShared {
             opened_at: Instant::now() - ago,
             session: Mutex::new(None),
-            paused: AtomicBool::new(false),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_wake: Arc::new(crate::bitperfect::PauseWake::new()),
             // Zero, like the production constructor: a test `Shared` that
             // started on generation one could collide with the allocator's
             // first hand-out, and then `begin_session` returned the number the

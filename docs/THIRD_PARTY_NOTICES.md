@@ -4,7 +4,7 @@ The notices themselves are in [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES
 with six companion files in [`third_party/`](../third_party). This page says what
 they cover and how the original open items were settled for 1.5.3, with
 the scope rechecked for 1.5.4, regenerated for 1.5.5 and carried forward,
-checked, for 1.6.0, 1.6.1, 1.6.2 and 1.6.3. It records license
+checked, for 1.6.0, 1.6.1, 1.6.2, 1.6.3 and 1.6.4. It records license
 information; it is not a legal opinion.
 
 **1.5.5:** the current locked Windows normal/build graph was enumerated
@@ -136,6 +136,19 @@ lost no package, same rustc 1.94.0) and changes only the version lines.
 |---|---|
 | `rodio` 0.20.1 (vendored, modified) | A format change in a queue ends the mixer's frame, and a stream can run with no device behind it for Moosik's own exclusive output; listed in `vendor/rodio-0.20.1/PATCH.md`. Still distributed under its MIT option. |
 | Upsampling filters, Labs (ISO 226 loudness compensation, BS.1770 meters) | Moosik's own code. ISO 226 and BS.1770 are standards whose published values and formulas are used; no third-party code. |
+
+## Items for 1.6.4
+
+No package is added to the executable, so the 1.6.3 notices were carried
+forward: `research/v164/notices164.py` makes the same checks against v1.6.3
+(the locked graph is still the 302 packages listed, `Cargo.lock` gained and
+lost no package, same rustc 1.94.0) and changes only the version lines.
+
+| Item | Disposition |
+|---|---|
+| `epaint` 0.31.1 (vendored, modified; MIT OR Apache-2.0) | Frame-buffer reuse with the same output; listed in `vendor/epaint-0.31.1/PATCH.md`. **Distributed under MIT**, with the published archive's license files, like the other vendored egui crates. |
+| `symphonia-format-isomp4`, `symphonia-codec-aac` 0.5.5 (vendored, modified; MPL-2.0) | Gapless AAC-LC trims; their Source Code Form and patch descriptions are retained under `vendor/` (`PATCH.md` in each), as for the other modified Symphonia crates. |
+| Visuals (shader backdrop, visualizer, cover ring) | Moosik's own code and shaders; no third-party code or data. |
 
 ## Regenerating
 

@@ -297,14 +297,20 @@ pub fn normalise_title(s: &str) -> String {
     for sep in [" feat.", " feat ", " ft.", " ft ", " featuring "] {
         if let Some(i) = s.find(sep) { s.truncate(i); }
     }
-    for n in NOISE {
-        s = s.replace(n, " ");
-    }
     // Separators that carry no meaning once the words are split out.
     let s: String = s.chars()
         .map(|c| if "-_/\\|~・､、,;:!?\"'’”“".contains(c) { ' ' } else { c })
         .collect();
-    collapse(&s)
+    // Noise goes as whole words only ("hd" is not in "shdw"), and never takes
+    // the whole title: a song can be called "Karaoke".
+    let words = collapse(&s);
+    let mut t = format!(" {words} ");
+    for n in NOISE {
+        let pat = format!(" {n} ");
+        while let Some(i) = t.find(&pat) { t.replace_range(i..i + pat.len(), " "); }
+    }
+    let t = collapse(&t);
+    if t.is_empty() { words } else { t }
 }
 
 /// Normalise an artist for searching.
@@ -362,6 +368,11 @@ mod tests {
     fn noise_words_go_away() {
         assert_eq!(normalise_title("Track - TV Size"), "track");
         assert_eq!(normalise_title("Track [Off Vocal]"), "track");
+        // Whole words only, and never the whole title.
+        assert_eq!(normalise_title("Karaoke"), "karaoke");
+        assert_eq!(normalise_title("Instrumental"), "instrumental");
+        assert_eq!(normalise_title("Shdw Song HD"), "shdw song");
+        assert_eq!(normalise_title("Song - Official Video"), "song");
     }
 
     #[test]

@@ -26,6 +26,7 @@
 //! thread. A failed teardown is reported as a device failure; that worker
 //! must then retire without running another job.
 use super::*;
+use super::cuda_probe::{self, Driver, FarProc, Probe, Refusal};
 use rayon::prelude::*;
 use std::time::Instant;
 use std::any::Any;
@@ -156,22 +157,10 @@ const NOT_READY: i32 = 600;
 /// The status an injected failure returns.
 const INJECTED: i32 = 999;
 
-// The same declarations as the exact GPU lane's (`aslt_exact_gpu.rs`), so
-// the two cannot disagree about the signature.
-type Handle = *mut c_void;
-type FarProc = unsafe extern "system" fn() -> isize;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
-    fn GetProcAddress(module: Handle, name: *const std::ffi::c_char) -> Option<FarProc>;
-    fn FreeLibrary(module: Handle) -> std::ffi::c_int;
-}
-
-/// The driver entry points, from an `nvcuda.dll` reference of the holder's own.
+/// The driver entry points, backed by the process's loaded NVIDIA driver.
 struct Drv {
-    lib: Handle,
-    device_get: unsafe extern "C" fn(*mut i32, i32) -> i32,
+    device: i32,
+    turing: bool,
     ctx_create: unsafe extern "C" fn(*mut Ptr, u32, i32) -> i32,
     ctx_destroy: unsafe extern "C" fn(Ptr) -> i32,
     push: unsafe extern "C" fn(Ptr) -> i32,
@@ -197,60 +186,70 @@ struct Drv {
 }
 
 impl Drv {
-    /// `nvcuda.dll` and its symbols, initialised; the library reference is
-    /// released again on any failure.
-    fn open() -> Result<Drv, HpError> {
-        let name: Vec<u16> = "nvcuda.dll".encode_utf16().chain([0]).collect();
-        // SAFETY: a NUL-terminated wide name; 0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32.
-        let lib = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0x800) };
-        if lib.is_null() { return Err(HpError::Unavailable("no NVIDIA driver (nvcuda.dll)".into())); }
-        let sym = |n: &str| -> Result<*const c_void, HpError> {
-            let c: Vec<u8> = n.bytes().chain([0]).collect();
-            // SAFETY: a loaded module and a NUL-terminated name.
-            let p = unsafe { GetProcAddress(lib, c.as_ptr().cast()) };
-            p.map(|f| f as *const c_void).ok_or_else(|| HpError::Unavailable(format!("the driver lacks {n}")))
-        };
-        let all = (|| -> Result<Drv, HpError> {
-            // SAFETY: each symbol is the documented driver entry point with this signature.
-            unsafe {
-                let init: unsafe extern "C" fn(u32) -> i32 = std::mem::transmute(sym("cuInit")?);
-                let rc = init(0);
-                if rc != 0 { return Err(HpError::Unavailable(format!("cuInit failed with {rc}"))); }
-                Ok(Drv {
-                    lib,
-                    device_get: std::mem::transmute(sym("cuDeviceGet")?),
-                    ctx_create: std::mem::transmute(sym("cuCtxCreate_v2")?),
-                    ctx_destroy: std::mem::transmute(sym("cuCtxDestroy_v2")?),
-                    push: std::mem::transmute(sym("cuCtxPushCurrent_v2")?),
-                    pop: std::mem::transmute(sym("cuCtxPopCurrent_v2")?),
-                    current: std::mem::transmute(sym("cuCtxGetCurrent")?),
-                    retain: std::mem::transmute(sym("cuDevicePrimaryCtxRetain")?),
-                    release: std::mem::transmute(sym("cuDevicePrimaryCtxRelease_v2")?),
-                    state: std::mem::transmute(sym("cuDevicePrimaryCtxGetState")?),
-                    stream_create: std::mem::transmute(sym("cuStreamCreate")?),
-                    stream_destroy: std::mem::transmute(sym("cuStreamDestroy_v2")?),
-                    query: std::mem::transmute(sym("cuStreamQuery")?),
-                    module_load: std::mem::transmute(sym("cuModuleLoadData")?),
-                    module_unload: std::mem::transmute(sym("cuModuleUnload")?),
-                    function: std::mem::transmute(sym("cuModuleGetFunction")?),
-                    alloc: std::mem::transmute(sym("cuMemAlloc_v2")?),
-                    free: std::mem::transmute(sym("cuMemFree_v2")?),
-                    htod: std::mem::transmute(sym("cuMemcpyHtoDAsync_v2")?),
-                    dtoh: std::mem::transmute(sym("cuMemcpyDtoHAsync_v2")?),
-                    dtoh_sync: std::mem::transmute(sym("cuMemcpyDtoH_v2")?),
-                    memset32: std::mem::transmute(sym("cuMemsetD32_v2")?),
-                    mem_info: std::mem::transmute(sym("cuMemGetInfo_v2")?),
-                    launch: std::mem::transmute(sym("cuLaunchKernel")?),
-                })
-            }
-        })();
-        if all.is_err() {
-            // SAFETY: the reference taken above, released once.
-            unsafe { FreeLibrary(lib); }
+    fn open() -> Result<&'static Self, Refusal> {
+        static DRIVER: Probe<Drv> = Probe::new();
+        DRIVER.get(|| Self::load(cuda_probe::driver()?))
+    }
+
+    fn load(driver: &Driver) -> Result<Self, Refusal> {
+        // The pinned HP modules target sm_75. Keep newer devices eligible;
+        // their actual context, PTX and memory checks still happen per pass.
+        if driver.capability < (7, 5) {
+            let (major, minor) = driver.capability;
+            return Err(Refusal::Session(format!("compute capability {major}.{minor} is below the HP minimum 7.5")));
         }
-        all
+        macro_rules! sym {
+            ($name:literal) => { std::mem::transmute::<FarProc, _>(driver.symbol($name)?) };
+        }
+        // SAFETY: each symbol is the documented driver entry point with this signature.
+        unsafe {
+            Ok(Self {
+                device: driver.device,
+                turing: driver.capability == (7, 5),
+                ctx_create: sym!("cuCtxCreate_v2"),
+                ctx_destroy: sym!("cuCtxDestroy_v2"),
+                push: sym!("cuCtxPushCurrent_v2"),
+                pop: sym!("cuCtxPopCurrent_v2"),
+                current: sym!("cuCtxGetCurrent"),
+                retain: sym!("cuDevicePrimaryCtxRetain"),
+                release: sym!("cuDevicePrimaryCtxRelease_v2"),
+                state: sym!("cuDevicePrimaryCtxGetState"),
+                stream_create: sym!("cuStreamCreate"),
+                stream_destroy: sym!("cuStreamDestroy_v2"),
+                query: sym!("cuStreamQuery"),
+                module_load: sym!("cuModuleLoadData"),
+                module_unload: sym!("cuModuleUnload"),
+                function: sym!("cuModuleGetFunction"),
+                alloc: sym!("cuMemAlloc_v2"),
+                free: sym!("cuMemFree_v2"),
+                htod: sym!("cuMemcpyHtoDAsync_v2"),
+                dtoh: sym!("cuMemcpyDtoHAsync_v2"),
+                dtoh_sync: sym!("cuMemcpyDtoH_v2"),
+                memset32: sym!("cuMemsetD32_v2"),
+                mem_info: sym!("cuMemGetInfo_v2"),
+                launch: sym!("cuLaunchKernel"),
+            })
+        }
     }
 }
+
+/// Check only process-scoped driver capability before spending time decoding.
+pub fn driver_admission() -> Result<(), (String, bool)> {
+    Drv::open().map(|_| ()).map_err(Refusal::description)
+}
+
+/// Compare the actual application routes with the previous numerics in a
+/// separate test process, including work sent to the analysis worker.
+#[cfg(test)]
+fn comparison_baseline() -> bool {
+    std::env::var_os("MOOSIK_HP_COMPARE_BASELINE").is_some()
+}
+
+#[cfg(not(test))]
+fn comparison_baseline() -> bool { false }
+
+#[cfg(test)]
+pub(crate) static TEST_DEVICE_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 fn arg<T>(x: &mut T) -> *mut c_void { (x as *mut T).cast() }
 
@@ -307,7 +306,8 @@ impl Drop for Held {
 
 /// The engine: reusable across passes until closed or quarantined.
 pub struct HpEngine {
-    d: Drv,
+    d: &'static Drv,
+    sgemm_rows: usize,
     /// The engine's private context (null until created, and after its destroy).
     ctx: Ptr,
     stream: Ptr,
@@ -328,6 +328,11 @@ pub struct HpEngine {
     pub trace: Trace,
     /// The last pass's failures that its result does not show (round 11).
     pub failures: Vec<String>,
+    /// Plan the groups for a track of this many frames instead of the
+    /// signal's own: a time window of a longer track (progressive analysis)
+    /// gets the plans the whole track gets, so its rows are the whole
+    /// track's rows bit for bit. Buffers still follow the window.
+    pub plan_frames: Option<usize>,
     /// Checks only: run the serial pass.
     #[cfg(test)]
     pub serial: bool,
@@ -359,11 +364,12 @@ impl HpEngine {
     /// and the four pinned modules. Any failure unwinds what was acquired
     /// (the context's destroy) and returns the failure.
     pub fn new(faults: Faults) -> Result<HpEngine, HpError> {
-        let d = Drv::open()?;
+        let d = Drv::open().map_err(|failure| HpError::Unavailable(failure.description().0))?;
         let mut e = HpEngine {
-            d, ctx: std::ptr::null_mut(), stream: std::ptr::null_mut(), copy_stream: std::ptr::null_mut(), modules: Vec::new(), k: [std::ptr::null_mut(); 6],
+            d, sgemm_rows: if d.turing && !comparison_baseline() { 128 } else { 256 },
+            ctx: std::ptr::null_mut(), stream: std::ptr::null_mut(), copy_stream: std::ptr::null_mut(), modules: Vec::new(), k: [std::ptr::null_mut(); 6],
             quarantined: None, faults, seen: Seen::default(), ledger: Ledger::default(), closed: false, cancel_at_wait: None,
-            jit_s: 0.0, trace: Trace::default(), failures: Vec::new(),
+            jit_s: 0.0, trace: Trace::default(), failures: Vec::new(), plan_frames: None,
             #[cfg(test)]
             serial: false,
             #[cfg(test)]
@@ -372,13 +378,11 @@ impl HpEngine {
             any_spread: false,
         };
         let init = (|| {
-            let (mut dev, mut ctx): (i32, Ptr) = (0, std::ptr::null_mut());
+            let mut ctx: Ptr = std::ptr::null_mut();
             // SAFETY: valid out-pointers; cuCtxCreate makes the new context
             // current on this thread, and the pop below leaves it floating.
             unsafe {
-                let rc = (e.d.device_get)(&mut dev, 0);
-                if rc != 0 { return Err(HpError::Unavailable(format!("cuDeviceGet failed with {rc}"))); }
-                let rc = (e.d.ctx_create)(&mut ctx, 0, dev);
+                let rc = (e.d.ctx_create)(&mut ctx, 0, e.d.device);
                 if rc != 0 { return Err(HpError::Unavailable(format!("cuCtxCreate failed with {rc}"))); }
             }
             e.ctx = ctx;
@@ -398,9 +402,13 @@ impl HpEngine {
                     return Err(HpError::Unavailable(format!("cuStreamCreate (copies) failed with {rc}")));
                 }
                 let acc = e.load(ACC64_PTX)?;
-                let sg = e.load(&pinned(SGEMM_PTX))?;
                 let dg = e.load(&pinned(DGEMM_PTX))?;
-                let rg = e.load(&pinned(RANGED_PTX))?;
+                let (sg, rg) = if e.sgemm_rows == 128 {
+                    let tuned = e.load(&pinned(TURING_SGEMM_PTX))?;
+                    (tuned, tuned)
+                } else {
+                    (e.load(&pinned(SGEMM_PTX))?, e.load(&pinned(RANGED_PTX))?)
+                };
                 e.k = [e.function(acc, "acc64")?, e.function(acc, "cvt32")?, e.function(sg, "sgemm_v2")?, e.function(dg, "dgemm_tn")?,
                     e.function(dg, "dgemm_hankel")?, e.function(rg, "sgemm_v2_ranged")?];
                 Ok(())
@@ -492,8 +500,6 @@ impl HpEngine {
             }
             self.ctx = std::ptr::null_mut();
         }
-        // SAFETY: the engine's library reference, released once.
-        unsafe { FreeLibrary(self.d.lib); }
         rep
     }
 
@@ -604,6 +610,8 @@ impl HpEngine {
         let rc = unsafe { (self.d.alloc)(&mut p, bytes.max(1)) };
         self.check(rc, "cuMemAlloc")?;
         self.ledger.device.push((p, bytes));
+        #[cfg(test)]
+        TEST_DEVICE_PEAK.fetch_max(self.ledger.device.iter().map(|(_, n)| (*n).max(1)).sum(), Ordering::Relaxed);
         Ok(p)
     }
 
@@ -644,7 +652,7 @@ impl HpEngine {
     /// is quarantined.
     fn copy_call(&mut self, what: &str, call: impl FnOnce(&Drv) -> i32) -> Result<(), HpError> {
         self.seen.copy += 1;
-        let rc = if self.faults.copy_call == Some(self.seen.copy) { INJECTED } else { call(&self.d) };
+        let rc = if self.faults.copy_call == Some(self.seen.copy) { INJECTED } else { call(self.d) };
         if rc != 0 { return Err(self.poison(format!("{what} failed with {rc}"))); }
         Ok(())
     }
@@ -814,7 +822,7 @@ impl HpEngine {
         let (mut mm, mut nn, mut kk, mut qq, mut a, mut lda, mut a_step, mut b, mut ldb, mut b_step, mut c, mut ldc) = (int(m, "M")?,
             int(n, "N")?, int(k, "K")?, int(q, "q")?, a, int(lda, "lda")?, a_step as i64, b, int(ldb, "ldb")?, b_step as i64, c, int(m, "ldc")?);
         let f = self.k[2];
-        self.launch(f, (int(m.div_ceil(256), "grid")? as u32, int(n.div_ceil(72), "grid")? as u32), 288,
+        self.launch(f, (int(m.div_ceil(self.sgemm_rows), "grid")? as u32, int(n.div_ceil(72), "grid")? as u32), 288,
             &mut [arg(&mut mm), arg(&mut nn), arg(&mut kk), arg(&mut qq), arg(&mut a), arg(&mut lda), arg(&mut a_step), arg(&mut b),
                 arg(&mut ldb), arg(&mut b_step), arg(&mut c), arg(&mut ldc)])
     }
@@ -834,7 +842,7 @@ impl HpEngine {
         }
         let [mut lo0, mut hi0, mut lo1, mut hi1, mut lo2, mut hi2, mut lo3, mut hi3] = r;
         let f = self.k[5];
-        self.launch(f, (int(m.div_ceil(256), "grid")? as u32, int(n.div_ceil(72), "grid")? as u32), 288,
+        self.launch(f, (int(m.div_ceil(self.sgemm_rows), "grid")? as u32, int(n.div_ceil(72), "grid")? as u32), 288,
             &mut [arg(&mut mm), arg(&mut nn), arg(&mut kk), arg(&mut qq), arg(&mut a), arg(&mut lda), arg(&mut a_step), arg(&mut b),
                 arg(&mut ldb), arg(&mut b_step), arg(&mut c), arg(&mut ldc),
                 arg(&mut lo0), arg(&mut hi0), arg(&mut lo1), arg(&mut hi1), arg(&mut lo2), arg(&mut hi2), arg(&mut lo3), arg(&mut hi3)])
@@ -881,10 +889,12 @@ impl HpEngine {
         let tau = self.tau.unwrap_or(TOLERANCE);
         #[cfg(not(test))]
         let tau = TOLERANCE;
-        let (p0, rows, mod_plans, sizes) = match plan_track(&plans, sr, cfg, hop, frames, pool, &memo, tau) {
+        let planned = self.plan_frames.unwrap_or(frames);
+        let (p0, _, mod_plans, sizes) = match plan_track(&plans, sr, cfg, hop, planned, pool, &memo, tau) {
             Ok(planned) => planned,
             Err(why) => return refuse(why),
         };
+        let (_, _, rows) = padded_rows(*memo.hmax_all.get().expect("set by plan_track"), hop, frames);
         if cancel.load(Ordering::Relaxed) {
             self.observe(Seat::Start);
             return Err(HpError::Cancelled);
@@ -1163,6 +1173,7 @@ impl HpEngine {
         }
         let blk_col = &blk_col;
         let faults = self.faults;
+        let shorten_hankel = self.sgemm_rows == 128 && l.iter().chain(r).all(|x| x.is_finite());
         let (prep_tx, prep_rx) = std::sync::mpsc::sync_channel::<Prepared>(1);
         let (fold_tx, fold_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<Superlet>, Vec<(usize, usize)>, [Vec<f32>; 2])>(1);
         std::thread::scope(|scope| {
@@ -1314,9 +1325,17 @@ impl HpEngine {
                     let n = frames * n_cols;
                     for c in 0..2 {
                         for &(c0, nc, nbk, poff, ccol) in &subs {
+                            // Every subgroup run lies within a tile. Its
+                            // coefficients outside that tile's support are
+                            // zero. Retain the column stride and FMA order.
+                            let (lo, hi) = if shorten_hankel {
+                                tiles.iter().find(|&&(t, n, _, _)| t <= c0 && c0 + nc <= t + n)
+                                    .map_or((0, q), |&(_, _, lo, hi)| (lo, hi))
+                            } else { (0, q) };
                             let kq = nbk * q;
-                            self.dgemm(true, frames, nc, kq, dcxb[c] + ((ccol * rows + row0) * 8) as u64, rows, nbk, rows - row0,
-                                dphi + (poff * 8) as u64, kq, dz[c] + (c0 * frames * 8) as u64, frames)?;
+                            self.dgemm(true, frames, nc, (hi - lo) * nbk,
+                                dcxb[c] + ((ccol * rows + row0 + lo) * 8) as u64, rows, nbk, rows - row0 - lo,
+                                dphi + ((poff + lo * nbk) * 8) as u64, kq, dz[c] + (c0 * frames * 8) as u64, frames)?;
                         }
                         if let Some(ranges) = aligned_ranges(n_cols, q, &tiles) {
                             self.sgemm_v2_ranged(frames, n_cols, hop, q, dx[c] + (row0 * hop * 4) as u64, dh, dy[c], ranges)?;
@@ -1543,6 +1562,7 @@ fn prepare_group(gp: &[Plan], plan: &GroupPlan, first_col: usize, cfg: &AsltConf
             Some((k, 2 * first, 2 * (first + n)))
         })
     }).collect();
+    let baseline = comparison_baseline();
     for (k, c0, c1) in runs {
         let (basis, ccol) = (&bases[k], ccols[k]);
         let nbk = basis.len();
@@ -1550,12 +1570,20 @@ fn prepare_group(gp: &[Plan], plan: &GroupPlan, first_col: usize, cfg: &AsltConf
             let (mut coef, mut res) = (vec![0f64; q * nbk], vec![0f32; q * hop]);
             for p in 0..q {
                 let piece = &h[p * hop * n_cols + col * hop..][..hop];
-                let cm: Vec<f64> = basis.iter().map(|b| b.iter().zip(piece).map(|(a, &v)| a * v as f64).sum()).collect();
+                let cm = &mut coef[p * nbk..(p + 1) * nbk];
+                let dot = |b: &Vec<f64>| b.iter().zip(piece).map(|(a, &v)| a * v as f64).sum();
+                if baseline {
+                    let old: Vec<f64> = basis.iter().map(dot).collect();
+                    cm.copy_from_slice(&old);
+                } else {
+                    for (b, out) in basis.iter().zip(cm.iter_mut()) {
+                        *out = dot(b);
+                    }
+                }
                 for (u, out) in res[p * hop..(p + 1) * hop].iter_mut().enumerate() {
-                    let fit: f64 = basis.iter().zip(&cm).map(|(b, c)| c * b[u]).sum();
+                    let fit: f64 = basis.iter().zip(cm.iter()).map(|(b, c)| c * b[u]).sum();
                     *out = (piece[u] as f64 - fit) as f32;
                 }
-                coef[p * nbk..(p + 1) * nbk].copy_from_slice(&cm);
             }
             (coef, res)
         }).collect());
@@ -1622,6 +1650,30 @@ pub fn analyze_on_this_thread(
     cancel: &AtomicBool,
     progress: &(dyn Fn(usize) + Sync),
 ) -> Result<([Vec<u16>; 3], usize), HpError> {
+    analyze_planned_on_this_thread(l, r, sr, n_bars, min_freq, max_freq, cfg, fps, cancel, progress, None)
+}
+
+/// One device at a time: a progressive preview and the full analysis after
+/// it take turns instead of competing for memory (which would refuse HP).
+static GATE: Mutex<()> = Mutex::new(());
+
+/// [`analyze_on_this_thread`], with the groups planned for a track of
+/// `plan_frames` frames (see [`HpEngine::plan_frames`]).
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_planned_on_this_thread(
+    l: &[f32],
+    r: &[f32],
+    sr: u32,
+    n_bars: usize,
+    min_freq: f32,
+    max_freq: f32,
+    cfg: &AsltConfig,
+    fps: f32,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize) + Sync),
+    plan_frames: Option<usize>,
+) -> Result<([Vec<u16>; 3], usize), HpError> {
+    let _gate = GATE.lock().unwrap_or_else(|p| p.into_inner());
     let _ = take_device_failure();
     if cancel.load(Ordering::Relaxed) { return Err(HpError::Cancelled); }
     admits(n_bars, min_freq, max_freq, cfg, fps).map_err(HpError::Unavailable)?;
@@ -1644,6 +1696,7 @@ pub fn analyze_on_this_thread(
             return got;
         }
     };
+    e.plan_frames = plan_frames;
     let got = e.analyze(l, r, sr, &geom, cfg, &pool, cancel, progress);
     let (jit, seen, failures, quarantine) = (e.jit_s, e.seen(), std::mem::take(&mut e.failures), e.quarantined().map(str::to_owned));
     let stages = e.trace.stage_s;
@@ -1782,10 +1835,9 @@ thread_local! {
 pub fn no_current_context() -> Result<bool, HpError> {
     let d = Drv::open().map_err(|err| HpError::Device(format!("context check could not open the driver: {err:?}")))?;
     let mut c: Ptr = std::ptr::null_mut();
-    // SAFETY: a valid out-pointer; the library reference is released once.
+    // SAFETY: a valid out-pointer; the cached driver outlives this call.
     unsafe {
         let rc = (d.current)(&mut c);
-        FreeLibrary(d.lib);
         if rc == 0 { Ok(c.is_null()) } else { Err(HpError::Device(format!("cuCtxGetCurrent failed with {rc}"))) }
     }
 }
@@ -1821,6 +1873,28 @@ const HI: f32 = 24000.0;
 const FPS: f32 = 180.0;
 
 /// The validated transform settings.
+/// For a progressive analysis of a track whose length is only known to lie
+/// in `lo..=hi` frames: the rows of real audio a window needs on each side of
+/// the rows it keeps, and how many groups would be planned differently at the
+/// two ends. Each group's cost is affine in the frame count, so when both ends
+/// choose the same plan every length between does too (Codex, 78d8b91).
+pub fn plan_shape(sr: u32, n_bars: usize, min_freq: f32, max_freq: f32, cfg: &AsltConfig, fps: f32, lo: usize, hi: usize)
+                  -> Result<(usize, usize), String> {
+    let geom = Geom { n_bars, lo: min_freq, hi: max_freq, fps };
+    let hop = hop_for_fps(sr, fps);
+    let plans = plans(sr, &geom, cfg);
+    let pool = super::super::gpu_calib::pool().ok_or("no analysis worker pool")?;
+    let memo = plan_memo(sr, &geom, cfg, plans.len().div_ceil(GROUP));
+    let (p0, _, a, _) = plan_track(&plans, sr, cfg, hop, lo, &pool, &memo, TOLERANCE)?;
+    let (_, _, b, _) = plan_track(&plans, sr, cfg, hop, hi, &pool, &memo, TOLERANCE)?;
+    Ok((p0 / hop + 1, a.iter().zip(&b).filter(|(a, b)| (a.0, a.1) != (b.0, b.1)).count()))
+}
+
+/// The longest track, in frames, HP takes at `n_bars`.
+pub fn max_frames(n_bars: usize) -> usize {
+    CELL_CAP / n_bars.max(1)
+}
+
 pub fn validated_cfg() -> AsltConfig {
     AsltConfig {
         q_ratio: 2.0,
@@ -1966,14 +2040,30 @@ fn gemm_pieces_at(group: &[Superlet], hop: usize, cols: Option<&[(usize, usize)]
     for sl in group { starts.push(starts.last().unwrap() + 2 * sl.wavelets.len()); }
     let n_cols = starts[group.len()];
     let mut h = vec![0.0f32; q * hop * n_cols];
+    let baseline = comparison_baseline();
     for (b, sl) in group.iter().enumerate() {
         for (m, w) in sl.wavelets.iter().enumerate() {
             let ci = cols.map_or(starts[b] / 2 + m, |cols| cols.iter().position(|&x| x == (b, m)).unwrap());
-            for i in 0..w.re.len() {
-                let pos = s_g - w.half + i;
-                let (piece, u) = (pos / hop, pos % hop);
-                h[piece * hop * n_cols + (2 * ci) * hop + u] = w.re[i];
-                h[piece * hop * n_cols + (2 * ci + 1) * hop + u] = w.im[i];
+            if baseline {
+                for i in 0..w.re.len() {
+                    let pos = s_g - w.half + i;
+                    let (piece, u) = (pos / hop, pos % hop);
+                    h[piece * hop * n_cols + (2 * ci) * hop + u] = w.re[i];
+                    h[piece * hop * n_cols + (2 * ci + 1) * hop + u] = w.im[i];
+                }
+                continue;
+            }
+            let pos = s_g - w.half;
+            let (mut piece, mut u) = (pos / hop, pos % hop);
+            let mut i = 0;
+            while i < w.re.len() {
+                let count = (hop - u).min(w.re.len() - i);
+                let out = piece * hop * n_cols + 2 * ci * hop + u;
+                h[out..out + count].copy_from_slice(&w.re[i..i + count]);
+                h[out + hop..out + hop + count].copy_from_slice(&w.im[i..i + count]);
+                i += count;
+                u = 0;
+                piece += 1;
             }
         }
     }
@@ -2110,8 +2200,14 @@ fn plan_track(plans: &[Plan], sr: u32, cfg: &AsltConfig, hop: usize, frames: usi
     // 10). First the global maximum support, which sets the padding, the rows
     // and the hop origin.
     let build = |gp: &[Plan]| -> Vec<Superlet> { gp.iter().map(|p| Superlet::new(p.freq, p.q, cfg, sr as f32)).collect() };
-    let hmax_all = *memo.hmax_all.get_or_init(|| pool.install(|| plans.par_chunks(GROUP)
-        .map(|gp| build(gp).iter().flat_map(|sl| sl.wavelets.iter().map(|w| w.half)).max().unwrap_or(0)).max().unwrap_or(0)));
+    let hmax_all = *memo.hmax_all.get_or_init(|| pool.install(|| {
+        if comparison_baseline() {
+            plans.par_chunks(GROUP).map(|gp| build(gp).iter()
+                .flat_map(|sl| sl.wavelets.iter().map(|w| w.half)).max().unwrap_or(0)).max().unwrap_or(0)
+        } else {
+            plans.par_iter().map(|p| Superlet::max_half_for(p.freq, p.q, cfg, sr as f32)).max().unwrap_or(0)
+        }
+    }));
     let (p0, _, rows) = padded_rows(hmax_all, hop, frames);
     let planned: Vec<Result<(GroupPlan, usize, usize), (usize, f64)>> = pool.install(|| plans.par_chunks(GROUP).enumerate().map(|(gi, gp)| {
         let built = std::cell::OnceCell::new();
@@ -2161,6 +2257,9 @@ const DGEMM_PTX: &str = include_str!("aslt_hp_dgemm.ptx");
 /// NVRTC 12.8 and options. Its FMA chain is `sgemm_v2`'s. Built in the
 /// algorithm lab of 2026-11-15 (`codex/v162-algorithm-lab`, `ranged_sgemm.cu`).
 const RANGED_PTX: &str = include_str!("aslt_hp_sgemm_ranged.ptx");
+/// Round 3's 128×72 tile, built with NVRTC 12.8, compute_75, C++17 and
+/// disabled implicit FMA contraction. It preserves each output's FMA chain.
+const TURING_SGEMM_PTX: &str = include_str!("aslt_hp_sgemm_sm75.ptx");
 /// A pinned file's text as NVRTC wrote it (a checkout may add CRs).
 fn pinned(ptx: &str) -> String { ptx.replace("\r\n", "\n") }
 /// `acc64`: `dst[i] += (f64) src[i]`, the hop pieces summed in f64 rather
@@ -3398,6 +3497,7 @@ mod tests {
         assert_eq!(sha256(pinned(SGEMM_PTX).as_bytes()), "b682d1565eb9ce3ee779e909b01069abd4d8629591535732bb12906ebad72dca");
         assert_eq!(sha256(pinned(DGEMM_PTX).as_bytes()), "147a978fd5294f2f3ad9207396c9107cf7af1eab313b966e9c4a5fc857654627");
         assert_eq!(sha256(pinned(RANGED_PTX).as_bytes()), "db07b5e9a05dd5ad35ce77d31339e7e75fe49f49e6a22e7cd94789ebf55547ab");
+        assert_eq!(sha256(pinned(TURING_SGEMM_PTX).as_bytes()), "d1e0d35579c7e5b2061f824c3358c0e21c20e89038c37ce1921cf84feb2a98e2");
         assert!(RANGED_PTX.contains(".entry sgemm_v2_ranged("), "sgemm_v2_ranged missing");
         for entry in ["acc64", "cvt32"] {
             assert!(ACC64_PTX.contains(&format!(".visible .entry {entry}(")), "{entry} missing");
@@ -3517,14 +3617,15 @@ mod tests {
     #[test]
     #[ignore = "needs the NVIDIA device"]
     fn a_module_that_will_not_load_is_a_clean_refusal() {
-        for at in 1..=4 {
+        let e = HpEngine::new(Faults::default()).expect("the NVIDIA device");
+        let modules = if e.sgemm_rows == 128 { 3 } else { 4 };
+        assert_eq!(e.seen.module_load, modules);
+        let close = e.close();
+        assert!(close.context_destroyed && close.failures.is_empty(), "{close:?}");
+        for at in 1..=modules {
             let got = HpEngine::new(Faults { module_load: Some(at), ..Faults::default() });
             assert!(matches!(&got, Err(HpError::Unavailable(why)) if why == "injected module load failure"), "module {at}: {:?}", got.err());
         }
-        let e = HpEngine::new(Faults::default()).expect("the NVIDIA device");
-        assert_eq!(e.seen.module_load, 4);
-        let close = e.close();
-        assert!(close.context_destroyed && close.failures.is_empty(), "{close:?}");
     }
 
     /// The admitted region: the validated settings and the presets with short

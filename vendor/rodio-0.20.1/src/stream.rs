@@ -1,4 +1,5 @@
 use std::io::{Read, Seek};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::{error, fmt};
 
@@ -16,12 +17,15 @@ pub struct OutputStream {
     mixer: Arc<DynamicMixerController<f32>>,
     /// None for a detached stream (Moosik patch, 1.6.3): see `OutputStream::detached`.
     _stream: Option<cpal::Stream>,
+    /// Set by the device's error callback (Moosik patch, 1.6.4).
+    dead: Arc<AtomicBool>,
 }
 
 /// More flexible handle to a `OutputStream` that provides playback.
 #[derive(Clone)]
 pub struct OutputStreamHandle {
     mixer: Weak<DynamicMixerController<f32>>,
+    dead: Arc<AtomicBool>,
 }
 
 impl OutputStream {
@@ -44,11 +48,13 @@ impl OutputStream {
         device: &cpal::Device,
         config: SupportedStreamConfig,
     ) -> Result<(Self, OutputStreamHandle), StreamError> {
-        let (mixer, _stream) = device.try_new_output_stream_config(config)?;
+        let dead = Arc::new(AtomicBool::new(false));
+        let (mixer, _stream) = device.try_new_output_stream_config(config, &dead)?;
         _stream.play().map_err(StreamError::PlayStreamError)?;
-        let out = Self { mixer, _stream: Some(_stream) };
+        let out = Self { mixer, _stream: Some(_stream), dead };
         let handle = OutputStreamHandle {
             mixer: Arc::downgrade(&out.mixer),
+            dead: Arc::clone(&out.dead),
         };
         Ok((out, handle))
     }
@@ -87,15 +93,29 @@ impl OutputStream {
         sample_rate: u32,
     ) -> (Self, OutputStreamHandle, dynamic_mixer::DynamicMixer<f32>) {
         let (mixer, source) = dynamic_mixer::mixer::<f32>(channels, sample_rate);
-        let out = Self { mixer, _stream: None };
+        let out = Self { mixer, _stream: None, dead: Arc::new(AtomicBool::new(false)) };
         let handle = OutputStreamHandle {
             mixer: Arc::downgrade(&out.mixer),
+            dead: Arc::clone(&out.dead),
         };
         (out, handle, source)
     }
 }
 
 impl OutputStreamHandle {
+    /// Whether the device stream has failed and stopped pulling the mixer
+    /// (Moosik patch, 1.6.4). Once true it stays true: the stream must be
+    /// dropped and reopened. Always false for a detached stream.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Relaxed)
+    }
+
+    /// Test seam: mark the stream dead as its error callback would.
+    #[doc(hidden)]
+    pub fn mark_dead_for_test(&self) {
+        self.dead.store(true, Ordering::Relaxed);
+    }
+
     /// The rate of the stream this handle plays into, as it was opened
     /// (Moosik patch, 1.6.3); None once the stream is gone.
     pub fn sample_rate(&self) -> Option<u32> {
@@ -204,11 +224,13 @@ pub(crate) trait CpalDeviceExt {
     fn new_output_stream_with_format(
         &self,
         format: cpal::SupportedStreamConfig,
+        dead: &Arc<AtomicBool>,
     ) -> Result<(Arc<DynamicMixerController<f32>>, cpal::Stream), cpal::BuildStreamError>;
 
     fn try_new_output_stream_config(
         &self,
         config: cpal::SupportedStreamConfig,
+        dead: &Arc<AtomicBool>,
     ) -> Result<(Arc<DynamicMixerController<f32>>, cpal::Stream), StreamError>;
 }
 
@@ -216,11 +238,20 @@ impl CpalDeviceExt for cpal::Device {
     fn new_output_stream_with_format(
         &self,
         format: cpal::SupportedStreamConfig,
+        dead: &Arc<AtomicBool>,
     ) -> Result<(Arc<DynamicMixerController<f32>>, cpal::Stream), cpal::BuildStreamError> {
         let (mixer_tx, mut mixer_rx) =
             dynamic_mixer::mixer::<f32>(format.channels(), format.sample_rate().0);
 
-        let error_callback = |err| {
+        // Moosik patch, 1.6.4: record that the stream died. On WASAPI every
+        // error ends the render thread, so nothing pulls the mixer after it;
+        // elsewhere only a lost device is taken as fatal. A store, no more —
+        // this runs on the audio thread.
+        let dead = Arc::clone(dead);
+        let error_callback = move |err: cpal::StreamError| {
+            if cfg!(windows) || matches!(err, cpal::StreamError::DeviceNotAvailable) {
+                dead.store(true, Ordering::Relaxed);
+            }
             #[cfg(feature = "tracing")]
             tracing::error!("an error occurred on output stream: {err}");
             #[cfg(not(feature = "tracing"))]
@@ -342,11 +373,12 @@ impl CpalDeviceExt for cpal::Device {
     fn try_new_output_stream_config(
         &self,
         config: SupportedStreamConfig,
+        dead: &Arc<AtomicBool>,
     ) -> Result<(Arc<DynamicMixerController<f32>>, cpal::Stream), StreamError> {
-        self.new_output_stream_with_format(config).or_else(|err| {
+        self.new_output_stream_with_format(config, dead).or_else(|err| {
             // look through all supported formats to see if another works
             supported_output_formats(self)?
-                .find_map(|format| self.new_output_stream_with_format(format).ok())
+                .find_map(|format| self.new_output_stream_with_format(format, dead).ok())
                 // return original error if nothing works
                 .ok_or(StreamError::BuildStreamError(err))
         })

@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// The video kept beside `audio`, if there is one: YouTube's
 /// `<song>.video.webm` (in, or still arriving), or one of the user's own
@@ -76,6 +76,12 @@ pub struct Frame {
 struct Shared {
     /// Where the song is, in milliseconds.
     want: AtomicU64,
+    /// Next frame timestamp (ms) the decode thread needs to wake for (`u64::MAX` at EOF).
+    next_due_ms: AtomicU64,
+    /// Timestamp (ms) of the last decoded frame (`u64::MAX` if none yet), for backward seeks.
+    last_shown_ms: AtomicU64,
+    /// Condition variable notified when `want` crosses `next_due_ms`, seeks back, or `stop` is set.
+    wake: (Mutex<u64>, Condvar),
     /// The largest picture worth handing over (the screen's size): a
     /// bigger video is scaled down on the graphics card.
     max: [u32; 2],
@@ -89,12 +95,79 @@ struct Shared {
     /// The newest picture not yet taken by the UI.
     frame: Mutex<Option<Frame>>,
     failed: Mutex<Option<String>>,
+    /// Picture buffers the UI is done with, for the next pictures (at
+    /// most `POOL` kept; the lock is held only for one push or pop).
+    pool: Mutex<Vec<Vec<egui::Color32>>>,
+}
+
+/// Buffers kept for reuse: one being filled, one waiting for the UI.
+const POOL: usize = 2;
+
+impl Shared {
+    /// A buffer to fill, reused where one is free.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn buffer(&self) -> Vec<egui::Color32> {
+        self.pool.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default()
+    }
+
+    /// Keep `pixels` for a later picture, unless enough are kept.
+    fn recycle(&self, pixels: Vec<egui::Color32>) {
+        if let Ok(mut pool) = self.pool.try_lock()
+            && pool.len() < POOL
+        {
+            pool.push(pixels);
+        }
+    }
+
+    fn notify(&self) {
+        let (mu, cv) = &self.wake;
+        let mut seq = mu.lock().unwrap_or_else(|p| p.into_inner());
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+}
+
+/// Whether `want_ms` should wake the parked decode thread given the next queued
+/// picture timestamp (`next_due_ms`, or `u64::MAX` at EOF) and the last shown
+/// picture timestamp (`last_shown_ms`, or `u64::MAX` if none shown yet).
+fn should_wake_for(want_ms: u64, next_due_ms: u64, last_shown_ms: u64) -> bool {
+    want_ms >= next_due_ms
+        || (last_shown_ms != u64::MAX && want_ms.saturating_add(250) < last_shown_ms)
+}
+
+/// What the song's position is held against to see that it went back: the
+/// picture shown last or, after a seek and before one is shown, where it
+/// sought. Without that, a seek back while a seek ahead was still reading
+/// parked on the far picture and froze the video until playback got there
+/// (audit r7 #2). Not the next picture's own time: a video whose first
+/// picture is at 300 ms would seek again and again at 0.
+fn back_ref(shown: Option<u64>, ahead: bool, sought: u64) -> Option<u64> {
+    shown.or(ahead.then_some(sought))
+}
+
+/// Decode threads still running (one per open video, until it has let go).
+static DECODING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Wait up to `limit` for every decode thread to finish; whether they did.
+#[cfg(test)]
+pub(crate) fn wait_idle_for_test(limit: std::time::Duration) -> bool {
+    let t = std::time::Instant::now();
+    while DECODING.load(Ordering::SeqCst) > 0 {
+        if t.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
 }
 
 /// A video being played along with the song. Dropping it stops the thread.
 pub struct Video {
     pub path: PathBuf,
     shared: Arc<Shared>,
+    /// The picture last handed to the texture: once the renderer has
+    /// uploaded it and let go, its buffer goes back to the decoder.
+    held: Option<Arc<egui::ColorImage>>,
 }
 
 impl Video {
@@ -108,6 +181,9 @@ impl Video {
     pub fn open_with(path: PathBuf, software: bool, max: [u32; 2]) -> Video {
         let shared = Arc::new(Shared {
             want: AtomicU64::new(0),
+            next_due_ms: AtomicU64::new(0),
+            last_shown_ms: AtomicU64::new(u64::MAX),
+            wake: (Mutex::new(0), Condvar::new()),
             max,
             software: AtomicBool::new(software),
             gpu: AtomicBool::new(false),
@@ -115,10 +191,12 @@ impl Video {
             stop: AtomicBool::new(false),
             frame: Mutex::new(None),
             failed: Mutex::new(None),
+            pool: Mutex::new(Vec::new()),
         });
         let s = shared.clone();
         let p = path.clone();
-        let _ = std::thread::Builder::new().name("video".into()).spawn(move || {
+        DECODING.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new().name("video".into()).spawn(move || {
             let mut r = decode(&p, &s);
             // A graphics card that gives up part way: the processor carries
             // on from where the song is.
@@ -130,18 +208,60 @@ impl Video {
             if let Err(e) = r {
                 *s.failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
             }
+            DECODING.fetch_sub(1, Ordering::SeqCst);
         });
-        Video { path, shared }
+        if spawned.is_err() {
+            DECODING.fetch_sub(1, Ordering::SeqCst);
+        }
+        Video { path, shared, held: None }
     }
 
     /// The song is at `pos`.
     pub fn follow(&self, pos: std::time::Duration) {
-        self.shared.want.store(pos.as_millis() as u64, Ordering::Relaxed);
+        let ms = pos.as_millis() as u64;
+        // SeqCst forms a Dekker barrier with `decode`'s `next_due_ms`/`last_shown_ms`
+        // stores before `cv.wait`, preventing lost wakeups without taking the mutex
+        // on the ~150/180 frames per second when no new video picture is due.
+        let prev = self.shared.want.swap(ms, Ordering::SeqCst);
+        if ms != prev
+            && should_wake_for(
+                ms,
+                self.shared.next_due_ms.load(Ordering::SeqCst),
+                self.shared.last_shown_ms.load(Ordering::SeqCst),
+            )
+        {
+            self.shared.notify();
+        }
     }
 
     /// The newest picture since the last call.
     pub fn take(&self) -> Option<Frame> {
         self.shared.frame.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    /// `image` shared with the texture it is set on; the previous one's
+    /// buffer goes back to the decoder if the renderer is done with it
+    /// (otherwise it is simply freed when the renderer drops it).
+    pub fn hand_over(&mut self, image: egui::ColorImage) -> Arc<egui::ColorImage> {
+        if let Some(Ok(old)) = self.held.take().map(Arc::try_unwrap) {
+            self.shared.recycle(old.pixels);
+        }
+        let image = Arc::new(image);
+        self.held = Some(image.clone());
+        image
+    }
+
+    /// Release idle CPU-side frame buffers (`held` + recycle `pool`) while the
+    /// video is paused or hidden. The GPU texture keeps showing the paused frame
+    /// pixel-for-pixel; on resume, the decode thread allocates fresh buffers on
+    /// the next picture.
+    pub fn trim_idle_buffers(&mut self) {
+        self.held = None;
+        if let Ok(mut pool) = self.shared.pool.try_lock()
+            && !pool.is_empty()
+        {
+            *pool = Vec::new();
+        }
     }
 
     /// The video's own picture size, once it is open.
@@ -156,6 +276,18 @@ impl Video {
         self.shared.gpu.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn memory_bytes_for_test(&self) -> (usize, usize) {
+        let held = self.held.as_ref().map_or(0, |im| im.pixels.capacity() * std::mem::size_of::<egui::Color32>());
+        let pool: usize = self.shared.pool.lock().map_or(0, |p| {
+            p.iter().map(|v| v.capacity() * std::mem::size_of::<egui::Color32>()).sum()
+        });
+        let queued = self.shared.frame.lock().map_or(0, |f| {
+            f.as_ref().map_or(0, |fr| fr.image.pixels.capacity() * std::mem::size_of::<egui::Color32>())
+        });
+        (held + queued, pool)
+    }
+
     /// Why the video cannot be shown, if it cannot.
     pub fn failed(&self) -> Option<String> {
         self.shared.failed.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -164,7 +296,8 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.notify();
     }
 }
 
@@ -229,14 +362,6 @@ fn content_box(y: &[u8], w: usize, h: usize, stride: usize) -> Option<[f32; 4]> 
     Some([x0 as f32 / w as f32, y0 as f32 / h as f32, x1 as f32 / w as f32, y1 as f32 / h as f32])
 }
 
-/// How long the decode thread naps with nothing to do, after `idle` passes
-/// in a row with the wanted position unchanged: 5 ms while it moves, 15 ms
-/// once it has stood still about 200 ms (a hidden video, a paused song).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn idle_sleep_ms(idle: u32) -> u64 {
-    if idle > 40 { 15 } else { 5 }
-}
-
 #[cfg(not(windows))]
 fn decode(_: &Path, _: &Arc<Shared>) -> Result<(), String> {
     Err("videos play on Windows only".into())
@@ -289,19 +414,44 @@ fn media_foundation() -> bool {
 /// song's position; seek when the song jumps.
 #[cfg(windows)]
 fn decode(path: &Path, s: &Arc<Shared>) -> Result<(), String> {
-    use windows::core::{HSTRING, PROPVARIANT};
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     let e = |e: windows::core::Error| e.message().to_string();
-    const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     if !media_foundation() {
         return Err("Windows Media Foundation is missing (on Windows N, install the Media Feature Pack)".into());
     }
-    // SAFETY: COM and Media Foundation calls on this thread's own objects,
-    // with the buffer read only while it is locked.
+    // Every Media Foundation object (reader, decoder, the card's device and
+    // its pictures) is let go inside `play`, before MFShutdown: one still
+    // alive at shutdown is never freed, ~120 MB and 14 threads a video.
+    // SAFETY: COM and Media Foundation start and stop on this thread, balanced.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(e)?;
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+            Ok(()) => {
+                let r = play(path, s);
+                let _ = MFShutdown();
+                r
+            }
+            Err(err) => Err(e(err)),
+        };
+        if com {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+        r
+    }
+}
+
+/// `decode`'s work, between MFStartup and MFShutdown: everything it makes
+/// is dropped on return.
+#[cfg(windows)]
+unsafe fn play(path: &Path, s: &Arc<Shared>) -> Result<(), String> {
+    use windows::core::{HSTRING, PROPVARIANT};
+    use windows::Win32::Media::MediaFoundation::*;
+    let e = |e: windows::core::Error| e.message().to_string();
+    const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    // SAFETY: Media Foundation calls on this thread's own objects, with the
+    // buffer read only while it is locked.
+    unsafe {
         // The graphics card decodes where it can; else the processor does.
         let open = |gpu: Option<&IMFDXGIDeviceManager>| -> windows::core::Result<IMFSourceReader> {
             let mut attrs = None;
@@ -364,13 +514,9 @@ fn decode(path: &Path, s: &Arc<Shared>) -> Result<(), String> {
         // A seek lands on the keyframe before its target, which may be
         // seconds early; decode forward from there rather than seek again.
         let mut sought = 0u64;
-        // Passes in a row with the wanted position unchanged.
-        let (mut idle, mut last_want) = (0u32, None);
-        while !s.stop.load(Ordering::Relaxed) {
-            let want = s.want.load(Ordering::Relaxed);
-            idle = if last_want == Some(want) { idle.saturating_add(1) } else { 0 };
-            last_want = Some(want);
-            let behind = shown.is_some_and(|t| want + 250 < t);
+        while !s.stop.load(Ordering::SeqCst) {
+            let want = s.want.load(Ordering::SeqCst);
+            let behind = back_ref(shown, ahead.is_some(), sought).is_some_and(|t| want + 250 < t);
             let far = ahead.as_ref().is_some_and(|(t, _)| want > t + 3000) && want > sought + 3000;
             if behind || far {
                 reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &PROPVARIANT::from(want as i64 * 10_000)).map_err(e)?;
@@ -409,7 +555,8 @@ fn decode(path: &Path, s: &Arc<Shared>) -> Result<(), String> {
                     buf.Lock(&mut p, None, Some(&mut len)).map_err(e)?;
                     let bytes = std::slice::from_raw_parts(p, len as usize);
                     let rgb = s.gpu.load(Ordering::Relaxed);
-                    let pixels = if rgb { bgrx_pixels(bytes, w, h) } else { nv12_pixels(bytes, w, h, stride) };
+                    let mut pixels = s.buffer();
+                    if rgb { bgrx_into(&mut pixels, bytes, w, h) } else { nv12_into(&mut pixels, bytes, w, h, stride) }
                     if content.is_none() {
                         content = if rgb {
                             // Green stands in for brightness well enough to find black bars.
@@ -420,13 +567,35 @@ fn decode(path: &Path, s: &Arc<Shared>) -> Result<(), String> {
                         };
                     }
                     let _ = buf.Unlock();
-                    *s.frame.lock().unwrap_or_else(|p| p.into_inner()) = Some(Frame { image: egui::ColorImage { size: [w, h], pixels }, content: content.unwrap_or([0.0, 0.0, 1.0, 1.0]), at_ms: t });
+                    let old = s.frame.lock().unwrap_or_else(|p| p.into_inner()).replace(Frame { image: egui::ColorImage { size: [w, h], pixels }, content: content.unwrap_or([0.0, 0.0, 1.0, 1.0]), at_ms: t });
+                    // A picture the UI never took: its buffer serves again.
+                    if let Some(old) = old {
+                        s.recycle(old.image.pixels);
+                    }
                     shown = Some(t);
                 }
-                _ => std::thread::sleep(std::time::Duration::from_millis(idle_sleep_ms(idle))),
+                _ => {
+                    // Park on the condvar until the song reaches the next picture's
+                    // timestamp, jumps backward, or stops (0 wakeups/s while idle/paused/covered).
+                    let due = ahead.as_ref().map_or(u64::MAX, |(t, _)| *t);
+                    let shown_ms = back_ref(shown, ahead.is_some(), sought).unwrap_or(u64::MAX);
+                    let (mu, cv) = &s.wake;
+                    let mut seq = mu.lock().unwrap_or_else(|p| p.into_inner());
+                    s.next_due_ms.store(due, Ordering::SeqCst);
+                    s.last_shown_ms.store(shown_ms, Ordering::SeqCst);
+                    loop {
+                        if s.stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let cur_want = s.want.load(Ordering::SeqCst);
+                        if should_wake_for(cur_want, due, shown_ms) {
+                            break;
+                        }
+                        seq = cv.wait(seq).unwrap_or_else(|p| p.into_inner());
+                    }
+                }
             }
         }
-        let _ = MFShutdown();
     }
     Ok(())
 }
@@ -564,36 +733,56 @@ impl windows::Win32::System::Com::IStream_Impl for Arriving_Impl {
 }
 
 /// Windows' top-down BGRX rows (each `len / h` bytes) as opaque pixels.
+#[cfg(test)]
 fn bgrx_pixels(bgrx: &[u8], w: usize, h: usize) -> Vec<egui::Color32> {
+    let mut out = Vec::new();
+    bgrx_into(&mut out, bgrx, w, h);
+    out
+}
+
+/// `bgrx_pixels` into `out` (cleared first; its memory reused).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn bgrx_into(out: &mut Vec<egui::Color32>, bgrx: &[u8], w: usize, h: usize) {
     let stride = (bgrx.len() / h.max(1)).max(w * 4);
-    let mut out = Vec::with_capacity(w * h);
+    out.clear();
+    out.reserve(w * h);
     for y in 0..h {
         let Some(src) = bgrx.get(y * stride..y * stride + w * 4) else { break };
         out.extend(src.chunks_exact(4).map(|b| egui::Color32::from_rgb(b[2], b[1], b[0])));
     }
     out.resize(w * h, egui::Color32::BLACK);
-    out
 }
 
 /// NV12 (a Y plane, then interleaved U and V at half size; rows `stride`
 /// bytes, the planes possibly taller than the picture) to RGBA, BT.709
 /// limited range as YouTube encodes.
+#[cfg(test)]
 fn nv12_pixels(buf: &[u8], w: usize, h: usize, stride: usize) -> Vec<egui::Color32> {
+    let mut out = Vec::new();
+    nv12_into(&mut out, buf, w, h, stride);
+    out
+}
+
+/// `nv12_pixels` into `out` (cleared first; its memory reused): rows in
+/// order, the ones the buffer lacks black.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn nv12_into(out: &mut Vec<egui::Color32>, buf: &[u8], w: usize, h: usize, stride: usize) {
     let stride = stride.max(w);
     // The Y plane's height, from the buffer: two thirds of its rows.
     let y_rows = (buf.len() / stride * 2 / 3).max(h);
     let uv = y_rows * stride;
-    let mut out = vec![egui::Color32::BLACK; w * h];
-    for (y, row) in out.chunks_exact_mut(w).enumerate() {
+    out.clear();
+    out.reserve(w * h);
+    for y in 0..h {
         let (Some(ys), Some(uvs)) = (buf.get(y * stride..y * stride + w), buf.get(uv + y / 2 * stride..uv + y / 2 * stride + (w + 1) / 2 * 2)) else { break };
-        for (x, o) in row.iter_mut().enumerate() {
+        out.extend((0..w).map(|x| {
             let c = 298 * (ys[x] as i32 - 16);
             let (d, e) = (uvs[x / 2 * 2] as i32 - 128, uvs[x / 2 * 2 + 1] as i32 - 128);
             let px = |v: i32| ((v + 128) >> 8).clamp(0, 255) as u8;
-            *o = egui::Color32::from_rgb(px(c + 459 * e), px(c - 55 * d - 136 * e), px(c + 541 * d));
-        }
+            egui::Color32::from_rgb(px(c + 459 * e), px(c - 55 * d - 136 * e), px(c + 541 * d))
+        }));
     }
-    out
+    out.resize(w * h, egui::Color32::BLACK);
 }
 
 #[cfg(test)]
@@ -601,11 +790,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_decode_thread_naps_longer_once_the_position_stands_still() {
-        assert_eq!(idle_sleep_ms(0), 5);
-        assert_eq!(idle_sleep_ms(40), 5);
-        assert_eq!(idle_sleep_ms(41), 15);
-        assert_eq!(idle_sleep_ms(u32::MAX), 15);
+    fn the_decode_thread_only_wakes_when_a_frame_is_due_or_seeked_back() {
+        // Not due yet and no backward seek -> stay parked (0 wakeups while paused/between frames).
+        assert!(!should_wake_for(1000, 1033, 1000));
+        assert!(!should_wake_for(1032, 1033, 1000));
+        // Frame due -> wake.
+        assert!(should_wake_for(1033, 1033, 1000));
+        assert!(should_wake_for(1200, 1033, 1000));
+        // EOF (next_due = MAX) -> stay parked on forward/same pos, wake on backward seek (>250 ms).
+        assert!(!should_wake_for(50_000, u64::MAX, 49_900));
+        assert!(!should_wake_for(49_650, u64::MAX, 49_900));
+        assert!(should_wake_for(49_649, u64::MAX, 49_900));
+        // Before any frame shown (last_shown = MAX) -> no spurious backward-seek wake.
+        assert!(!should_wake_for(0, 33, u64::MAX));
     }
 
     #[test]
@@ -791,5 +988,20 @@ mod tests {
                 if v.on_gpu() { "graphics card" } else { "processor" }, size[0], size[1], used, used * 10.0);
             assert!(pictures > 100 && v.failed().is_none(), "{:?}", v.failed());
         }
+    }
+
+    /// Audit r7 #2: seek ahead into what has not arrived, then back before
+    /// the far keyframe is read: the thread must not park on that keyframe.
+    #[test]
+    fn a_seek_back_during_a_seek_ahead_is_not_parked_on_the_far_picture() {
+        // Sought 120 s, keyframe 118 s read, nothing shown yet; the song is back at 30 s.
+        let r = back_ref(None, true, 120_000);
+        assert!(r.is_some_and(|t| 30_000 + 250 < t), "seeks back");
+        assert!(should_wake_for(30_000, 118_000, r.unwrap_or(u64::MAX)), "a parked thread wakes for it");
+        // The opening: sought 0, the first picture at 300 ms, the song at 0: no seek loop.
+        assert!(!back_ref(None, true, 0).is_some_and(|t| 250 < t));
+        // A picture shown is still the reference.
+        assert_eq!(back_ref(Some(5_000), true, 120_000), Some(5_000));
+        assert_eq!(back_ref(None, false, 120_000), None);
     }
 }

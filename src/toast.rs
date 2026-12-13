@@ -3,7 +3,8 @@
 //! The queue, the timers and the layout are plain data driven by a clock the
 //! caller passes in (seconds, as `egui::InputState::time`), so tests run
 //! without a window. `Toasts::show` paints the cards and handles hover
-//! (pauses), click (dismiss with a squish) and swipe right (dismiss).
+//! (pauses), click (dismiss with a squish) and swipe right (dismiss). A card
+//! may carry one action button (Undo); `show` reports its click.
 //!
 //! Motion follows the Modern shell: `anim_scale` is the duration scale, and 0
 //! means animations are off (cards appear and vanish at their final place);
@@ -40,6 +41,13 @@ const PULSE: f32 = 0.25;
 const SPARKLE: f32 = 0.70;
 /// How far a card rises as it comes in, in points.
 const RISE: f32 = 12.0;
+/// Springy toasts (`Toasts::springy`): a longer, bouncier way in from
+/// further down, a sink on the way out, and a smooth lifetime line.
+const SPRING_ENTER: f32 = 0.62;
+const SPRING_RISE: f32 = 30.0;
+const SPRING_SINK: f32 = 22.0;
+/// How often the lifetime line moves on while nothing else does.
+const LINE_TICK: f32 = 0.05;
 /// A drag past this many points to the right dismisses on release.
 const SWIPE_DISMISS: f32 = 80.0;
 /// A card under the pointer holds the timers only this long after the
@@ -58,6 +66,15 @@ fn ease_out_back(t: f32) -> f32 {
     let c1 = 1.20;
     let c3 = c1 + 1.0;
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+}
+
+/// A damped spring from 0 to 1: about 13 % past the end at a third of the
+/// way, settled by the end.
+fn spring(t: f32) -> f32 {
+    if t >= 1.0 {
+        return 1.0;
+    }
+    1.0 - (-6.0 * t).exp() * (3.0 * std::f32::consts::PI * t).cos()
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -114,12 +131,14 @@ pub struct Toast {
     pub kind: ToastKind,
     /// Seconds of visible (unhovered) time before it leaves.
     pub ttl: f32,
+    /// The label of a button on the right of the card ("Undo"), if any.
+    pub action: Option<String>,
 }
 
 impl Toast {
     /// A toast with the kind's own icon and time on screen.
     pub fn new(kind: ToastKind, text: impl Into<String>) -> Self {
-        Toast { text: text.into(), icon: kind.icon().to_owned(), kind, ttl: kind.ttl() }
+        Toast { text: text.into(), icon: kind.icon().to_owned(), kind, ttl: kind.ttl(), action: None }
     }
     pub fn info(text: impl Into<String>) -> Self {
         Self::new(ToastKind::Info, text)
@@ -142,6 +161,11 @@ impl Toast {
         self.ttl = secs.max(0.1);
         self
     }
+    /// A button on the card; `Toasts::show` returns the card's id when it is clicked.
+    pub fn with_action(mut self, label: impl Into<String>) -> Self {
+        self.action = Some(label.into());
+        self
+    }
 }
 
 /// Colours for the cards. Text is always `ink` on `bg`; the kind colours only
@@ -154,6 +178,12 @@ pub struct ToastStyle {
     pub ok: Color32,
     pub warn: Color32,
     pub err: Color32,
+    /// The font for a card's message at a size. The app passes its
+    /// `name_font`, so a Chinese song name in "Deleted …" is drawn in Chinese
+    /// forms; the default is plain proportional.
+    pub font: fn(&str, f32) -> FontId,
+    /// Draw the kind badge as crisp geometric strokes instead of Unicode glyphs.
+    pub vector_icons: bool,
 }
 
 impl ToastStyle {
@@ -168,6 +198,8 @@ impl ToastStyle {
                 ok: Color32::from_rgb(0x7f, 0xd7, 0x9c),
                 warn: Color32::from_rgb(0xf0, 0xb8, 0x5a),
                 err: Color32::from_rgb(0xff, 0x7a, 0x7a),
+                font: plain_font,
+                vector_icons: false,
             }
         } else {
             ToastStyle {
@@ -177,6 +209,8 @@ impl ToastStyle {
                 ok: Color32::from_rgb(0x1d, 0x6b, 0x45),
                 warn: Color32::from_rgb(0x8a, 0x5a, 0x00),
                 err: Color32::from_rgb(0xb3, 0x26, 0x1e),
+                font: plain_font,
+                vector_icons: false,
             }
         }
     }
@@ -197,6 +231,10 @@ impl ToastStyle {
         let on_white = over(self.bg, Color32::WHITE);
         contrast(self.ink, on_black).min(contrast(self.ink, on_white))
     }
+}
+
+fn plain_font(_: &str, size: f32) -> FontId {
+    FontId::proportional(size)
 }
 
 /// Premultiplied in gamma space, as the shell does it.
@@ -306,6 +344,8 @@ pub struct Toasts {
     moved_at: f64,
     scale: f32,
     intensity: f32,
+    /// Spring in and out, with a smooth lifetime line (Settings → Visuals).
+    pub springy: bool,
 }
 
 impl Default for Toasts {
@@ -316,7 +356,7 @@ impl Default for Toasts {
 
 impl Toasts {
     pub fn new() -> Self {
-        Toasts { live: Vec::new(), next_id: 1, last_tick: None, moved_at: f64::NEG_INFINITY, scale: 1.0, intensity: 1.0 }
+        Toasts { live: Vec::new(), next_id: 1, last_tick: None, moved_at: f64::NEG_INFINITY, scale: 1.0, intensity: 1.0, springy: false }
     }
 
     /// Duration scale (0 = animations off) and effects intensity (0 = no
@@ -346,6 +386,11 @@ impl Toasts {
 
     pub fn is_empty(&self) -> bool {
         self.live.is_empty()
+    }
+
+    /// Whether card `id` is still up and not on its way out.
+    pub fn alive(&self, id: u64) -> bool {
+        self.live.iter().any(|l| l.id == id && l.leave.is_none())
     }
 
     /// The repeat count of a card (1 = shown once), if it is still up.
@@ -386,7 +431,7 @@ impl Toasts {
             spring: None,
             pulse_at: None,
             leave: None,
-            enter_secs: self.secs(ENTER),
+            enter_secs: self.secs(if self.springy { SPRING_ENTER } else { ENTER }),
             sparkle_secs: if self.intensity > 0.0 { self.secs(SPARKLE) } else { 0.0 },
         });
         while self.visible() > MAX_VISIBLE {
@@ -505,11 +550,11 @@ impl Toasts {
             .iter()
             .map(|l| {
                 let t = progress(now, l.born, l.enter_secs);
-                let e = ease_out_back(t);
+                let e = if self.springy { spring(t) } else { ease_out_back(t) };
                 // Exactly 1 once settled (0.9 + 0.1 is not, in f32).
                 let mut s = 1.0 - 0.1 * (1.0 - e);
                 let mut scale = Vec2::splat(1.0);
-                let mut rise = RISE * (1.0 - e);
+                let mut rise = if self.springy { SPRING_RISE } else { RISE } * (1.0 - e);
                 let mut alpha = (t * 2.5).min(1.0);
                 let mut x = l.drag_x;
                 if let Some((from, start)) = l.spring {
@@ -526,6 +571,11 @@ impl Toasts {
                     let k = progress(now, start, secs);
                     alpha *= 1.0 - k;
                     match how {
+                        Leave::Fade if self.springy => {
+                            // Gathers speed as it sinks away.
+                            rise += SPRING_SINK * k * k;
+                            s *= 1.0 - 0.08 * k;
+                        }
                         Leave::Fade => {
                             rise += 6.0 * k;
                             s *= 1.0 - 0.04 * k;
@@ -582,6 +632,10 @@ impl Toasts {
             // Wake when the hold of a resting pointer runs out.
             return Some((HOVER_HOLD - (now - self.moved_at)).max(0.0) as f32);
         }
+        // The lifetime line glides (only while its time runs, with motion on).
+        if self.springy && self.scale > 0.0 && self.live.iter().any(|l| l.leave.is_none()) {
+            return Some(LINE_TICK);
+        }
         self.live
             .iter()
             .filter(|l| l.leave.is_none())
@@ -590,8 +644,9 @@ impl Toasts {
     }
 
     /// Paint the cards and handle the pointer. Call once per frame, after the
-    /// panels, with the area cards may use (above the player bar).
-    pub fn show(&mut self, ctx: &egui::Context, anchor: Rect, style: &ToastStyle, anim_scale: f32, intensity: f32) {
+    /// panels, with the area cards may use (above the player bar). Returns
+    /// the id of a card whose action button was clicked this frame.
+    pub fn show(&mut self, ctx: &egui::Context, anchor: Rect, style: &ToastStyle, anim_scale: f32, intensity: f32) -> Option<u64> {
         self.set_motion(anim_scale, intensity);
         let (now, moved) = ctx.input(|i| (i.time, i.pointer.delta() != Vec2::ZERO));
         if moved {
@@ -599,27 +654,93 @@ impl Toasts {
         }
         self.tick(now);
         if self.live.is_empty() {
-            return;
+            return None;
         }
+        let mut acted = None;
         for l in &mut self.live {
             l.hovered = false;
         }
         // Never wider than the space given (a small window), less the margins.
         let max_w = MAX_W.min(anchor.width() - 2.0 * MARGIN).max(120.0);
-        let mut dismissals = Vec::new();
-        for p in self.layout(anchor, now) {
-            let Some(idx) = self.live.iter().position(|l| l.id == p.id) else { continue };
-            let card = self.live[idx].clone();
-            let accent = style.kind(card.toast.kind);
-            let job = text_job(&card.toast.text, style.ink.gamma_multiply(p.alpha), 13.0, max_w - 110.0);
-            let galley = ctx.fonts(|f| f.layout_job(job));
+        let placed = self.layout(anchor, now);
+        // Pre-layout galleys so 2-line Warning/Error cards compute exact height
+        // and stack upward cleanly without overlapping neighbors above them.
+        struct Prepared {
+            idx: usize,
+            action: Option<std::sync::Arc<egui::Galley>>,
+            auto_copy: bool,
+            action_w: f32,
+            galley: std::sync::Arc<egui::Galley>,
+            badge: Option<std::sync::Arc<egui::Galley>>,
+            w: f32,
+            h: f32,
+        }
+        let mut prepped: Vec<Option<Prepared>> = Vec::with_capacity(placed.len());
+        let mut extra_by_slot: Vec<(f32, f32)> = Vec::with_capacity(placed.len());
+        for p in &placed {
+            let Some(idx) = self.live.iter().position(|l| l.id == p.id) else {
+                prepped.push(None);
+                continue;
+            };
+            let card = &self.live[idx];
+            let max_rows = if matches!(card.toast.kind, ToastKind::Warning | ToastKind::Error) { 2 } else { 1 };
+            let custom_action = card.toast.action.as_ref().map(|a| {
+                let j = text_job(a, Color32::PLACEHOLDER, (style.font)(a, 12.5), 100.0);
+                ctx.fonts(|f| f.layout_job(j))
+            });
+            let mut action = custom_action;
+            let mut auto_copy = false;
+            let mut action_w = action.as_ref().map_or(0.0, |a| a.size().x + 20.0 + 10.0);
             let badge = (card.count > 1).then(|| {
-                let j = text_job(&format!("×{}", card.count), style.ink.gamma_multiply(p.alpha), 11.0, 60.0);
+                let j = text_job(&format!("×{}", card.count), Color32::PLACEHOLDER, FontId::proportional(11.0), 60.0);
                 ctx.fonts(|f| f.layout_job(j))
             });
             let badge_w = badge.as_ref().map_or(0.0, |b| b.size().x + 14.0);
-            let w = (14.0 + 22.0 + 10.0 + galley.size().x + badge_w + 16.0).min(max_w);
-            let rect = Rect::from_center_size(p.center, Vec2::new(w, ROW_H) * p.scale);
+            let mut galley = {
+                let text_max = (max_w - 62.0 - badge_w - action_w).max(60.0);
+                let job = text_job_rows(&card.toast.text, Color32::PLACEHOLDER, (style.font)(&card.toast.text, 13.0), text_max, max_rows);
+                ctx.fonts(|f| f.layout_job(job))
+            };
+            // Long errors without a custom action get a Copy button so full details are one click away.
+            if card.toast.kind == ToastKind::Error && action.is_none() && (galley.elided || galley.rows.len() >= 2) {
+                let copy_g = ctx.fonts(|f| f.layout_job(text_job("Copy", Color32::PLACEHOLDER, (style.font)("Copy", 12.0), 80.0)));
+                action_w = copy_g.size().x + 20.0 + 10.0;
+                action = Some(copy_g);
+                auto_copy = true;
+                let text_max = (max_w - 62.0 - badge_w - action_w).max(60.0);
+                let job = text_job_rows(&card.toast.text, Color32::PLACEHOLDER, (style.font)(&card.toast.text, 13.0), text_max, max_rows);
+                galley = ctx.fonts(|f| f.layout_job(job));
+            }
+            let w = (14.0 + 22.0 + 10.0 + galley.size().x + badge_w + action_w + 16.0).min(max_w);
+            let h = ROW_H.max((galley.size().y + 18.0).ceil());
+            if !p.leaving && h > ROW_H {
+                extra_by_slot.push((p.center.y, h - ROW_H));
+            }
+            prepped.push(Some(Prepared { idx, action, auto_copy, action_w, galley, badge, w, h }));
+        }
+        let mut dismissals = Vec::new();
+        for (p, prep) in placed.into_iter().zip(prepped) {
+            let Some(prep) = prep else { continue };
+            let Prepared { idx, action, auto_copy, action_w, galley, badge, w, h } = prep;
+            // Shift upward by own half-growth plus full growth of any non-leaving cards below this one.
+            let below_extra: f32 = extra_by_slot.iter()
+                .filter(|&&(y, _)| y > p.center.y + 0.5)
+                .map(|&(_, ex)| ex)
+                .sum();
+            let center = Pos2::new(p.center.x, p.center.y - (h - ROW_H) * 0.5 - below_extra);
+            let card = &self.live[idx];
+            let accent = style.kind(card.toast.kind);
+            // Laid out colourless, so a fade leaves the galley cache alone: the
+            // colour (with the fade) comes at paint time as the fallback.
+            let ink = style.ink.gamma_multiply(p.alpha);
+            // Where the button sits, relative to the card's right edge and centre.
+            let action_rect = |r: Rect| {
+                action.as_ref().map(|a| {
+                    let size = a.size() + Vec2::new(20.0, 8.0);
+                    Rect::from_min_size(Pos2::new(r.right() - 12.0 - size.x, r.center().y - size.y / 2.0), size)
+                })
+            };
+            let rect = Rect::from_center_size(center, Vec2::new(w, h) * p.scale);
             // No focusable flag: toasts never take keyboard focus or join the Tab order.
             let sense = if p.leaving { Sense::hover() } else { Sense::CLICK | Sense::DRAG };
             let resp = egui::Area::new(Id::new(("moosik_toast", p.id)))
@@ -642,20 +763,43 @@ impl Toasts {
                     painter.rect(r, RADIUS, style.bg.gamma_multiply(a), Stroke::new(1.0, accent.gamma_multiply(0.45 * a)), StrokeKind::Inside);
                     let icon_c = Pos2::new(r.left() + 14.0 + 11.0, r.center().y);
                     painter.circle_filled(icon_c, 11.0, accent.gamma_multiply(0.18 * a));
-                    painter.text(icon_c, egui::Align2::CENTER_CENTER, &card.toast.icon, FontId::proportional(12.0), accent.gamma_multiply(a));
+                    if style.vector_icons && card.toast.icon == card.toast.kind.icon() {
+                        paint_toast_icon(painter, icon_c, card.toast.kind, accent.gamma_multiply(a));
+                    } else {
+                        painter.text(icon_c, egui::Align2::CENTER_CENTER, &card.toast.icon, FontId::proportional(12.0), accent.gamma_multiply(a));
+                    }
                     let text_x = r.left() + 14.0 + 22.0 + 10.0;
-                    painter.galley(Pos2::new(text_x, r.center().y - galley.size().y / 2.0), galley.clone(), style.ink);
+                    painter.galley(Pos2::new(text_x, r.center().y - galley.size().y / 2.0), galley.clone(), ink);
+                    if let (Some(label), Some(ar)) = (&action, action_rect(r)) {
+                        let hot = !p.leaving && resp.hover_pos().is_some_and(|h| ar.contains(h));
+                        if hot {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let fill = accent.gamma_multiply(if hot { 0.34 } else { 0.20 } * a);
+                        painter.rect(ar, 6, fill, Stroke::new(1.0, accent.gamma_multiply(0.7 * a)), StrokeKind::Inside);
+                        painter.galley(ar.min + Vec2::new(10.0, 4.0), label.clone(), ink);
+                    }
                     if let Some(b) = &badge {
                         let br = Rect::from_min_size(
-                            Pos2::new(r.right() - 16.0 - b.size().x - 10.0, r.center().y - b.size().y / 2.0 - 2.0),
+                            Pos2::new(r.right() - 16.0 - action_w - b.size().x - 10.0, r.center().y - b.size().y / 2.0 - 2.0),
                             b.size() + Vec2::new(10.0, 4.0),
                         );
-                        painter.rect(br, 8, accent.gamma_multiply(0.20 * a), Stroke::new(1.0, accent.gamma_multiply(0.6 * a)), StrokeKind::Inside);
-                        painter.galley(br.min + Vec2::new(5.0, 2.0), b.clone(), style.ink);
+                        painter.rect(br, 6, accent.gamma_multiply(0.20 * a), Stroke::new(1.0, accent.gamma_multiply(0.6 * a)), StrokeKind::Inside);
+                        painter.galley(br.min + Vec2::new(5.0, 2.0), b.clone(), ink);
                     }
                     let bar_l = r.left() + RADIUS as f32;
                     let bar_w = (r.width() - 2.0 * RADIUS as f32).max(0.0) * p.remaining;
-                    if bar_w > 0.5 {
+                    if self.springy {
+                        // A hairline along the bottom edge: a faint track and the
+                        // time left lit over it, with a bright head.
+                        let full = (r.width() - 2.0 * RADIUS as f32).max(0.0);
+                        let y = r.bottom() - 3.0;
+                        painter.hline(bar_l..=bar_l + full, y, Stroke::new(1.5, accent.gamma_multiply(0.14 * a)));
+                        if bar_w > 0.5 {
+                            painter.hline(bar_l..=bar_l + bar_w, y, Stroke::new(1.5, accent.gamma_multiply(0.75 * a)));
+                            painter.circle_filled(Pos2::new(bar_l + bar_w, y), 1.8, accent.gamma_multiply(a));
+                        }
+                    } else if bar_w > 0.5 {
                         let bar = Rect::from_min_size(Pos2::new(bar_l, r.bottom() - 5.0), Vec2::new(bar_w, 2.0));
                         painter.rect_filled(bar, 1, accent.gamma_multiply(0.55 * a));
                     }
@@ -668,12 +812,19 @@ impl Toasts {
                             }
                         }
                     }
-                    resp
+                    (resp, action_rect(r))
                 })
                 .inner;
+            let (resp, action_at) = resp;
             if p.leaving {
                 continue;
             }
+            // A cut warning or error keeps its whole reason one hover away.
+            let resp = if galley.elided && matches!(card.toast.kind, ToastKind::Warning | ToastKind::Error) {
+                resp.on_hover_text(&card.toast.text)
+            } else {
+                resp
+            };
             let l = &mut self.live[idx];
             l.hovered = resp.hovered() || resp.dragged();
             if resp.drag_started() {
@@ -696,6 +847,13 @@ impl Toasts {
                     l.drag_x = 0.0;
                 }
             } else if resp.clicked() {
+                if action_at.zip(resp.interact_pointer_pos()).is_some_and(|(ar, pos)| ar.contains(pos)) {
+                    if auto_copy {
+                        ctx.copy_text(l.toast.text.clone());
+                    } else {
+                        acted = Some(l.id);
+                    }
+                }
                 dismissals.push((l.id, Leave::Squish));
             }
         }
@@ -706,14 +864,45 @@ impl Toasts {
         if let Some(s) = self.next_repaint(now) {
             ctx.request_repaint_after(Duration::from_secs_f32(s));
         }
+        acted
     }
 }
 
 /// One line of text, cut with "…" past `max_w`.
-fn text_job(text: &str, color: Color32, size: f32, max_w: f32) -> LayoutJob {
-    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(FontId::proportional(size), color));
-    job.wrap = TextWrapping { max_width: max_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+fn text_job(text: &str, color: Color32, font: FontId, max_w: f32) -> LayoutJob {
+    text_job_rows(text, color, font, max_w, 1)
+}
+
+/// Up to `max_rows` lines of text, cut with "…" past `max_w`.
+fn text_job_rows(text: &str, color: Color32, font: FontId, max_w: f32, max_rows: usize) -> LayoutJob {
+    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(font, color));
+    job.wrap = TextWrapping { max_width: max_w, max_rows, break_anywhere: true, overflow_character: Some('…') };
     job
+}
+
+/// Crisp geometric stroke icon inside the toast's 22 px left badge.
+fn paint_toast_icon(p: &egui::Painter, c: Pos2, kind: ToastKind, col: Color32) {
+    let st = Stroke::new(1.75, col);
+    match kind {
+        ToastKind::Info => {
+            p.circle_filled(c + Vec2::new(0.0, -3.5), 1.15, col);
+            p.line_segment([c + Vec2::new(0.0, -0.5), c + Vec2::new(0.0, 4.2)], st);
+        }
+        ToastKind::Success => {
+            p.add(egui::Shape::line(
+                vec![c + Vec2::new(-4.0, 0.4), c + Vec2::new(-1.1, 3.3), c + Vec2::new(4.3, -3.1)],
+                st,
+            ));
+        }
+        ToastKind::Warning => {
+            p.line_segment([c + Vec2::new(0.0, -4.0), c + Vec2::new(0.0, 1.0)], st);
+            p.circle_filled(c + Vec2::new(0.0, 3.8), 1.15, col);
+        }
+        ToastKind::Error => {
+            p.line_segment([c + Vec2::new(-3.4, -3.4), c + Vec2::new(3.4, 3.4)], st);
+            p.line_segment([c + Vec2::new(3.4, -3.4), c + Vec2::new(-3.4, 3.4)], st);
+        }
+    }
 }
 
 /// Sparkle dots around the icon at progress `t` (0..1): offset, radius, alpha.
@@ -961,6 +1150,68 @@ mod tests {
         for _ in 0..4 {
             h.step();
         }
+        assert_eq!(h.state().visible(), 2);
+    }
+
+    /// Springy: comes up from further down past its place and back, sinks
+    /// faster and further on its way out, and keeps its line moving while
+    /// its time runs (not while held, not with animations off).
+    #[test]
+    fn springy_cards_bounce_in_sink_out_and_tick_their_line() {
+        let mut q = Toasts::new();
+        q.springy = true;
+        q.set_motion(1.0, 0.0);
+        q.push(Toast::info("a"), 0.0);
+        let rest = q.layout(anchor(), 5.0)[0].center.y;
+        let start = q.layout(anchor(), 0.0)[0].center.y;
+        assert!(start - rest > 25.0, "starts well below its place: {}", start - rest);
+        let highest = (1..60).map(|k| q.layout(anchor(), k as f64 * 0.01)[0].center.y).fold(f32::MAX, f32::min);
+        assert!(highest < rest - 2.0, "springs past its place");
+        let settled = q.layout(anchor(), SPRING_ENTER as f64 + 0.01)[0];
+        assert_eq!(settled.center.y, rest);
+        assert_eq!(settled.scale, Vec2::splat(1.0));
+        q.tick(1.0);
+        assert_eq!(q.next_repaint(1.0), Some(LINE_TICK), "the line keeps moving");
+        // Leaving: sinks further than a plain fade does.
+        let id = q.live[0].id;
+        q.dismiss(id, Leave::Fade, 1.0);
+        let late = q.layout(anchor(), 1.0 + FADE as f64 * 0.95)[0].center.y;
+        assert!(late - rest > 15.0, "sinks away: {}", late - rest);
+        // Animations off: no line ticking, the old expiry wake-up.
+        let mut q = Toasts::new();
+        q.springy = true;
+        q.set_motion(0.0, 0.0);
+        q.push(Toast::info("b"), 0.0);
+        q.tick(0.5);
+        let next = q.next_repaint(0.5).unwrap();
+        assert!(next > 1.0, "wakes only for the expiry: {next}");
+    }
+
+    #[test]
+    fn spring_curve_overshoots_and_lands() {
+        assert_eq!(spring(0.0), 0.0);
+        assert!(spring(1.0 / 3.0) > 1.1);
+        assert_eq!(spring(1.0), 1.0);
+        assert!((spring(0.99) - 1.0).abs() < 0.01, "no jump at the end");
+    }
+
+    #[test]
+    fn two_line_error_and_vector_icons_smoke() {
+        let mut q = Toasts::new();
+        q.push(
+            Toast::error("Exclusive WASAPI device rejected 192 kHz / 24-bit PCM because another application currently holds the stream open"),
+            0.0,
+        );
+        q.push(Toast::info("Saved"), 0.0);
+        let mut style = ToastStyle::from_theme(true, Color32::LIGHT_BLUE);
+        style.vector_icons = true;
+        let mut h = egui_kittest::Harness::new_state(
+            move |ctx, q: &mut Toasts| {
+                q.show(ctx, ctx.screen_rect(), &style, 0.0, 1.0);
+            },
+            q,
+        );
+        h.run_steps(2);
         assert_eq!(h.state().visible(), 2);
     }
 }

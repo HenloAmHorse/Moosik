@@ -7,3 +7,5 @@ vendor/rodio-0.20.1/src/decoder/mp3.rs -whitespace
 vendor/rodio-0.20.1/src/spatial_sink.rs -whitespace
 # Derived shader, recorded by SHA-256 in docs/ASLT_EXACT_GPU.md: no line-ending conversion.
 src/spectrum/aslt_exact_gpu.ptx -text
+# Pinned NVRTC output, including its final empty line.
+src/spectrum/aslt_hp_sgemm_sm75.ptx -text -whitespace

@@ -65,10 +65,29 @@ impl Preferences {
             .filter(|p| p.validate().is_ok()).unwrap_or_default()
     }
     pub fn save(&self, root: &Path) -> Result<(), String> {
+        use std::sync::atomic::AtomicU64;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         self.validate()?;
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(root.join("translation-preferences.json"), bytes).map_err(|e| e.to_string())
+        let dst = root.join("translation-preferences.json");
+        let tmp = root.join(format!(
+            "translation-preferences.json.tmp.{}.{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 }
 

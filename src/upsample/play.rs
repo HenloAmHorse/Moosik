@@ -25,6 +25,7 @@
 use super::{Filter, Keep, Phase, Rates, Stream};
 use rodio::Source;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -91,16 +92,49 @@ pub fn filter_for(rates: Rates, keep: Keep, phase: Phase, cache: &std::path::Pat
     None
 }
 
-/// Where one track's filter state passes to the next, for gapless play.
-#[derive(Default)]
-pub struct Link(Mutex<LinkState>);
+/// The certified filter playback already holds in memory for `(rates, keep, phase)`.
+pub(crate) fn cached_filter(rates: Rates, keep: Keep, phase: Phase) -> Option<Arc<Filter>> {
+    store().lock().ok()?.ready.get(&(rates, keep, phase)).cloned()
+}
 
-#[derive(Default)]
-struct LinkState {
-    /// A successor through this filter, with these channels, is queued.
-    successor: Option<(usize, usize)>,
-    /// Left by the track before when it ran out: its streams and inputs.
-    carry: Option<(Vec<Stream<Arc<Filter>>>, u64)>,
+/// Share a certified filter built elsewhere (e.g. export) with playback and
+/// subsequent exports.
+pub(crate) fn remember_filter(filter: Arc<Filter>) {
+    if let Ok(mut s) = store().lock() {
+        let key = (filter.rates, filter.keep, filter.phase);
+        s.failed.remove(&key);
+        s.ready.entry(key).or_insert(filter);
+    }
+}
+
+/// Where one track's filter state passes to the next, for gapless play.
+pub struct Link {
+    format: (usize, usize),
+    successor: AtomicBool,
+    /// Only the device's sequential source pulls access the history.
+    carry: Mutex<Carry>,
+}
+
+struct Carry {
+    streams: Vec<Stream<Arc<Filter>>>,
+    seen: Option<u64>,
+}
+
+impl Link {
+    fn new(filter: &Arc<Filter>, channels: usize) -> Self {
+        Self {
+            format: (Arc::as_ptr(filter) as usize, channels),
+            successor: AtomicBool::new(false),
+            carry: Mutex::new(Carry {
+                streams: (0..channels).map(|_| Stream::for_playback(filter.clone())).collect(),
+                seen: None,
+            }),
+        }
+    }
+
+    fn announce(&self, format: (usize, usize)) {
+        self.successor.store(self.format == format, Ordering::Release);
+    }
 }
 
 /// `src` through the filter to `to` Hz when one is ready and `to` is above
@@ -129,11 +163,7 @@ pub fn wrap<S: Source<Item = f32> + Send + 'static>(
             up.incoming = prev.clone();
             let link = up.outgoing.clone();
             append(Box::new(up));
-            if let Some(prev) = prev
-                && let Ok(mut p) = prev.0.lock()
-            {
-                p.successor = Some(me);
-            }
+            if let Some(prev) = prev { prev.announce(me); }
             Some(link)
         }
         None => {
@@ -239,13 +269,16 @@ pub struct Upsampled<S> {
 impl<S: Source<Item = f32>> Upsampled<S> {
     pub fn new(inner: S, f: Arc<Filter>) -> Self {
         let ch = usize::from(inner.channels().max(1));
-        let streams = (0..ch).map(|_| Stream::new(f.clone(), 0)).collect();
+        let streams = (0..ch).map(|_| Stream::for_playback(f.clone())).collect();
+        let burst = f.rates.l.div_ceil(f.rates.m) as usize;
+        let tail = f.centre.div_ceil(u64::from(f.rates.m)) as usize;
+        let outgoing = Arc::new(Link::new(&f, ch));
         Upsampled {
             inner,
             f,
             ch,
             streams,
-            out: vec![VecDeque::new(); ch],
+            out: (0..ch).map(|_| VecDeque::with_capacity((BLOCK + burst).max(tail))).collect(),
             seen: 0,
             ended: false,
             bypass: false,
@@ -255,9 +288,9 @@ impl<S: Source<Item = f32>> Upsampled<S> {
             pad_fmt: (0, 0),
             started: false,
             frame: vec![0.0; ch],
-            scratch: Vec::new(),
+            scratch: Vec::with_capacity(burst.max(tail)),
             incoming: None,
-            outgoing: Arc::new(Link::default()),
+            outgoing,
         }
     }
 
@@ -283,11 +316,11 @@ impl<S: Source<Item = f32>> Upsampled<S> {
 
     /// Takes over the state the track before left, once, at the start.
     fn take_carry(&mut self) {
-        if let Some(link) = self.incoming.take()
-            && let Ok(mut l) = link.0.lock()
-            && let Some((streams, seen)) = l.carry.take()
+        if let Some(link) = &self.incoming
+            && let Ok(mut l) = link.carry.try_lock()
+            && let Some(seen) = l.seen.take()
         {
-            self.streams = streams;
+            std::mem::swap(&mut self.streams, &mut l.streams);
             self.seen = seen;
         }
     }
@@ -305,10 +338,13 @@ impl<S: Source<Item = f32>> Upsampled<S> {
         // when a successor through the same filter is queued by now,
         // otherwise finish with silence.
         if !self.bypass
-            && let Ok(mut l) = self.outgoing.0.lock()
-            && l.successor == Some((Arc::as_ptr(&self.f) as usize, self.ch))
+            && self.outgoing.successor.load(Ordering::Acquire)
+            && let Ok(mut l) = self.outgoing.carry.try_lock()
         {
-            l.carry = Some((std::mem::take(&mut self.streams), self.seen));
+            for (carry, stream) in l.streams.iter_mut().zip(&self.streams) {
+                carry.copy_history_from(stream);
+            }
+            l.seen = Some(self.seen);
             return;
         }
         for (c, s) in self.streams.iter_mut().enumerate() {
@@ -354,7 +390,7 @@ impl<S: Source<Item = f32>> Upsampled<S> {
     /// Afresh from where the source now is: a track starting there.
     fn restart(&mut self) {
         self.next_ch = 0;
-        self.streams = (0..self.ch).map(|_| Stream::new(self.f.clone(), 0)).collect();
+        self.streams.iter_mut().for_each(Stream::rewind);
         self.out.iter_mut().for_each(VecDeque::clear);
         self.seen = 0;
         self.ended = false;
@@ -439,10 +475,9 @@ impl<S: Source<Item = f32>> Source for Upsampled<S> {
         self.pad = (width - self.next_ch % width) % width;
         self.pad_fmt = fmt;
         self.out.iter_mut().for_each(VecDeque::clear);
-        if let Ok(mut l) = self.outgoing.0.lock() {
-            l.carry = None;
+        if let Ok(mut l) = self.outgoing.carry.try_lock() {
+            l.seen = None;
         }
-        self.incoming = None;
         self.started = true;
         if self.pad == 0 {
             self.restart();
@@ -516,9 +551,13 @@ mod tests {
                 let rest: Vec<f32> = src.collect();
                 let mut up = Upsampled::new(SamplesBuffer::new(1, 44_100, x.clone()), f.clone());
                 let _: Vec<f32> = up.by_ref().take(777).collect();
+                let before = (up.streams.as_ptr(), up.streams[0].buf.as_ptr(), up.scratch.as_ptr(), up.out[0].capacity());
                 up.try_seek(pos).unwrap();
-                let got: Vec<f32> = up.collect();
-                assert_eq!(got, render32(&f, &rest), "{to} at {at}");
+                let got: Vec<f32> = up.by_ref().collect();
+                let after = (up.streams.as_ptr(), up.streams[0].buf.as_ptr(), up.scratch.as_ptr(), up.out[0].capacity());
+                assert_eq!(before, after, "{to} at {at} allocated after seek");
+                assert!(got.iter().map(|v| v.to_bits()).eq(render32(&f, &rest).iter().map(|v| v.to_bits())),
+                        "{to} at {at} differs from a fresh filter");
             }
         }
     }
@@ -556,7 +595,10 @@ mod tests {
         let mut ua = Upsampled::new(SamplesBuffer::new(1, 44_100, a.clone()), f.clone());
         ua.outgoing = link.clone();
         let mut ub = Upsampled::new(SamplesBuffer::new(1, 44_100, b.clone()), f.clone());
-        link.0.lock().unwrap().successor = Some((Arc::as_ptr(&f) as usize, 1));
+        {
+            let _carry = link.carry.lock().unwrap();
+            link.announce((Arc::as_ptr(&f) as usize, 1));
+        }
         ub.incoming = Some(link);
         let mut got: Vec<f32> = ua.collect();
         got.extend(ub);
@@ -860,7 +902,7 @@ mod tests {
         let mut ua = Upsampled::new(SamplesBuffer::new(1, 44_100, a.clone()), f.clone());
         let mut got = vec![ua.next().unwrap()]; // its whole input is read by now
         let mut ub = Upsampled::new(SamplesBuffer::new(1, 44_100, b.clone()), f.clone());
-        ua.outgoing.0.lock().unwrap().successor = Some((Arc::as_ptr(&f) as usize, 1));
+        ua.outgoing.announce((Arc::as_ptr(&f) as usize, 1));
         ub.incoming = Some(ua.outgoing.clone());
         got.extend(ua);
         got.extend(ub);
@@ -878,7 +920,7 @@ mod tests {
             let b = vec![0.0f32; 2000];
             let mut ua = Upsampled::new(SamplesBuffer::new(1, 44_100, a), f.clone());
             let mut ub = Upsampled::new(SamplesBuffer::new(1, 44_100, b.clone()), f.clone());
-            ua.outgoing.0.lock().unwrap().successor = Some((Arc::as_ptr(&f) as usize, 1));
+            ua.outgoing.announce((Arc::as_ptr(&f) as usize, 1));
             ub.incoming = Some(ua.outgoing.clone());
             while !ua.ended {
                 ua.next();

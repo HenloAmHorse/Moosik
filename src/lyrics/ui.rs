@@ -399,6 +399,22 @@ struct PendingOverride {
     conflicts: Vec<super::romaji::Conflict>,
 }
 
+/// Unsaved work on a track that was left before it was saved: the sheet,
+/// an open Sync or romaji editor, and which parts are unsaved. Put back
+/// when the track comes back, so a track change (or the song simply ending
+/// mid-Sync) never throws it away.
+struct Draft {
+    lyrics: Option<Lyrics>,
+    editing: bool,
+    edit: Vec<LyricLine>,
+    cursor: usize,
+    dirty: bool,
+    romaji_editing: bool,
+    romaji_edit: Vec<RomajiRow>,
+    romaji_dirty: bool,
+    translation_dirty: bool,
+}
+
 /// One line in the romaji editor.
 #[derive(Clone, Debug, Default)]
 struct RomajiRow {
@@ -476,6 +492,25 @@ type Finder = fn(&str, &str, &str, Option<Duration>, &AtomicBool) -> Result<Opti
 pub struct LyricsWindow {
     /// The 1.6.0 page colour (set by the app each frame); None is the classic look.
     pub page_fill: Option<egui::Color32>,
+    /// Cover-tinted accent from the shell (when cover tint is on); None uses `pal::accent`.
+    pub accent_override: Option<egui::Color32>,
+    /// Set by every place that puts lyrics on screen this frame; the app
+    /// reads and clears it, and only looks lyrics up while it is set.
+    pub shown: bool,
+    /// The track the automatic lookup last ran for.
+    pub auto_for: Option<std::path::PathBuf>,
+    /// Listen's lyrics as the page (1.6.4): the current line larger, the
+    /// others fading with their distance from it. Set by the shell.
+    pub immersive: bool,
+    /// Immersive lines ease into and out of the sung look (off with animations off).
+    pub ease_lines: bool,
+    /// Listen's loading and empty looks (1.6.4): shimmering lines while the
+    /// lyrics are looked up, a drawn sheet when there are none; and the
+    /// shimmer's motion (`None`: still). Set by the shell.
+    pub skeletons: bool,
+    pub skeleton_motion: Option<f32>,
+    /// True while `inline_viewer` draws, so the lyrics window keeps its look.
+    fade_far: bool,
     /// What each track's lookup said this session, so going back to a track
     /// does not look it up again. Keyed by the tags asked with too
     /// (`query_of`), so a track retagged this session is looked up again.
@@ -484,6 +519,8 @@ pub struct LyricsWindow {
     looked_up: HashMap<(PathBuf, String), AutoOutcome>,
     /// Tracks every source had nothing for, on disk across sessions.
     misses: super::miss::Misses,
+    /// What lookups found, on disk across sessions.
+    hits: super::hit::Hits,
     /// The track the lookup under way is for, and its stop flag. `None` for a
     /// search row being filled in, which is not a lookup of the track.
     fetch_for: Option<(PathBuf, String)>,
@@ -542,6 +579,9 @@ pub struct LyricsWindow {
     /// never answered on another.
     sheet_rev: u64,
     romaji_dirty: bool,
+    /// Unsaved work per track, kept while another track plays.
+    // ponytail: one entry per track left with unsaved edits; taken back on return.
+    drafts: HashMap<PathBuf, Draft>,
 
     // ── Display ────────────────────────────────────────────────────────────
     /// Lyric text size, in points; persisted by the app (`Appearance`).
@@ -665,11 +705,20 @@ impl Default for LyricsWindow {
     fn default() -> Self {
         Self {
             page_fill: None,
+            accent_override: None,
+            shown: false,
+            auto_for: None,
+            immersive: false,
+            ease_lines: true,
+            skeletons: false,
+            skeleton_motion: None,
+            fade_far: false,
             open: false,
             raise: false,
             loaded_for: None,
             looked_up: HashMap::new(),
             misses: super::miss::Misses::new(super::miss::default_file()),
+            hits: super::hit::Hits::new(super::hit::default_file()),
             fetch_for: None,
             fetch_stop: None,
             finder: super::find_anywhere,
@@ -698,6 +747,7 @@ impl Default for LyricsWindow {
             pending: Vec::new(),
             sheet_rev: 0,
             romaji_dirty: false,
+            drafts: HashMap::new(),
             font_size: TEXT_SIZE_DEFAULT,
             font_dragging: false,
             auto_scroll: true,
@@ -750,26 +800,58 @@ impl LyricsWindow {
             _ if self.misses.is_fresh(track.path, &key.1, SystemTime::now()) => {
                 self.looked_up.insert(key, AutoOutcome::NotFound);
             }
-            _ => self.start_fetch(&track),
+            // Found in an earlier session: taken as that lookup's answer.
+            _ => match self.hits.get(track.path, &key.1, SystemTime::now()) {
+                Some(h) => {
+                    self.looked_up.insert(key, AutoOutcome::Found(Box::new(h.clone())));
+                    self.apply(&h);
+                }
+                None => self.start_fetch(&track),
+            },
         }
     }
 
     fn busy(&self) -> bool { self.fetch_rx.is_some() || self.search_rx.is_some() || self.translation.is_busy() }
+
+    /// Drop the lookup under way and tell it to stop asking. Its answer must
+    /// not land on a different track, nor over a sheet the user has since
+    /// put in place (a paste, a picked row, a Sync session).
+    fn stop_lookup(&mut self) {
+        self.fetch_rx = None;
+        self.fetch_for = None;
+        if let Some(stop) = self.fetch_stop.take() { stop.store(true, Ordering::Relaxed); }
+    }
 
     /// Load whatever is already on disk or in the tags for this track.
     ///
     /// Never fetches: a lookup is the button's, or `find_if_missing`'s when
     /// the user has left "Find lyrics automatically" on.
     fn load_local(&mut self, track: &TrackRef) {
+        // Unsaved work on the track being left is kept for when it comes back.
+        let unsaved = self.editing || self.romaji_editing || self.dirty
+            || self.romaji_dirty || self.translation_dirty;
+        let left = self.loaded_for.take()
+            .filter(|p| unsaved && p.as_path() != track.path);
+        if let Some(p) = &left {
+            self.drafts.insert(p.clone(), Draft {
+                lyrics: self.lyrics.take(),
+                editing: self.editing,
+                edit: std::mem::take(&mut self.edit),
+                cursor: self.cursor,
+                dirty: self.dirty,
+                romaji_editing: self.romaji_editing,
+                romaji_edit: std::mem::take(&mut self.romaji_edit),
+                romaji_dirty: self.romaji_dirty,
+                translation_dirty: self.translation_dirty,
+            });
+        }
         self.cancel_translation();
         self.translation.clear_sheet();
         // An old lookup must not install a sheet on a different track, and
         // need not ask its remaining sources.
-        self.fetch_rx = None;
-        self.fetch_for = None;
-        if let Some(stop) = self.fetch_stop.take() { stop.store(true, Ordering::Relaxed); }
+        self.stop_lookup();
         self.search_rx = None;
-        self.lyrics = super::load(track.path, super::embedded_text(track.path).as_deref());
+        self.lyrics = super::load(track.path, || super::embedded_text(track.path));
         self.loaded_for = Some(track.path.to_path_buf());
         self.results.clear();
         self.editing = false;
@@ -785,6 +867,29 @@ impl LyricsWindow {
             Some(_) => "Unsynced lyrics — “Sync…” can time them.".into(),
             None => "No lyrics found for this track.".into(),
         };
+        // Say so rather than look as if there were none; Save keeps a copy of it.
+        if !self.lyrics.as_ref().is_some_and(|l| l.source == LyricSource::Sidecar)
+            && super::sidecar_unreadable(track.path)
+        {
+            let name = super::sidecar_path(track.path).file_name()
+                .unwrap_or_default().to_string_lossy().into_owned();
+            self.status = format!("{name} is not UTF-8 text, so it is not shown. Saving keeps a copy of it.");
+        }
+        if let Some(d) = self.drafts.remove(track.path) {
+            self.lyrics = d.lyrics;
+            self.editing = d.editing;
+            self.edit = d.edit;
+            self.cursor = d.cursor;
+            self.dirty = d.dirty;
+            self.romaji_editing = d.romaji_editing;
+            self.romaji_edit = d.romaji_edit;
+            self.romaji_dirty = d.romaji_dirty;
+            self.translation_dirty = d.translation_dirty;
+            self.status = "Your unsaved lyrics for this track are back — Save to keep them.".into();
+        } else if let Some(p) = &left {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            self.status = format!("Unsaved lyrics of “{name}” are kept until you go back to it.");
+        }
         if self.search_query.is_empty() || !self.search_open {
             self.search_query = format!("{} {}", track.artist, track.title);
         }
@@ -833,6 +938,8 @@ impl LyricsWindow {
             return;
         }
         let synced = l.is_synced();
+        // The user's paste wins over a lookup still under way.
+        self.stop_lookup();
         self.cancel_translation();
         self.translation.clear_sheet();
         self.translation_dirty = false;
@@ -862,8 +969,9 @@ impl LyricsWindow {
     /// arrived empty is filled in the background before it is applied.
     fn choose(&mut self, hit: Hit) {
         if self.translation.is_editing() { return; }
+        // The picked row wins over a lookup still under way.
+        self.stop_lookup();
         if hit.best_text().is_some() { self.apply(&hit); return; }
-        self.fetch_for = None;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut h = hit;
@@ -935,6 +1043,9 @@ impl LyricsWindow {
         if self.translation.is_editing() { return; }
         self.cancel_translation();
         self.translation.clear_preview();
+        if self.lyrics.is_none() { return; }
+        // A lookup answering mid-edit would replace the sheet being corrected.
+        self.stop_lookup();
         let Some(l) = &self.lyrics else { return };
         self.romaji_edit = l.lines.iter().enumerate()
             .map(|(i, x)| {
@@ -1076,6 +1187,8 @@ impl LyricsWindow {
         self.translation.clear_preview();
         // Consent names the current original sheet, not future edited text.
         self.translation.reset_consent();
+        // A lookup answering mid-session would replace the sheet being timed.
+        self.stop_lookup();
         let lines = self.lyrics.as_ref().map(|l| l.lines.clone()).unwrap_or_default();
         self.edit = lines;
         if self.edit.is_empty() { self.edit.push(LyricLine::default()); }
@@ -1094,7 +1207,9 @@ impl LyricsWindow {
             .filter(|l| l.at.is_some() || !l.text.trim().is_empty())
             .cloned()
             .collect();
-        lines.sort_by_key(|l| l.at);
+        // Untimed lines stay where they were, under the timed line above them:
+        // `None < Some` would pile a half-finished sync's rest at the top.
+        super::sort_keeping_untimed(&mut lines);
         let old = self.lyrics.as_ref();
         self.lyrics = Some(Lyrics {
             lines,
@@ -1116,6 +1231,7 @@ impl LyricsWindow {
         &mut self, ctx: &egui::Context, track: Option<TrackRef>, pos: Duration,
     ) -> LyricsAction {
         if !self.open { return LyricsAction::None; }
+        self.shown = true;
         let Some(track) = track else {
             // No current track: the playlist was cleared or replaced, or the
             // playing track removed. The sheet and `loaded_for` are kept so
@@ -1189,6 +1305,7 @@ impl LyricsWindow {
     /// lyrics window.
     /// Returns where the Follow box is on the pass it was switched off.
     pub fn inline_viewer(&mut self, ui: &mut egui::Ui, track: TrackRef, pos: Duration) -> Option<egui::Rect> {
+        self.shown = true;
         if self.loaded_for.as_deref() != Some(track.path) {
             self.load_local(&track);
         }
@@ -1197,14 +1314,19 @@ impl LyricsWindow {
             self.inline_find(ui, &track);
             return None;
         }
-        // Off lets the lyrics be scrolled freely.
+        // One scan of the lines for the whole pass; nothing below changes them.
+        let (readings, japanese) = self.reading_flags();
+        // Off lets the lyrics be scrolled freely. On narrow cards (e.g. when
+        // the Settings drawer is open), put the script picker on its own line
+        // so right-aligned actions never draw on top of it.
+        let narrow = readings && !self.editing && !self.romaji_editing && ui.available_width() < 560.0;
         let unfollowed = ui.horizontal(|ui| {
             let r = ui.checkbox(&mut self.auto_scroll, "Follow")
                 .on_hover_text("Keep the current line centred");
             let unfollowed = (r.changed() && !self.auto_scroll).then_some(r.rect);
-            if self.has_readings() && !self.editing && !self.romaji_editing {
+            if readings && !self.editing && !self.romaji_editing && !narrow {
                 ui.separator();
-                self.script_picker(ui);
+                self.script_picker(ui, japanese);
             }
             // Wrong words or timing, another take, a translation: the lyrics window.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1224,11 +1346,18 @@ impl LyricsWindow {
             });
             unfollowed
         }).inner;
+        if narrow {
+            ui.horizontal_wrapped(|ui| {
+                self.script_picker(ui, japanese);
+            });
+        }
         ui.add_space(4.0);
         // Larger than in the lyrics window: here the lyrics are the page.
         let saved = self.font_size;
         self.font_size = (saved * 1.35).min(40.0);
-        self.viewer(ui, pos);
+        self.fade_far = self.immersive;
+        self.viewer_with(ui, pos, (readings, japanese));
+        self.fade_far = false;
         self.font_size = saved;
         unfollowed
     }
@@ -1239,15 +1368,32 @@ impl LyricsWindow {
         let faint = pal::text_faint(ui.visuals().dark_mode);
         let looking = self.fetch_rx.is_some();
         ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.3).max(0.0));
+            use crate::shell::skeleton;
+            let skel = self.skeletons;
+            ui.add_space((ui.available_height() * if skel { 0.22 } else { 0.3 }).max(0.0));
             if looking {
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
+                if skel {
+                    // The shape of a verse, shimmering, until the words come.
+                    let ph = skeleton::phase(ui.ctx(), self.skeleton_motion);
+                    let w = ui.available_width().min(520.0);
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 164.0), egui::Sense::hover());
+                    skeleton::lyric_lines(ui.painter(), r, faint.gamma_multiply(0.22), skeleton::glow(ui.visuals().dark_mode), ph);
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("Looking for lyrics…").size(13.0).color(faint));
+                    return;
+                }
                 ui.add(egui::Spinner::new().size(22.0));
                 ui.add_space(6.0);
                 ui.label(RichText::new("Looking for lyrics…").size(15.0).color(faint));
                 return;
             }
-            ui.label(RichText::new("No lyrics").size(20.0).color(faint));
+            if skel {
+                let accent = ui.visuals().selection.bg_fill;
+                skeleton::empty_state(ui, skeleton::Picture::Lyrics, "No lyrics", faint, accent);
+            } else {
+                ui.label(RichText::new("No lyrics").size(20.0).color(faint));
+            }
             ui.add_space(10.0);
             let idle = !self.busy() && !self.translation.is_editing();
             if ui.add_enabled(idle, egui::Button::new(RichText::new(crate::shell::plain(self.page_fill, "🔍 Find lyrics")).size(16.0)))
@@ -1270,13 +1416,13 @@ impl LyricsWindow {
 
     /// Original, furigana, romanization or both; for Both in Japanese,
     /// romaji under lines or words. In the window's toolbar and on Listen.
-    fn script_picker(&mut self, ui: &mut egui::Ui) {
+    fn script_picker(&mut self, ui: &mut egui::Ui, japanese: bool) {
         for (s, label) in [(Script::Original, "Original"), (Script::Furigana, "Furigana"),
                            (Script::Romaji, "Romanization"), (Script::Both, "Both")] {
-            if s == Script::Furigana && !self.is_japanese() { continue; }
+            if s == Script::Furigana && !japanese { continue; }
             ui.selectable_value(&mut self.script, s, label);
         }
-        if self.script == Script::Both && self.is_japanese() {
+        if self.script == Script::Both && japanese {
             ui.label(RichText::new("·").color(pal::text_faint(ui.visuals().dark_mode)));
             ui.selectable_value(&mut self.per_word, false, "Lines")
                 .on_hover_text("Romaji under each line");
@@ -1293,6 +1439,7 @@ impl LyricsWindow {
     pub fn nearby_lines(&mut self, track: TrackRef, pos: Duration, before: usize, after: usize)
         -> Vec<(isize, String, Option<String>, Option<usize>)>
     {
+        self.shown = true;
         if self.loaded_for.as_deref() != Some(track.path) {
             self.load_local(&track);
         }
@@ -1321,7 +1468,10 @@ impl LyricsWindow {
     /// current one. None without a timed sheet or after its last line.
     pub fn next_change(&self, pos: Duration) -> Option<Duration> {
         let l = self.lyrics.as_ref()?;
-        if self.karaoke && l.active_index(pos).is_some_and(|i| !l.lines[i].marks.is_empty()) {
+        // Only while words are still to be lit; after the line's last mark
+        // nothing changes until the next line.
+        if self.karaoke && l.active_index(pos)
+            .and_then(|i| l.sung(i, pos).map(|u| u < l.lines[i].text.len())) == Some(true) {
             // ponytail: 33 ms keeps the word fill smooth; waking at the next mark would be exact.
             return Some(Duration::from_millis(33));
         }
@@ -1361,11 +1511,14 @@ impl LyricsWindow {
                 let outcome = match &msg {
                     Fetched::Hit(h) => {
                         let _ = self.misses.forget(&p, &q);
+                        // ponytail: written on the UI thread, like the misses.
+                        let _ = self.hits.record(&p, &q, h, SystemTime::now());
                         AutoOutcome::Found(h.clone())
                     }
                     // Only here, never on Failed: every source answered.
                     // ponytail: written on the UI thread; one small file.
                     Fetched::Nothing => {
+                        let _ = self.hits.forget(&p, &q);
                         let _ = self.misses.record(&p, &q, SystemTime::now());
                         AutoOutcome::NotFound
                     }
@@ -1476,9 +1629,10 @@ impl LyricsWindow {
                 }
             }
 
-            if self.has_readings() && !self.editing && !self.romaji_editing {
+            let (readings, japanese) = self.reading_flags();
+            if readings && !self.editing && !self.romaji_editing {
                 ui.separator();
-                self.script_picker(ui);
+                self.script_picker(ui, japanese);
                 if ui.add_enabled(!translation_editing, egui::Button::new("✎")).on_hover_text(
                     "Correct the romanization.\n\nSupplied or corrected readings take priority. \
                      Japanese dictionary and Korean standard-pronunciation guesses are italic. \
@@ -1647,6 +1801,12 @@ impl LyricsWindow {
     }
 
     fn viewer(&mut self, ui: &mut egui::Ui, pos: Duration) {
+        let flags = self.reading_flags();
+        self.viewer_with(ui, pos, flags);
+    }
+
+    /// `flags` is `reading_flags()` for the lyrics as they are now.
+    fn viewer_with(&mut self, ui: &mut egui::Ui, pos: Duration, flags: (bool, bool)) {
         let dark = ui.visuals().dark_mode;
         let Some(l) = &self.lyrics else {
             ui.centered_and_justified(|ui| {
@@ -1661,7 +1821,18 @@ impl LyricsWindow {
         #[cfg(test)]
         probe::bump(|s| s.passes += 1);
         let active = l.active_index(pos);
-        let script = self.display_script();
+        // Immersive: how far the sung line is into its first 300 ms — it grows
+        // and brightens over them while the one before shrinks and fades.
+        let ease = match active.and_then(|a| l.lines[a].at) {
+            Some(t) if self.fade_far && self.ease_lines => {
+                let ms = pos.as_millis() as i64 + l.offset_ms - t.as_millis() as i64;
+                let x = (ms as f32 / 300.0).clamp(0.0, 1.0);
+                if x < 1.0 { ui.ctx().request_repaint(); }
+                1.0 - (1.0 - x).powi(3)
+            }
+            _ => 1.0,
+        };
+        let script = self.script_for(flags);
         // The translation's family, if installed (it is unless fonts were never
         // set up, as in a bare test context): Simplified-first for Simplified,
         // Traditional-first otherwise. And which fonts are in use: a font picked
@@ -1749,13 +1920,38 @@ impl LyricsWindow {
                 let mut row = outer.new_child(egui::UiBuilder::new().id_salt(("lyr_row", i))
                     .max_rect(outer.available_rect_before_wrap()).layout(*outer.layout()));
                 let ui = &mut row;
+                let active_col = self.accent_override.unwrap_or_else(|| pal::accent(dark));
                 let (size, colour) = if is_active {
-                    (self.font_size * 1.06, pal::accent(dark))
+                    (self.font_size * if self.fade_far { 1.15 } else { 1.06 }, active_col)
                 } else if active.is_some_and(|a| i < a) {
                     (self.font_size, pal::text_faint(dark))
                 } else {
                     (self.font_size, pal::text(dark))
                 };
+                // Immersive: the further from the sung line, the fainter.
+                let colour = match active {
+                    Some(a) if self.fade_far && !is_active =>
+                        colour.gamma_multiply(match a.abs_diff(i) { 1 => 0.55, 2 => 0.4, _ => 0.28 }),
+                    _ => colour,
+                };
+                // ...and the change of line eases rather than jumps. The line is
+                // laid out once at its final size and only scaled on screen:
+                // a new font size every frame would rasterize fresh glyphs and
+                // re-wrap the row each frame, which is what made it stutter.
+                let (size, colour, scale) = match active {
+                    Some(a) if ease < 1.0 && (is_active || i + 1 == a) => {
+                        let big = self.font_size * 1.15;
+                        let next_faint = pal::text(dark).gamma_multiply(0.55);
+                        let (s0, c0, s1, c1) = if is_active {
+                            (self.font_size, next_faint, big, colour)
+                        } else {
+                            (big, active_col, self.font_size, colour)
+                        };
+                        (s1, mix(c0, c1, ease), (s0 + (s1 - s0) * ease) / s1)
+                    }
+                    _ => (size, colour, 1.0),
+                };
+                let first_shape = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(egui::layers::ShapeIdx(0), |l| l.next_idx()));
                 // How far the singing has got, on the current line only.
                 let upto = (is_active && self.karaoke)
                     .then(|| l.sung(i, pos)).flatten()
@@ -1813,6 +2009,25 @@ impl LyricsWindow {
                     ui.label(RichText::new(t).size(size * 0.8).family(translation_family.clone())
                              .color(pal::text_faint(dark)));
                 }
+                if scale != 1.0 {
+                    let r = ui.min_rect();
+                    let x = match ui.layout().horizontal_align() {
+                        egui::Align::Min => r.left(),
+                        egui::Align::Center => r.center().x,
+                        egui::Align::Max => r.right(),
+                    };
+                    // From the row's top: its slot below grows and shrinks with it.
+                    let a = egui::vec2(x, r.top());
+                    let t = egui::emath::TSTransform::from_translation(a)
+                        * egui::emath::TSTransform::from_scaling(scale)
+                        * egui::emath::TSTransform::from_translation(-a);
+                    let layer = ui.layer_id();
+                    ui.ctx().graphics_mut(|g| {
+                        let list = g.entry(layer);
+                        let end = list.next_idx();
+                        list.transform_range(first_shape, end, t);
+                    });
+                }
                 if is_active && centre {
                     #[cfg(test)]
                     probe::bump(|s| s.follow_requests += 1);
@@ -1833,7 +2048,9 @@ impl LyricsWindow {
                 };
                 #[cfg(test)]
                 probe::drew(i, top - origin, h, row.id());
-                outer.add_space(h);
+                // Easing rows take their scaled height, so the rows below move
+                // with the scale instead of jumping when the line changes.
+                outer.add_space(if scale == 1.0 { h } else { (h - 3.0) * scale + 3.0 });
             }
             outer.add_space(outer.available_height().max(80.0));
         });
@@ -1852,19 +2069,35 @@ impl LyricsWindow {
         probe::set_scroll_id(out.id);
     }
 
-    fn is_japanese(&self) -> bool {
-        self.lyrics.as_ref()
-            .is_some_and(|l| l.lines.iter().any(|x| super::romaji::has_kana(&x.text)))
+    /// `(has readings, is Japanese)` in one scan of the lines: readings are
+    /// kana, hangul or a non-blank romaji line; Japanese is any kana (so it
+    /// implies readings, and the scan can stop at the first kana).
+    fn reading_flags(&self) -> (bool, bool) {
+        let Some(l) = &self.lyrics else { return (false, false) };
+        let mut readings = false;
+        for x in &l.lines {
+            if super::romaji::has_kana(&x.text) { return (true, true); }
+            if !readings && (super::korean::has_hangul(&x.text)
+                || x.romaji.as_ref().is_some_and(|r| !r.trim().is_empty()))
+            {
+                readings = true;
+            }
+        }
+        (readings, false)
     }
 
-    fn has_readings(&self) -> bool {
-        self.lyrics.as_ref().is_some_and(|l| l.lines.iter().any(|x|
-            super::romaji::has_kana(&x.text) || super::korean::has_hangul(&x.text)
-            || x.romaji.as_ref().is_some_and(|r| !r.trim().is_empty())))
-    }
+    #[cfg(test)]
+    fn is_japanese(&self) -> bool { self.reading_flags().1 }
 
-    fn display_script(&self) -> Script {
-        if !self.has_readings() || (self.script == Script::Furigana && !self.is_japanese()) {
+    #[cfg(test)]
+    fn has_readings(&self) -> bool { self.reading_flags().0 }
+
+    #[cfg(test)]
+    fn display_script(&self) -> Script { self.script_for(self.reading_flags()) }
+
+    /// The script drawn, given `reading_flags()`.
+    fn script_for(&self, (readings, japanese): (bool, bool)) -> Script {
+        if !readings || (self.script == Script::Furigana && !japanese) {
             Script::Original
         } else { self.script }
     }
@@ -1917,6 +2150,33 @@ impl LyricsWindow {
         });
     }
 
+    /// The sheet's `[offset:]` (or the toolbar nudge): a line timed `t` is
+    /// shown at song time `t - offset`.
+    fn sheet_offset_ms(&self) -> i64 { self.lyrics.as_ref().map_or(0, |l| l.offset_ms) }
+
+    /// Time the cursor's line at song position `pos`, in the sheet's own
+    /// time, so it highlights at `pos` like the lines around it.
+    fn stamp(&mut self, pos: Duration) {
+        if self.cursor >= self.edit.len() { return; }
+        let ms = (pos.as_millis() as i64 + self.sheet_offset_ms()).max(0);
+        self.edit[self.cursor].at = Some(Duration::from_millis(ms as u64));
+        self.cursor += 1;
+    }
+
+    /// Delete editor row `i`. The cursor stays on the same line: a row
+    /// removed above it moves it up with the rows below.
+    fn delete_line(&mut self, i: usize) {
+        if i >= self.edit.len() { return; }
+        self.edit.remove(i);
+        if i < self.cursor { self.cursor -= 1; }
+        self.cursor = self.cursor.min(self.edit.len());
+    }
+
+    /// The song position where a line timed `at` highlights.
+    fn song_time(&self, at: Duration) -> Duration {
+        Duration::from_millis((at.as_millis() as i64 - self.sheet_offset_ms()).max(0) as u64)
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui, pos: Duration) -> LyricsAction {
         let mut action = LyricsAction::None;
         let dark = ui.visuals().dark_mode;
@@ -1931,10 +2191,7 @@ impl LyricsWindow {
             let tapped = ui.add(egui::Button::new(RichText::new(crate::shell::plain(self.page_fill, "⏱ Stamp")).size(14.0)))
                 .on_hover_text("Time the highlighted line at the current position (Space)")
                 .clicked() || stamp;
-            if tapped && self.cursor < self.edit.len() {
-                self.edit[self.cursor].at = Some(pos);
-                self.cursor += 1;
-            }
+            if tapped { self.stamp(pos); }
             if ui.button(crate::shell::plain(self.page_fill, "↩ Back")).on_hover_text("Undo the last stamp").clicked()
                 && self.cursor > 0
             {
@@ -1971,7 +2228,7 @@ impl LyricsWindow {
                     if ui.add(btn).on_hover_text("Jump the player here").clicked()
                         && let Some(t) = self.edit[i].at
                     {
-                        action = LyricsAction::Seek(t);
+                        action = LyricsAction::Seek(self.song_time(t));
                     }
                     if is_cursor {
                         ui.label(RichText::new("▶").size(12.0).color(pal::accent(dark)));
@@ -1992,10 +2249,7 @@ impl LyricsWindow {
             }
             ui.add_space(60.0);
         });
-        if let Some(i) = remove {
-            self.edit.remove(i);
-            self.cursor = self.cursor.min(self.edit.len());
-        }
+        if let Some(i) = remove { self.delete_line(i); }
         action
     }
 }
@@ -2060,6 +2314,62 @@ mod tests {
         let l = w.lyrics.unwrap();
         assert_eq!(l.lines[0].text, "b");
         assert_eq!(l.active_index(Duration::from_secs(5)), Some(0));
+    }
+
+    /// Done on a half-timed sheet keeps the untimed rest below the timed
+    /// lines, in order — not piled at the top.
+    #[test]
+    fn done_on_a_half_timed_sheet_keeps_the_line_order() {
+        let mut w = win_with("a
+b
+c
+d
+");
+        w.begin_edit();
+        w.edit[0].at = Some(Duration::from_secs(1));
+        w.edit[1].at = Some(Duration::from_secs(2));
+        w.commit_edit();
+        let l = w.lyrics.unwrap();
+        let t: Vec<&str> = l.lines.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(t, ["a", "b", "c", "d"]);
+    }
+
+    /// On a sheet with an offset, a stamped line highlights at the moment it
+    /// was stamped, and its jump lands there too.
+    #[test]
+    fn stamping_and_jumping_follow_the_sheets_offset() {
+        let mut w = win_with("[offset:+500]
+[00:01.00]a
+b
+");
+        w.begin_edit();
+        assert_eq!(w.cursor, 1);
+        w.stamp(Duration::from_secs(4));
+        let at = w.edit[1].at.unwrap();
+        assert_eq!(w.song_time(at), Duration::from_secs(4));
+        w.commit_edit();
+        let l = w.lyrics.as_ref().unwrap();
+        assert_eq!(l.active_index(Duration::from_secs(4)), Some(1));
+        assert_eq!(l.active_index(Duration::from_millis(3_999)), Some(0));
+    }
+
+    /// Deleting a row above the cursor leaves the next Stamp on the line the
+    /// cursor was pointing at.
+    #[test]
+    fn deleting_above_the_cursor_keeps_the_stamp_on_its_line() {
+        let mut w = win_with("[00:01.00]a
+[00:02.00]dup
+c
+d
+");
+        w.begin_edit();
+        assert_eq!(w.edit[w.cursor].text, "c");
+        w.delete_line(1);
+        assert_eq!(w.edit[w.cursor].text, "c");
+        w.stamp(Duration::from_secs(5));
+        assert_eq!(w.edit[1].text, "c");
+        assert_eq!(w.edit[1].at, Some(Duration::from_secs(5)));
+        assert_eq!(w.edit[2].at, None);
     }
 
     /// Blank untimed rows are scaffolding, not lyrics.
@@ -2217,7 +2527,7 @@ mod tests {
         let track = dir.join("song.flac");
         assert!(matches!(super::super::save_all(&track, w.lyrics.as_ref().unwrap(), true, true),
                          super::super::SaveOutcome::Saved { .. }));
-        let back = super::super::load(&track, None).unwrap();
+        let back = super::super::load(&track, || None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let r: Vec<_> = back.lines.iter().map(|x| x.romaji.clone()).collect();
         assert_eq!(r, vec![Some(generated[0].clone()), None, None, None]);
@@ -2324,7 +2634,7 @@ mod tests {
         w.save(&tr);
         assert!(!w.dirty, "the save reported: {}", w.status);
 
-        let back = super::super::load(&track, None).unwrap();
+        let back = super::super::load(&track, || None).unwrap();
         assert_eq!(back.lines.len(), 1);
         assert_eq!(back.lines[0].text, "空");
         assert_eq!(back.lines[0].romaji, None, "A's romaji attached to B");
@@ -2353,6 +2663,63 @@ mod tests {
         std::fs::remove_dir(s.0.join("song.lrc")).unwrap();
         w.save(&tr);
         assert!(!w.dirty, "{}", w.status);
+    }
+
+    /// A GBK .lrc cannot be shown; the user is told, and a Save over it
+    /// keeps the original bytes in a backup instead of deleting them.
+    #[test]
+    fn a_sidecar_that_is_not_utf8_is_never_lost() {
+        let s = Scratch::new("gbk");
+        let track = s.track();
+        // "[00:01.00]你好" in GBK.
+        let gbk: &[u8] = b"[00:01.00]\xC4\xE3\xBA\xC3\n";
+        std::fs::write(s.0.join("song.lrc"), gbk).unwrap();
+        let tr = track_ref(&track);
+        let mut w = LyricsWindow::default();
+        w.load_local(&tr);
+        assert!(w.lyrics.is_none());
+        assert!(w.status.contains("song.lrc is not UTF-8"), "{}", w.status);
+        w.lyrics = Some(super::super::parse("[00:01.00]new\n", LyricSource::Online));
+        w.dirty = true;
+        w.save(&tr);
+        assert!(!w.dirty, "{}", w.status);
+        assert_eq!(std::fs::read(s.0.join("song.lrc.old")).unwrap(), gbk, "{}", w.status);
+        assert!(w.status.contains("song.lrc.old"), "{}", w.status);
+    }
+
+    /// The track changing mid-Sync (or the song just ending) keeps the
+    /// session: going back to the track brings the editor back as it was.
+    #[test]
+    fn a_track_change_keeps_unsaved_sync_work_for_that_track() {
+        let s = Scratch::new("draft");
+        let (a, b) = (s.0.join("a.flac"), s.0.join("b.flac"));
+        let mut w = LyricsWindow::default();
+        w.load_local(&track_ref(&a));
+        w.paste_buf = "one\ntwo\n".into();
+        w.take_paste();
+        w.stamp(Duration::from_secs(3));
+        w.load_local(&track_ref(&b));
+        assert!(!w.editing && !w.dirty && w.lyrics.is_none());
+        assert!(w.status.contains("a.flac"), "{}", w.status);
+        w.load_local(&track_ref(&a));
+        assert!(w.editing && w.dirty, "the Sync session was not brought back");
+        assert_eq!((w.cursor, w.edit[0].at), (1, Some(Duration::from_secs(3))));
+        assert_eq!(w.edit[1].text, "two");
+        assert!(w.drafts.is_empty());
+        // Nothing unsaved: nothing kept.
+        w.editing = false;
+        w.dirty = false;
+        w.load_local(&track_ref(&b));
+        assert!(w.drafts.is_empty());
+    }
+
+    /// Karaoke wakes often only while a line is being sung; past its last
+    /// word the next wake is the next line.
+    #[test]
+    fn karaoke_does_not_keep_waking_after_the_last_word() {
+        let w = win_with("[00:01.00]<00:01.00>ka<00:01.50>ra\n[00:30.00]next\n");
+        assert_eq!(w.next_change(Duration::from_millis(1_200)), Some(Duration::from_millis(33)));
+        assert_eq!(w.next_change(Duration::from_secs(10)), Some(Duration::from_secs(20)));
     }
 
     /// Every outcome's message names what matters: what was written or
@@ -2526,7 +2893,7 @@ mod tests {
         w.edit[0].at = Some(Duration::from_secs(1));
         w.commit_edit();
         w.save(&tr);
-        let back = super::super::load(&track, None).unwrap();
+        let back = super::super::load(&track, || None).unwrap();
         assert_eq!(back.lines[0].text, "剣(つるぎ)が");
         assert!(!back.lines[0].overrides_sheet());
         assert!(s.read("song.reading-override.lrc").is_none());
@@ -2536,7 +2903,7 @@ mod tests {
         // time is not taken up by the line that now sits there.
         s.put("song.reading-override.lrc", "[00:01.00]剣(つるぎ)を\n");
         s.put("song.romaji.lrc", "[00:01.00]ken ga\n");
-        let back = super::super::load(&track, None).unwrap();
+        let back = super::super::load(&track, || None).unwrap();
         assert!(!back.lines[0].overrides_sheet(), "an override bound to other text attached");
 
         // Replacing the sheet entirely clears it too.
@@ -2651,7 +3018,7 @@ mod tests {
         assert!(!l.overrides_sheet() && l.romaji.is_none(), "{l:?}");
         w.save(&tr);
         assert!(s.read("song.reading-override.lrc").is_none());
-        let back = super::super::load(&track, None).unwrap();
+        let back = super::super::load(&track, || None).unwrap();
         assert!(!back.lines[0].overrides_sheet());
     }
 
@@ -2799,6 +3166,7 @@ mod tests {
         LyricsWindow {
             finder: fake_finder,
             misses: super::super::miss::Misses::new(s.0.join("lyrics-miss.json")),
+            hits: super::super::hit::Hits::new(s.0.join("lyrics-hit.json")),
             ..Default::default()
         }
     }
@@ -2854,6 +3222,28 @@ mod tests {
         assert!(matches!(w.looked_up.get(&key(&a, "none disk a")), Some(AutoOutcome::NotFound)));
     }
 
+    /// A find is kept on disk, and a later session shows it without asking,
+    /// exactly as the lookup's answer was shown.
+    #[test]
+    fn a_found_track_is_not_looked_up_next_session() {
+        let s = Scratch::new("lookup_hit_disk");
+        let a = s.0.join("a.flac");
+        std::fs::write(&a, b"not audio").unwrap();
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "found disk a"));
+        settle(&mut w);
+        assert!(s.0.join("lyrics-hit.json").exists(), "the find was not kept");
+        let (first, first_status) = (w.lyrics.as_ref().map(|l| l.to_lrc()), w.status.clone());
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "found disk a"));
+        assert!(w.fetch_rx.is_none(), "looked up despite a kept find");
+        assert_eq!(asked("found disk a"), 1);
+        assert_eq!(w.lyrics.as_ref().map(|l| l.to_lrc()), first);
+        assert_eq!(w.status, first_status);
+        assert!(w.dirty, "a kept find is unsaved, as the lookup's answer was");
+        assert!(matches!(w.looked_up.get(&key(&a, "found disk a")), Some(AutoOutcome::Found(_))));
+    }
+
     /// Tags fixed in the same session make the track a new question: it is
     /// looked up again rather than held to the old tags' nothing.
     #[test]
@@ -2898,6 +3288,42 @@ mod tests {
         assert_eq!(asked("fail retry a"), 2);
     }
 
+    /// A paste made while the automatic lookup is still out is the sheet:
+    /// the lookup is stopped, and its answer never replaces the paste or the
+    /// Sync session the paste opened.
+    #[test]
+    fn a_paste_stops_the_lookup_under_way() {
+        let s = Scratch::new("lookup_paste");
+        let a = s.0.join("a.flac");
+        let mut w = lookup_window(&s);
+        w.find_if_missing(titled(&a, "found paste a"));
+        let stop = w.fetch_stop.clone().expect("a lookup under way");
+        w.paste_buf = "mine one
+mine two
+".into();
+        w.take_paste();
+        assert!(stop.load(Ordering::Relaxed), "the lookup was not stopped");
+        assert!(w.fetch_rx.is_none() && w.editing);
+        std::thread::sleep(Duration::from_millis(50));
+        w.poll();
+        assert!(w.editing, "the Sync session was closed under the user");
+        assert_eq!(w.edit[0].text, "mine one");
+        assert_eq!(w.lyrics.as_ref().map(|l| l.lines[0].text.as_str()), Some("mine one"));
+    }
+
+    /// Opening Sync on a sheet while a lookup is out stops the lookup too.
+    #[test]
+    fn a_sync_session_stops_the_lookup_under_way() {
+        let s = Scratch::new("lookup_sync");
+        let a = s.0.join("a.flac");
+        let mut w = lookup_window(&s);
+        w.start_fetch(&titled(&a, "found sync a"));
+        w.lyrics = Some(super::super::parse("x
+y", LyricSource::Online));
+        w.begin_edit();
+        assert!(w.fetch_rx.is_none() && w.fetch_stop.is_none());
+    }
+
     /// Moving to another track stops the old lookup, and its answer is not
     /// recorded against either track.
     #[test]
@@ -2913,4 +3339,10 @@ mod tests {
         assert!(!w.looked_up.contains_key(&key(&a, "found stop a")));
         assert!(matches!(w.looked_up.get(&key(&b, "none stop b")), Some(AutoOutcome::NotFound)));
     }
+}
+
+/// Straight blend of two colours (premultiplied components).
+fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    egui::Color32::from_rgba_premultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
 }

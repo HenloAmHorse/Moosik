@@ -163,7 +163,25 @@ impl Dialog {
             .name("upsample-export".into())
             .spawn(move || {
                 let r = (|| {
-                    let f = Filter::build(rates, keep, phase, Some(&cache), &c).ok_or_else(|| if c.load(Ordering::Relaxed) { "cancelled".to_string() } else { "no certified filter for this rate".to_string() })?;
+                    if c.load(Ordering::Relaxed) {
+                        return Err("cancelled".to_string());
+                    }
+                    let f = match super::play::cached_filter(rates, keep, phase) {
+                        Some(f) => f,
+                        None => {
+                            let built = Arc::new(
+                                Filter::build(rates, keep, phase, Some(&cache), &c).ok_or_else(|| {
+                                    if c.load(Ordering::Relaxed) {
+                                        "cancelled".to_string()
+                                    } else {
+                                        "no certified filter for this rate".to_string()
+                                    }
+                                })?,
+                            );
+                            super::play::remember_filter(built.clone());
+                            built
+                        }
+                    };
                     let how = format!(
                         "Filter ({:?}, {:?} phase): {} taps, passband within ±{:.1e}, stopband {:.1} dB (proven).",
                         f.keep,
@@ -187,5 +205,78 @@ impl Drop for Dialog {
         if let Some((_, cancel, _)) = &self.job {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_tiny_wav(path: &std::path::Path, sr: u32, frames: usize) {
+        let ch = 2u16;
+        let bits = 16u16;
+        let data_bytes = (frames * ch as usize * 2) as u32;
+        let mut b = Vec::with_capacity(44 + data_bytes as usize);
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        b.extend_from_slice(&ch.to_le_bytes());
+        b.extend_from_slice(&sr.to_le_bytes());
+        b.extend_from_slice(&(sr * ch as u32 * 2).to_le_bytes());
+        b.extend_from_slice(&(ch * 2).to_le_bytes());
+        b.extend_from_slice(&bits.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((i as f64 * 0.1).sin() * 8000.0) as i16;
+            b.extend_from_slice(&s.to_le_bytes());
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn r2_6_export_reuses_playback_filter_without_rebuilding() {
+        let root = std::env::temp_dir().join(format!("moosik-r2-6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let play_cache = root.join("play-cache");
+        let export_cache = root.join("export-cache");
+        std::fs::create_dir_all(&play_cache).unwrap();
+        std::fs::create_dir_all(&export_cache).unwrap();
+        let in_wav = root.join("in.wav");
+        let out_wav = root.join("out.wav");
+        write_tiny_wav(&in_wav, 48_000, 256);
+
+        let rates = Rates::new(48_000, 96_000).unwrap();
+        // Warm playback's in-memory filter store until ready.
+        let t_play = std::time::Instant::now();
+        let play_f = loop {
+            if let Some(f) = super::super::play::filter_for(rates, Keep::Stopband, Phase::Linear, &play_cache) {
+                break f;
+            }
+            assert!(t_play.elapsed() < std::time::Duration::from_secs(60), "playback filter build timed out");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(play_f.cert.ok);
+
+        // Export with a fresh empty cache dir: if export reuses playback's filter,
+        // Filter::build is never called and no certificate cache file is written here.
+        let mut dlg = Dialog::new(in_wav);
+        dlg.to = 96_000;
+        dlg.keep = Keep::Stopband;
+        dlg.phase = Phase::Linear;
+        let t_exp = std::time::Instant::now();
+        dlg.start(out_wav.clone(), export_cache.clone());
+        let rx = dlg.job.take().expect("export job spawned").0;
+        let res = rx.recv().expect("export result").expect("export ok");
+        let exp_ms = t_exp.elapsed().as_secs_f64() * 1e3;
+        eprintln!("[r2_6] export finished in {exp_ms:.1} ms, frames_out={}", res.0.frames_out);
+        assert!(res.0.frames_out > 0 && out_wav.is_file());
+        let cert_file = export_cache.join("upsample-certificates.txt");
+        let rebuilt = cert_file.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!rebuilt, "export rebuilt the filter (wrote upsample-certificates.txt) even though playback already held it");
     }
 }

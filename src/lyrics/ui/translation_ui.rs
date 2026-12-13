@@ -2458,7 +2458,7 @@ mod tests {
         std::fs::write(dir.join("song.lrc"), l.to_lrc()).unwrap();
         let outcome = crate::lyrics::save_changes(&song, l, false, false, true);
         assert!(matches!(outcome, crate::lyrics::SaveOutcome::Saved { .. }), "{outcome:?}");
-        let back = crate::lyrics::load(&song, None).unwrap();
+        let back = crate::lyrics::load(&song, || None).unwrap();
         let bytes = std::fs::read(dir.join("song.translation.lrc")).unwrap();
         if dir.parent() == Some(root.as_path()) {
             let _ = std::fs::remove_dir_all(&dir);

@@ -477,7 +477,7 @@ fn weight(channel: usize, channels: usize) -> f64 {
 
 /// Oversampling factor for true peak, and its polyphase filter: a
 /// Kaiser-windowed sinc, 12 taps a phase.
-fn true_peak_filter(rate: u32) -> (usize, Vec<Vec<f64>>) {
+pub(crate) fn true_peak_filter(rate: u32) -> (usize, Vec<Vec<f64>>) {
     let os = if rate <= 96_000 { 4 } else if rate <= 192_000 { 2 } else { 1 };
     if os == 1 {
         return (1, vec![vec![1.0]]);

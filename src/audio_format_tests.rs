@@ -29,9 +29,8 @@ fn common_audio_containers_reach_the_shared_decoder_and_metadata() {
         assert!(!samples.is_empty(), "{name}");
         assert!(samples.iter().any(|&v| v != 0), "{name}");
         assert_eq!(samples.len() % 2, 0, "{name}");
-        if name != "tone-aac.m4a" {
-            assert_eq!(samples.len(), 109_152, "{name}");
-        }
+        // AAC too: its edit list removes the encoder's priming and padding.
+        assert_eq!(samples.len(), 109_152, "{name}");
         let info = audio_probe::probe(&path).expect("audio header");
         assert_eq!(info.lossless, Some(lossless), "{name}");
         assert_eq!(info.sample_rate, Some(48_000), "{name}");

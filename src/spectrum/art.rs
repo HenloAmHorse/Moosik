@@ -90,9 +90,7 @@ impl ArtSettingsStore {
     pub fn load() -> Self {
         // Through the spectrum's one profile reader, which a test build never
         // lets reach the disk.
-        super::read_profile_text("art_settings.json", Self::settings_path)
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        super::read_profile("art_settings.json", Self::settings_path).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -103,7 +101,7 @@ impl ArtSettingsStore {
         let path = Self::settings_path();
         if let Some(p) = path.parent() { let _ = std::fs::create_dir_all(p); }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            let _ = crate::write_atomic(&path, json);
         }
     }
 

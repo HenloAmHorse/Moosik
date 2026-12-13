@@ -195,12 +195,12 @@ fn release_codec_screen() {
                     PreMessage::Aborted => panic!("aborted"),
                     PreMessage::HpUnavailable { reason, .. } => panic!("a Standard run reported High-accuracy GPU: {reason}"),
                 };
-                let (codes, nf) = (frames.codes.clone(), frames.frames);
+                let (codes, nf) = (frames.storage.to_vec_u16(), frames.frames);
                 assert_eq!(frames.max_code, V4_MAX_CODE);
                 // Production v4 bytes and decode (full checked path).
                 let v4 = frames.to_v4();
                 let back = decode_with(&v4, bars, MAX_BAR_COUNT, Limits::default()).unwrap();
-                assert_eq!(back.codes, codes);
+                assert_eq!(back.storage.to_vec_u16(), codes);
                 let mut out = json!({"fixture":kind,"arm":name,"bars":bars,"frames":nf,
                     "raw_u16_bytes":codes.len()*2,"v4_bytes":v4.len()});
                 let mut v4_enc = Vec::new();

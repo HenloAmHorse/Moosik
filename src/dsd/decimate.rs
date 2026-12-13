@@ -21,6 +21,8 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::dop::DSD_SILENCE;
 use super::DsdReader;
@@ -312,6 +314,35 @@ pub struct DsdPcmSource<R: Read + Seek> {
     outbuf: Vec<f32>,
     out_pos: usize,
     eof: bool,
+    /// The cascade's phase counter at this file's frame 0, mod 2^halvings:
+    /// 0 for a fresh decode, the predecessor's end phase for a continued one.
+    grid: u64,
+    /// Set once this source's filter state stops being the one a
+    /// [`Continuity`] taken from it describes (a seek, a read error, a
+    /// continuation that fell back). Shared with whoever continues it.
+    off_grid: Arc<AtomicBool>,
+    /// The predecessor's `off_grid`, for a continued source: checked once,
+    /// before the first input is decimated (see `pump`).
+    prev_off_grid: Option<Arc<AtomicBool>>,
+    /// Whether that check has been made (or there is nothing to check).
+    link_checked: bool,
+}
+
+/// What a following track needs to continue this one's filters across a
+/// gapless join (see [`DsdPcmSource::continue_from`]). Taken on the control
+/// thread before the source is handed to the mixer.
+#[derive(Clone)]
+pub struct Continuity {
+    dsd_rate: u32,
+    channels: usize,
+    halvings: usize,
+    frames: u64,
+    grid: u64,
+    /// Whole bytes per channel (sample count a multiple of 8) and not
+    /// truncated: only then is the file's end a byte boundary the next file
+    /// can continue from.
+    whole: bool,
+    off_grid: Arc<AtomicBool>,
 }
 
 pub type DsdFilePcmSource = DsdPcmSource<BufReader<File>>;
@@ -330,8 +361,13 @@ pub fn open_pcm_source_file(f: std::fs::File, target_rate: u32) -> Result<DsdFil
 impl<R: Read + Seek> DsdPcmSource<R> {
     pub fn new(reader: DsdReader<R>, target_rate: u32) -> Result<Self, String> {
         let info = reader.info().clone();
-        let channels = info.channels as usize;
         let halvings = halvings_for(info.sample_rate, target_rate);
+        Self::with_halvings(reader, halvings as usize)
+    }
+
+    fn with_halvings(reader: DsdReader<R>, halvings: usize) -> Result<Self, String> {
+        let info = reader.info().clone();
+        let channels = info.channels as usize;
         let out_rate = info.sample_rate / (8 << halvings);
         if out_rate == 0 {
             return Err("DSD rate too low to decimate".into());
@@ -356,7 +392,105 @@ impl<R: Read + Seek> DsdPcmSource<R> {
             outbuf: Vec::with_capacity(4096 * channels),
             out_pos: 0,
             eof: false,
+            grid: 0,
+            off_grid: Arc::new(AtomicBool::new(false)),
+            prev_off_grid: None,
+            link_checked: true,
         })
+    }
+
+    /// This source's state for a gapless successor. Call before the source
+    /// is handed to the mixer.
+    pub fn continuity(&self) -> Continuity {
+        let info = self.reader.info();
+        Continuity {
+            dsd_rate: info.sample_rate,
+            channels: self.channels,
+            halvings: self.cascade.len(),
+            frames: info.total_frames(),
+            grid: self.grid,
+            whole: info.sample_count % 8 == 0 && !info.is_truncated(),
+            off_grid: Arc::clone(&self.off_grid),
+        }
+    }
+
+    /// Continue the decimator of the track before (`prev`, read again through
+    /// `prev_reader`) instead of starting from silence, so that the PCM of the
+    /// two files played back to back is bit for bit the PCM of their
+    /// concatenated DSD decoded in one go.
+    ///
+    /// Every filter here is FIR, so the state at the end of `prev` is a
+    /// function of its last few thousand frames and of the cascade's phase
+    /// counter: a fresh decoder run over a tail that starts where that
+    /// counter is 0 ends in exactly the state the real one did. That replay
+    /// runs here, on the caller's thread; the audio thread only does one
+    /// atomic load before its first output (`pump`).
+    ///
+    /// Returns false, leaving this source exactly as `new` made it, unless
+    /// both files have the same DSD rate, channel count and decimation, the
+    /// predecessor ends on a whole byte, was decoded from its start without
+    /// a seek or read error, and is long enough to replay. If the predecessor
+    /// is seeked after this (before this source produces anything), this
+    /// source drops the carried state on its first `pump` and plays as a
+    /// fresh decode.
+    pub fn continue_from<R2: Read + Seek>(&mut self, prev_reader: DsdReader<R2>, prev: &Continuity) -> bool {
+        // Only a source that is still exactly as `new` made it.
+        if self.off_grid.load(Ordering::Acquire)
+            || self.prev_off_grid.is_some()
+            || self.reader.frames_read() != 0
+            || self.in_len != 0
+        {
+            return false;
+        }
+        let pi = prev_reader.info();
+        if prev.dsd_rate != self.reader.info().sample_rate
+            || prev.channels != self.channels
+            || prev.halvings != self.cascade.len()
+            || !prev.whole
+            || pi.sample_rate != prev.dsd_rate
+            || pi.channels as usize != prev.channels
+            || pi.total_frames() != prev.frames
+            || prev.off_grid.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let m = 1u64 << prev.halvings;
+        // Frames of real input after which every ring holds only real data:
+        // stage 1 needs 16 bytes, half-band stage k needs 63 inputs, each of
+        // which costs 2^k frames (15 + 63·(2^K − 1) exactly; this is more).
+        let need = S1_BYTES as u64 + HB_TAPS as u64 * m;
+        // First frame at which the predecessor's phase counter is 0.
+        let r0 = (m - prev.grid % m) % m;
+        if prev.frames < r0 + need {
+            return false;
+        }
+        let start = r0 + (prev.frames - need - r0) / m * m;
+        let Ok(mut replay) = DsdPcmSource::with_halvings(prev_reader, prev.halvings) else { return false };
+        if replay.reader.seek_to_frame(start).is_err() {
+            return false;
+        }
+        for _ in replay.by_ref() {}
+        if replay.off_grid.load(Ordering::Relaxed) || replay.reader.frames_read() != prev.frames {
+            return false;
+        }
+        self.hist = replay.hist;
+        self.cascade = replay.cascade;
+        self.grid = (prev.grid + prev.frames) % m;
+        self.prev_off_grid = Some(Arc::clone(&prev.off_grid));
+        self.link_checked = false;
+        true
+    }
+
+    /// The filters back to the state `new` primes them with.
+    fn reset_filters(&mut self) {
+        for h in self.hist.iter_mut() {
+            h.reset();
+        }
+        for stage in self.cascade.iter_mut() {
+            for hb in stage.iter_mut() {
+                hb.reset();
+            }
+        }
     }
 
     pub fn out_rate(&self) -> u32 { self.out_rate }
@@ -380,15 +514,12 @@ impl<R: Read + Seek> DsdPcmSource<R> {
         let info = self.reader.info();
         // Reader frames are bytes-per-channel = 8 DSD samples.
         let frame = (pos.as_secs_f64() * info.sample_rate as f64 / 8.0) as u64;
+        // Off the grid a successor may have been primed for, and no carried
+        // state to check any more: the filters restart below either way.
+        self.off_grid.store(true, Ordering::Release);
+        self.link_checked = true;
         self.reader.seek_to_frame(frame)?;
-        for h in self.hist.iter_mut() {
-            h.reset();
-        }
-        for stage in self.cascade.iter_mut() {
-            for hb in stage.iter_mut() {
-                hb.reset();
-            }
-        }
+        self.reset_filters();
         self.in_pos = 0;
         self.in_len = 0;
         self.outbuf.clear();
@@ -400,6 +531,18 @@ impl<R: Read + Seek> DsdPcmSource<R> {
     /// Process buffered input frames until the out queue has something or
     /// input is exhausted.
     fn pump(&mut self) {
+        if !self.link_checked {
+            // A continued source, before its first input: if the track before
+            // was seeked after this one was primed, its end is not the state
+            // the priming replayed, so play as a fresh decode (and say so to
+            // any successor). One atomic load; no allocation, no lock.
+            self.link_checked = true;
+            if self.prev_off_grid.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                self.reset_filters();
+                self.grid = 0;
+                self.off_grid.store(true, Ordering::Release);
+            }
+        }
         self.outbuf.clear();
         self.out_pos = 0;
         while self.outbuf.is_empty() {
@@ -408,12 +551,18 @@ impl<R: Read + Seek> DsdPcmSource<R> {
                     return;
                 }
                 match self.reader.read_frames(&mut self.inbuf) {
-                    Ok(0) | Err(_) => { self.eof = true; return; }
+                    Ok(0) => { self.eof = true; return; }
+                    Err(_) => {
+                        self.off_grid.store(true, Ordering::Release);
+                        self.eof = true;
+                        return;
+                    }
                     Ok(n) => { self.in_len = n * self.channels; self.in_pos = 0; }
                 }
             }
             let ch = self.channels;
-            if ch == 2 && self.cascade.len() == 1 {
+            let fast = fast_paths();
+            if fast && ch == 2 && self.cascade.len() == 1 {
                 let [h0, h1] = &mut self.hist[0..2] else { unreachable!() };
                 let [s0_0, s0_1] = &mut self.cascade[0][0..2] else { unreachable!() };
                 while self.in_pos + 2 <= self.in_len {
@@ -429,7 +578,7 @@ impl<R: Read + Seek> DsdPcmSource<R> {
                         self.outbuf.push(y1);
                     }
                 }
-            } else if ch == 2 && self.cascade.len() == 2 {
+            } else if fast && ch == 2 && self.cascade.len() == 2 {
                 let [h0, h1] = &mut self.hist[0..2] else { unreachable!() };
                 let [st0, st1] = &mut self.cascade[0..2] else { unreachable!() };
                 let [s0_0, s0_1] = &mut st0[0..2] else { unreachable!() };
@@ -447,6 +596,33 @@ impl<R: Read + Seek> DsdPcmSource<R> {
                     let v1 = self.stage1.push_eval(h1, b1);
                     if let Some(m1) = s0_1.push(v1, &self.hb_coeffs)
                         && let Some(y1) = s1_1.push(m1, &self.hb_coeffs)
+                    {
+                        self.outbuf.push(y1);
+                    }
+                }
+            } else if fast && ch == 2 && self.cascade.len() == 3 {
+                // DSD256 → 176.4k (the default fallback): the 2-stage path
+                // above with one more halving, same order of operations.
+                let [h0, h1] = &mut self.hist[0..2] else { unreachable!() };
+                let [st0, st1, st2] = &mut self.cascade[0..3] else { unreachable!() };
+                let [s0_0, s0_1] = &mut st0[0..2] else { unreachable!() };
+                let [s1_0, s1_1] = &mut st1[0..2] else { unreachable!() };
+                let [s2_0, s2_1] = &mut st2[0..2] else { unreachable!() };
+                while self.in_pos + 2 <= self.in_len {
+                    let b0 = self.inbuf[self.in_pos];
+                    let b1 = self.inbuf[self.in_pos + 1];
+                    self.in_pos += 2;
+                    let v0 = self.stage1.push_eval(h0, b0);
+                    if let Some(m0) = s0_0.push(v0, &self.hb_coeffs)
+                        && let Some(n0) = s1_0.push(m0, &self.hb_coeffs)
+                        && let Some(y0) = s2_0.push(n0, &self.hb_coeffs)
+                    {
+                        self.outbuf.push(y0);
+                    }
+                    let v1 = self.stage1.push_eval(h1, b1);
+                    if let Some(m1) = s0_1.push(v1, &self.hb_coeffs)
+                        && let Some(n1) = s1_1.push(m1, &self.hb_coeffs)
+                        && let Some(y1) = s2_1.push(n1, &self.hb_coeffs)
                     {
                         self.outbuf.push(y1);
                     }
@@ -479,6 +655,21 @@ impl<R: Read + Seek> DsdPcmSource<R> {
         }
     }
 }
+
+/// Whether `pump` may take its stereo fast paths. Always on in the product;
+/// a test can turn them off on its own thread to get the generic per-channel
+/// loop as the reference the fast paths must match bit for bit.
+#[cfg(not(test))]
+#[inline(always)]
+fn fast_paths() -> bool { true }
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_GENERIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fast_paths() -> bool { !FORCE_GENERIC.with(|f| f.get()) }
 
 impl<R: Read + Seek> Iterator for DsdPcmSource<R> {
     type Item = f32;
@@ -538,6 +729,73 @@ mod tests {
         // 48k-family lands on its own integer sub-multiples.
         assert_eq!(analysis_rate_for(3_072_000, 176_400), 192_000);
         assert_eq!(analysis_rate_for(3_072_000, 352_800), 384_000);
+    }
+
+    /// Run `f` with `pump`'s stereo fast paths off (this thread only).
+    fn with_generic_pump<T>(f: impl FnOnce() -> T) -> T {
+        super::FORCE_GENERIC.with(|g| g.set(true));
+        let out = f();
+        super::FORCE_GENERIC.with(|g| g.set(false));
+        out
+    }
+
+    #[test]
+    fn stereo_fast_paths_match_generic_pump_bit_for_bit() {
+        use std::time::Duration;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next_u8 = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 56) as u8
+        };
+        // Every DSD rate to both targets, so every cascade length the player
+        // can build (the fast paths among them) is compared.
+        let mut lengths = std::collections::BTreeSet::new();
+        for &(rate, target) in &[
+            (DSD64_RATE, 352_800u32), (DSD64_RATE, 176_400),
+            (DSD64_RATE * 2, 352_800), (DSD64_RATE * 2, 176_400),
+            (DSD64_RATE * 4, 352_800), (DSD64_RATE * 4, 176_400),
+            (DSD64_RATE * 8, 176_400),
+        ] {
+            let n_bytes = 12_288usize;
+            let ch_bytes: Vec<Vec<u8>> = (0..2)
+                .map(|_| (0..n_bytes).map(|_| next_u8()).collect())
+                .collect();
+            let fast_src = source_from_bytes(&ch_bytes, rate, target);
+            lengths.insert(fast_src.cascade.len());
+
+            // Whole stream.
+            let fast: Vec<u32> = fast_src.map(f32::to_bits).collect();
+            let generic: Vec<u32> = with_generic_pump(|| {
+                source_from_bytes(&ch_bytes, rate, target).map(f32::to_bits).collect()
+            });
+            assert!(fast.len() > 100, "only {} samples (rate={rate})", fast.len());
+            assert_eq!(fast, generic, "full-stream mismatch rate={rate} target={target}");
+
+            // Partial read, seeks at 65% and 25%, then drain. Each source is
+            // pulled with the switch set for it.
+            let total_dur = Duration::from_secs_f64(n_bytes as f64 * 8.0 / rate as f64);
+            let pull = |generic: bool| -> Vec<u32> {
+                let run = || {
+                    let mut src = source_from_bytes(&ch_bytes, rate, target);
+                    let mut got: Vec<u32> = (0..999)
+                        .map_while(|_| src.next().map(f32::to_bits))
+                        .collect();
+                    for &frac in &[0.65, 0.25] {
+                        src.seek_to_time(total_dur.mul_f64(frac)).unwrap();
+                        got.extend((0..601).map_while(|_| src.next().map(f32::to_bits)));
+                    }
+                    got.extend(src.map(f32::to_bits));
+                    got
+                };
+                if generic { with_generic_pump(run) } else { run() }
+            };
+            assert_eq!(pull(false), pull(true), "post-seek mismatch rate={rate} target={target}");
+        }
+        for fast_path in [1, 2, 3] {
+            assert!(lengths.contains(&fast_path), "no case reached the {fast_path}-stage path: {lengths:?}");
+        }
     }
 
     #[test]
@@ -1378,5 +1636,264 @@ mod tests {
                 secs, old_ms[2], new_ms[2], old_ms[2] / new_ms[2], (1.0 - new_ms[2] / old_ms[2]) * 100.0
             );
         }
+    }
+
+    // ── gapless continuity (r5) ─────────────────────────────────────────────
+
+    /// The containers the tests build: DSF (LSB-first, block-padded) and DFF
+    /// (MSB-first, interleaved).
+    #[derive(Clone, Copy, Debug)]
+    enum Box2 { Dsf, Dff }
+
+    /// Per-channel byte streams (MSB-first temporal) as a file. `cut_bits`
+    /// declares that many fewer samples than the bytes hold (a file that does
+    /// not end on a whole byte; DSF only).
+    fn container(kind: Box2, ch_bytes: &[Vec<u8>], rate: u32, cut_bits: u64) -> Vec<u8> {
+        let frames = ch_bytes[0].len();
+        match kind {
+            Box2::Dsf => {
+                let bs = 4096usize;
+                let rows = frames.div_ceil(bs);
+                let blocks: Vec<Vec<Vec<u8>>> = (0..rows)
+                    .map(|k| {
+                        ch_bytes
+                            .iter()
+                            .map(|b| {
+                                let mut row: Vec<u8> = b[k * bs..((k + 1) * bs).min(frames)]
+                                    .iter()
+                                    .map(|x| x.reverse_bits())
+                                    .collect();
+                                row.resize(bs, 0);
+                                row
+                            })
+                            .collect()
+                    })
+                    .collect();
+                make_dsf(
+                    ch_bytes.len() as u32, rate, 1,
+                    frames as u64 * 8 - cut_bits, bs as u32, &blocks, None,
+                )
+            }
+            Box2::Dff => {
+                assert_eq!(cut_bits, 0);
+                let audio: Vec<u8> = (0..frames)
+                    .flat_map(|f| ch_bytes.iter().map(move |b| b[f]))
+                    .collect();
+                super::super::tests::make_dff(ch_bytes.len() as u16, rate, b"DSD ", &audio, None)
+            }
+        }
+    }
+
+    fn reader_of(file: &[u8]) -> DsdReader<Cursor<Vec<u8>>> {
+        let info = if &file[..4] == b"DSD " {
+            parse_dsf(&mut Cursor::new(file)).unwrap()
+        } else {
+            super::super::parse_dff(&mut Cursor::new(file)).unwrap()
+        };
+        DsdReader::new(Cursor::new(file.to_vec()), info).unwrap()
+    }
+
+    fn fresh(file: &[u8], target: u32) -> DsdPcmSource<Cursor<Vec<u8>>> {
+        DsdPcmSource::new(reader_of(file), target).unwrap()
+    }
+
+    fn bits(v: impl IntoIterator<Item = f32>) -> Vec<u32> {
+        v.into_iter().map(f32::to_bits).collect()
+    }
+
+    /// Busy, deterministic DSD bytes: a first-order sigma-delta of a tone plus
+    /// xorshift dither, different per channel and per seed.
+    fn payload(channels: usize, frames: usize, seed: u64) -> Vec<Vec<u8>> {
+        (0..channels)
+            .map(|c| {
+                let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (c as u64 + 1);
+                let (mut acc, mut y) = (0.0f64, 0.0f64);
+                (0..frames)
+                    .map(|i| {
+                        let mut b = 0u8;
+                        for k in 0..8 {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            let t = (i * 8 + k) as f64 / 2_822_400.0;
+                            let d = (x >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+                            acc += 0.45 * (std::f64::consts::TAU * (997.0 + 211.0 * c as f64) * t).sin()
+                                + 0.05 * d - y;
+                            y = if acc >= 0.0 { 1.0 } else { -1.0 };
+                            b = (b << 1) | (y > 0.0) as u8; // MSB-first temporal
+                        }
+                        b
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn slice(p: &[Vec<u8>], a: usize, b: usize) -> Vec<Vec<u8>> {
+        p.iter().map(|c| c[a..b].to_vec()).collect()
+    }
+
+    /// Two or three files cut from one DSD stream, played back to back with
+    /// each continuing the one before, are bit for bit the PCM of the whole
+    /// stream decoded in one go — on every decimation depth (÷8 … ÷128), the
+    /// stereo fast paths and the generic loop, both containers, odd cut
+    /// points that leave the half-band cascade mid-phase, and a 48k-family
+    /// rate. Today's behaviour (each file a fresh decoder) is measured too,
+    /// so the test shows the difference it removes.
+    #[test]
+    fn a_continued_join_is_the_continuous_decode_bit_for_bit() {
+        let cases: &[(u32, u32, usize, Box2, &[usize])] = &[
+            (DSD64_RATE, 176_400, 2, Box2::Dsf, &[9_001, 7_777]),
+            (DSD64_RATE, 352_800, 2, Box2::Dsf, &[8_193, 5_000]),
+            (DSD64_RATE, 176_400, 2, Box2::Dff, &[9_003, 6_001, 7_005]),
+            (2 * DSD64_RATE, 176_400, 2, Box2::Dsf, &[10_007, 4_099, 6_003]),
+            (4 * DSD64_RATE, 176_400, 2, Box2::Dsf, &[12_005, 9_011]),
+            (8 * DSD64_RATE, 176_400, 2, Box2::Dsf, &[14_001, 6_013, 5_003]),
+            (DSD64_RATE, 176_400, 1, Box2::Dsf, &[9_001, 7_777]),
+            (2 * DSD64_RATE, 176_400, 3, Box2::Dff, &[8_001, 6_007]),
+            (3_072_000, 176_400, 2, Box2::Dsf, &[9_005, 7_003]),
+        ];
+        let mut report = Vec::new();
+        for (n, &(rate, target, ch, kind, parts)) in cases.iter().enumerate() {
+            let total: usize = parts.iter().sum();
+            let p = payload(ch, total, n as u64 + 1);
+            let whole = bits(fresh(&container(kind, &p, rate, 0), target));
+
+            let mut files = Vec::new();
+            let mut at = 0;
+            for &len in parts {
+                files.push(container(kind, &slice(&p, at, at + len), rate, 0));
+                at += len;
+            }
+            let mut joined = Vec::new();
+            let mut today = Vec::new();
+            let mut prev: Option<(&Vec<u8>, Continuity)> = None;
+            for f in &files {
+                today.extend(bits(fresh(f, target)));
+                let mut src = fresh(f, target);
+                if let Some((pf, cont)) = &prev {
+                    assert!(src.continue_from(reader_of(pf), cont), "case {n}: a matching successor continues");
+                }
+                prev = Some((f, src.continuity()));
+                joined.extend(bits(src));
+            }
+            assert_eq!(joined.len(), whole.len(), "case {n}: sample count");
+            let first_bad = joined.iter().zip(&whole).position(|(a, b)| a != b);
+            assert_eq!(first_bad, None, "case {n}: joined differs from the continuous decode");
+            let differ = today.iter().zip(&whole).filter(|(a, b)| a != b).count();
+            report.push(format!(
+                "case {n}: {} Hz {ch} ch {kind:?} → {} Hz, parts {parts:?}: {} samples, today {} vs {} samples, {differ} differ",
+                rate, fresh(&files[0], target).out_rate(), whole.len(), today.len(), whole.len()
+            ));
+        }
+        for r in report {
+            eprintln!("{r}");
+        }
+    }
+
+    /// Every case that must not continue plays exactly as today: a fresh
+    /// decode of the file, bit for bit.
+    #[test]
+    fn every_fallback_plays_exactly_as_today() {
+        let t = 176_400;
+        let pa = payload(2, 9_001, 11);
+        let pb = payload(2, 7_777, 12);
+        let a = container(Box2::Dsf, &pa, DSD64_RATE, 0);
+        let b = container(Box2::Dsf, &pb, DSD64_RATE, 0);
+        let today_b = bits(fresh(&b, t));
+        let check = |what: &str, src: DsdPcmSource<Cursor<Vec<u8>>>| {
+            assert_eq!(bits(src), today_b, "{what}: not today's output");
+        };
+        let refuse = |what: &str, prev_file: &[u8], cont: &Continuity, next: &[u8], next_target: u32| {
+            let mut src = fresh(next, next_target);
+            assert!(!src.continue_from(reader_of(prev_file), cont), "{what}: continued");
+            src
+        };
+
+        // Sanity: the matching case does continue, and changes the output.
+        let mut ok = fresh(&b, t);
+        assert!(ok.continue_from(reader_of(&a), &fresh(&a, t).continuity()));
+        assert_ne!(bits(ok), today_b, "a continued decode differs from a fresh one");
+
+        // 1. First track: nothing to continue from.
+        check("first track", fresh(&b, t));
+
+        // 2. A different DSD rate before (same PCM rate after decimation).
+        let a128 = container(Box2::Dsf, &payload(2, 18_002, 13), 2 * DSD64_RATE, 0);
+        check("different DSD rate", refuse("different DSD rate", &a128, &fresh(&a128, t).continuity(), &b, t));
+
+        // 3. A different channel count before.
+        let a1 = container(Box2::Dsf, &payload(1, 9_001, 14), DSD64_RATE, 0);
+        check("different channels", refuse("different channels", &a1, &fresh(&a1, t).continuity(), &b, t));
+
+        // 4. A different decimation (the fallback rate changed between tracks).
+        let r = refuse("different PCM rate", &a, &fresh(&a, 352_800).continuity(), &b, t);
+        check("different PCM rate", r);
+
+        // 5. The track before was seeked before the successor was queued.
+        let mut sa = fresh(&a, t);
+        sa.seek_to_time(std::time::Duration::from_millis(5)).unwrap();
+        check("seeked before queueing", refuse("seeked before queueing", &a, &sa.continuity(), &b, t));
+        // …or its continuity was taken first and then it was seeked.
+        let mut sa = fresh(&a, t);
+        let cont = sa.continuity();
+        sa.seek_to_time(std::time::Duration::from_millis(5)).unwrap();
+        check("seeked after continuity", refuse("seeked after continuity", &a, &cont, &b, t));
+
+        // 6. Seeked after the successor was primed: the successor drops the
+        //    carried state at its first output and plays as today.
+        let mut sa = fresh(&a, t);
+        let mut sb = fresh(&b, t);
+        assert!(sb.continue_from(reader_of(&a), &sa.continuity()));
+        let _ = sa.next();
+        sa.seek_to_time(std::time::Duration::from_millis(5)).unwrap();
+        let next_cont = sb.continuity();
+        check("seeked after priming", sb);
+        // …and the track after it does not continue the abandoned grid.
+        let c = container(Box2::Dsf, &payload(2, 6_003, 15), DSD64_RATE, 0);
+        let today_c = bits(fresh(&c, t));
+        let mut sc = fresh(&c, t);
+        // (Its first pump ran inside `check`, which set the flag.)
+        assert!(!sc.continue_from(reader_of(&b), &next_cont), "a fallen-back predecessor was continued");
+        assert_eq!(bits(sc), today_c, "after a fallen-back predecessor: not today's output");
+
+        // 7. The successor itself is seeked: same as seeking a fresh decode.
+        let at = std::time::Duration::from_millis(3);
+        let mut want = fresh(&b, t);
+        want.seek_to_time(at).unwrap();
+        let mut sb = fresh(&b, t);
+        assert!(sb.continue_from(reader_of(&a), &fresh(&a, t).continuity()));
+        sb.seek_to_time(at).unwrap();
+        assert_eq!(bits(sb), bits(want), "a seeked successor is not a seeked fresh decode");
+
+        // 8. A track before that is too short to replay its filter state.
+        let short = container(Box2::Dsf, &payload(2, 100, 16), DSD64_RATE, 0);
+        check("short predecessor", refuse("short predecessor", &short, &fresh(&short, t).continuity(), &b, t));
+
+        // 9. A track before that does not end on a whole byte.
+        let ragged = container(Box2::Dsf, &pa, DSD64_RATE, 3);
+        check("ragged end", refuse("ragged end", &ragged, &fresh(&ragged, t).continuity(), &b, t));
+
+        // 10. A successor that has already produced output is not re-primed.
+        let mut started = fresh(&b, t);
+        let first = started.next().unwrap();
+        assert!(!started.continue_from(reader_of(&a), &fresh(&a, t).continuity()));
+        let mut rest = vec![first.to_bits()];
+        rest.extend(bits(started));
+        assert_eq!(rest, today_b, "an already-started successor: not today's output");
+
+        // 11. The predecessor's file is not the one its continuity describes.
+        let other = container(Box2::Dsf, &payload(2, 9_002, 17), DSD64_RATE, 0);
+        check("wrong file", refuse("wrong file", &other, &fresh(&a, t).continuity(), &b, t));
+
+        // The same refusals hold on the generic loop.
+        with_generic_pump(|| {
+            check("generic first track", fresh(&b, t));
+            let mut sa = fresh(&a, t);
+            let mut sb = fresh(&b, t);
+            assert!(sb.continue_from(reader_of(&a), &sa.continuity()));
+            sa.seek_to_time(std::time::Duration::from_millis(5)).unwrap();
+            check("generic seeked after priming", sb);
+        });
     }
 }

@@ -242,6 +242,7 @@ pub fn words(text: &str) -> Vec<Word> {
             None => w.analyse(&written),
         }
     }
+    w.flush_held();
     let mut out = w.out;
     for w in &mut out {
         if w.jp { w.romaji = tidy(&w.romaji); }
@@ -275,8 +276,22 @@ impl Words {
         }
     }
 
+    /// Restore a trailing `っ` that had no following Japanese word to geminate
+    /// (e.g. `痛っ`, `あっ！`) back onto the preceding word's kana so furigana
+    /// alignment preserves the final `っ`.
+    fn flush_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let tail = std::mem::take(&mut self.held);
+        if let Some(last) = self.out.iter_mut().rev().find(|w| w.jp) {
+            last.kana.push_str(&tail);
+        }
+    }
+
     fn plain(&mut self, s: &str) {
         if !s.is_empty() {
+            self.flush_held();
             self.push(Word { text: s.into(), romaji: kana_to_romaji(s), kana: String::new(), jp: false }, false);
         }
     }
@@ -293,8 +308,10 @@ impl Words {
         let mut cursor = 0;
         for t in tokens.iter_mut() {
             let okurigana = std::mem::take(&mut self.after_furigana) && t.byte_start == 0;
-            self.plain(&text[cursor..t.byte_start]);
-            cursor = t.byte_end;
+            if let Some(gap) = text.get(cursor..t.byte_start) {
+                self.plain(gap);
+            }
+            cursor = t.byte_end.min(text.len());
             let surface = t.surface.to_string();
             let d = t.details();
             // IPADIC: pos, pos1, pos2, pos3, conj type, conj form, base,
@@ -315,9 +332,17 @@ impl Words {
             // "kawai ta". After a noun they are words of their own: 学生です
             // → "gakusei desu", の為 → "no tame".
             let inflects = matches!(self.prev_pos.as_str(), "動詞" | "形容詞" | "助動詞");
+            // Never merge a kanji-bearing suffix (e.g. 達) onto a word with
+            // sheet furigana (e.g. 剣(つるぎ)), or `ruby()`'s sheet-furigana
+            // branch would drop the suffix's reading.
+            let prev_sheet_furi = self.out.last().is_some_and(|w| {
+                w.text.contains(['(', '（']) && chunks(&w.text).iter().any(|c| c.1.is_some())
+            });
             let attach = (known
                 && ((inflects && (d[0] == "助動詞" || d[1] == "接続助詞" || d[1] == "非自立"))
-                    || (d[1] == "接尾" && self.prev_pos != "助詞")))
+                    || (d[1] == "接尾"
+                        && self.prev_pos != "助詞"
+                        && !(prev_sheet_furi && surface.chars().any(is_kanji)))))
                 // A stray small kana or long mark is the tail of the word
                 // before: はぁ, not "ha a".
                 || surface.starts_with(['ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ー'])
@@ -325,9 +350,12 @@ impl Words {
                     && surface.chars().all(|c| matches!(c, '\u{3041}'..='\u{3096}')));
             let pos = if known { d[0].to_string() } else { String::new() };
             let jp = is_japanese(&surface);
+            if !jp {
+                self.flush_held();
+            }
 
-            let mut kana = std::mem::take(&mut self.held) + kana;
-            if kana.ends_with('っ') || kana.ends_with('ッ') {
+            let mut kana = if jp { std::mem::take(&mut self.held) + kana } else { kana.to_string() };
+            if jp && (kana.ends_with('っ') || kana.ends_with('ッ')) {
                 kana.pop();
                 self.held.push('っ');
             }
@@ -336,7 +364,9 @@ impl Words {
             self.seen_jp |= jp;
             self.prev_pos = pos;
         }
-        self.plain(&text[cursor..]);
+        if let Some(tail) = text.get(cursor..) {
+            self.plain(tail);
+        }
     }
 }
 
@@ -389,6 +419,18 @@ fn align_with(words: &[Word], romaji: &str, open: &dyn Fn(&Word) -> bool) -> Opt
                 Some(c[span[0]..span[1]].iter().collect())
             }
         }).collect();
+    }
+    // Reject hopeless length gaps early and bound the DP table so a malformed
+    // multi-kilobyte lyric line falls back cleanly instead of exhausting RAM.
+    if n > m && (n - m) * 2 > n {
+        return None;
+    }
+    if free_at.is_empty() && n.abs_diff(m) * 2 > n.max(m) {
+        return None;
+    }
+    const MAX_ALIGN_CELLS: usize = 1_000_000;
+    if (n + 1).saturating_mul(m + 1) > MAX_ALIGN_CELLS {
+        return None;
     }
     // Inserting a given letter costs nothing where an open word sits.
     let ins = |i: usize| usize::from(!free_at.contains(&i));
@@ -951,5 +993,36 @@ mod tests {
         assert!(!has_kana("编曲 作词"));
         assert!(has_kana("渇いた心"));
         assert!(!has_kana("ーー"));
+    }
+
+    #[test]
+    fn align_caps_dp_allocation_on_oversized_lines() {
+        let big = "さくら".repeat(4_000);
+        let ws = vec![Word { text: big, romaji: "sakura".repeat(4_000), kana: "さくら".repeat(4_000), jp: true }];
+        let romaji = "sakura".repeat(3_999) + "xxx";
+        assert_eq!(align(&ws, &romaji), None);
+    }
+
+    #[test]
+    fn trailing_sokuon_is_kept_in_kana_for_furigana() {
+        let ws = words("痛っ");
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].kana, "いたっ");
+        assert_eq!(ruby(&ws[0], None), vec![(s("痛"), Some(s("いた"))), (s("っ"), None)]);
+        let ws2 = words("あっ！");
+        assert_eq!(ws2[0].kana, "あっ");
+    }
+
+    #[test]
+    fn kanji_suffix_after_sheet_furigana_keeps_its_own_reading() {
+        // `的` is tagged as 接尾 (suffix) by IPADIC; it must not merge into the
+        // sheet-furigana word or `ruby()` would drop its reading (`てき`).
+        let ws = words("剣(つるぎ)的");
+        let shown: Vec<_> = ws.iter().flat_map(|w| ruby(w, None)).collect();
+        assert_eq!(shown, vec![(s("剣"), Some(s("つるぎ"))), (s("的"), Some(s("てき")))]);
+        let ws2 = words("剣(つるぎ)達");
+        let shown2: Vec<_> = ws2.iter().flat_map(|w| ruby(w, None)).collect();
+        assert_eq!(shown2[0], (s("剣"), Some(s("つるぎ"))));
+        assert!(shown2.iter().any(|(t, r)| t == "達" && r.is_some()), "{shown2:?}");
     }
 }

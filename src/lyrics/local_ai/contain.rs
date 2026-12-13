@@ -454,7 +454,10 @@ pub fn spawn_in(spec: &Spec, job: &Job) -> Result<Proc, String> {
     // The attribute list: the job, and exactly the three handles to inherit.
     let mut size = 0usize;
     unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
-    let mut list = vec![0u8; size];
+    if size == 0 {
+        return refuse("its attribute list size could not be queried", unsafe { GetLastError() });
+    }
+    let mut list = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
     let lp = list.as_mut_ptr() as *mut core::ffi::c_void;
     if unsafe { InitializeProcThreadAttributeList(lp, 2, 0, &mut size) } == 0 {
         return refuse("its attribute list could not be prepared", unsafe { GetLastError() });

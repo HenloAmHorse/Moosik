@@ -224,15 +224,21 @@ impl GraphicLayers {
     ) -> Vec<ClippedShape> {
         profiling::function_scope!();
 
-        let mut all_shapes: Vec<_> = Default::default();
+        // MOOSIK PATCH: retain empty layers first and pre-size `all_shapes` once
+        // instead of growing via repeated doubling reallocations every frame.
+        let mut total_shapes = 0usize;
+        for &order in &Order::ALL {
+            let order_map = &mut self.0[order as usize];
+            order_map.retain(|_, list| !list.is_empty());
+            for list in order_map.values() {
+                total_shapes += list.0.len();
+            }
+        }
+
+        let mut all_shapes: Vec<_> = Vec::with_capacity(total_shapes);
 
         for &order in &Order::ALL {
             let order_map = &mut self.0[order as usize];
-
-            // If a layer is empty at the start of the frame
-            // then nobody has added to it, and it is old and defunct.
-            // Free it to save memory:
-            order_map.retain(|_, list| !list.is_empty());
 
             // First do the layers part of area_order:
             for layer_id in area_order {

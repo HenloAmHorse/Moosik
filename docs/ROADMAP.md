@@ -116,6 +116,16 @@ as planned:
 - **Musical tools**, once recognition is solid: tempo and beats, sections, and
   speed or pitch change for practice.
 
+## 1.6.4 — Polish: YouTube, storage, a new look (released 2026-12-13)
+
+A polish release, eight parts strengthening to two parts new: YouTube songs
+fetched by Moosik itself and analysed while they download, with coarse
+analyses that take about a quarter of the space; Settings → Storage with the
+total at a glance and the analyses managed there (smaller, lossless files on
+by default); a new look that follows the cover, each part with its own
+switch; and a lighter player (almost nothing drawn while covered, buffers
+reused frame to frame, quicker starts). See [CHANGELOG](../CHANGELOG.md).
+
 ## 1.6.3 — A real library, and everyday comforts (released 2026-12-03)
 
 Released together with what was first planned as 1.6.4's polish: proven

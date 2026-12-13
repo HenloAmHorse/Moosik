@@ -79,7 +79,14 @@ fn build(cc: &eframe::CreationContext<'_>, tx: Sender<MediaControlEvent>) -> Opt
     })
     .ok()?;
 
-    controls.attach(move |event| { let _ = tx.send(event); }).ok()?;
+    // An idle window (paused, minimized, behind others) runs no frames of
+    // its own, so the event would wait in the channel until the mouse next
+    // moved over it: Play on the keyboard did nothing. Wake the UI thread.
+    let ctx = cc.egui_ctx.clone();
+    controls.attach(move |event| {
+        let _ = tx.send(event);
+        ctx.request_repaint();
+    }).ok()?;
     Some(controls)
 }
 

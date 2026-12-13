@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use symphonia_core::codecs::CodecParameters;
+use symphonia_core::codecs::{CodecParameters, CODEC_TYPE_VORBIS};
 use symphonia_core::errors::{decode_error, Result};
 use symphonia_core::formats::Packet;
 
@@ -374,6 +374,40 @@ impl LogicalStream {
             return Ok(side_data);
         }
 
+        // A complete short Vorbis stream can begin and end on the same
+        // audio page. With three or more packets, Annex A.2 rules out a
+        // non-zero initial offset on a conforming stream (the second
+        // packet would have ended the page). Its granule therefore trims
+        // the tail, and does not right-align the decoded PCM against EOF.
+        if self.gapless
+            && self.mapper.codec_params().codec == CODEC_TYPE_VORBIS
+            && page.header.is_last_page
+            && !page.header.is_continuation
+            && num_new_packets >= 3
+            && self.start_bound.as_ref().map_or(true, |bound| bound.seq == page.header.sequence)
+            && self.packets[num_prev_packets].dur == 0
+        {
+            let granule = self.mapper.absgp_to_ts(page.header.absgp);
+            let decoded: u64 = self.packets.iter().skip(num_prev_packets).map(|p| p.dur).sum();
+            // Annex A.2 lets the end-of-stream granule shorten the final
+            // packet only. A granule that would cut further is not trusted,
+            // and the page keeps the reader's existing timestamping.
+            let last = self.packets.back().map_or(0, |p| p.dur);
+            if granule > 0 && granule <= decoded && decoded - granule <= last {
+                let mut ts = 0u64;
+                for packet in self.packets.iter_mut().skip(num_prev_packets) {
+                    packet.ts = ts;
+                    ts += packet.dur;
+                    symphonia_core::formats::util::trim_packet(packet, 0, Some(granule));
+                }
+                let seq = page.header.sequence;
+                self.start_bound = Some(Bound { seq, ts: 0, delay: 0 });
+                self.end_bound = Some(Bound { seq, ts: granule, delay: decoded - granule });
+                self.mapper.codec_params_mut().with_n_frames(granule);
+                return Ok(side_data);
+            }
+        }
+
         if num_new_packets > 0 {
             // Get the start delay.
             let start_delay = self.start_bound.as_ref().map_or(0, |b| b.delay);
@@ -428,9 +462,9 @@ impl LogicalStream {
         self.packets.pop_front()
     }
 
-    /// Consumes the next packet.
-    pub fn consume_packet(&mut self) {
-        self.packets.pop_front();
+    /// Keep one packet to warm the Vorbis decoder after a seek.
+    pub fn prepend_packet(&mut self, packet: Packet) {
+        self.packets.push_front(packet);
     }
 
     /// Examine the first page of the non-setup codec bitstream to obtain the start time and start

@@ -348,7 +348,7 @@ impl RichText {
         LayoutJob::single_section(text, text_format)
     }
 
-    fn into_text_and_format(
+    pub(crate) fn into_text_and_format(
         self,
         style: &Style,
         fallback_font: FontSelection,
@@ -696,9 +696,19 @@ impl WidgetText {
     ) -> Arc<Galley> {
         match self {
             Self::RichText(text) => {
-                let mut layout_job = text.into_layout_job(style, fallback_font, default_valign);
-                layout_job.wrap = text_wrapping;
-                ctx.fonts(|f| f.layout_job(layout_job))
+                // MOOSIK PATCH: avoid allocating `Vec<LayoutSection>` on GalleyCache hits.
+                let (text, format) = text.into_text_and_format(style, fallback_font, default_valign);
+                ctx.fonts(|f| {
+                    f.layout_single_section(
+                        text,
+                        0.0,
+                        format,
+                        text_wrapping,
+                        0.0,
+                        Align::LEFT,
+                        false,
+                    )
+                })
             }
             Self::LayoutJob(mut job) => {
                 job.wrap = text_wrapping;

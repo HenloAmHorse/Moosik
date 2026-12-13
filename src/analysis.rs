@@ -130,10 +130,37 @@ impl Key {
     }
 }
 
+/// One band's stereo measure before smoothing.
+#[derive(Clone, Copy)]
+enum RawBand {
+    /// The band lies above Nyquist or between bins.
+    Out,
+    /// Too quiet to place.
+    Silent,
+    Live { level: f32, pan: f32, width: f32, corr: f32 },
+}
+
+/// The stereo image of one block before smoothing.
+#[derive(Clone, Copy)]
+struct RawStereo {
+    corr: f32,
+    balance: f32,
+    width: f32,
+    bands: [RawBand; BANDS.len()],
+}
+
 pub struct Live {
     fft: Arc<dyn Fft<f32>>,
     win: Vec<f32>,
     buf: Vec<Complex<f32>>,
+    /// FFT scratch, kept so a frame does not allocate one.
+    scratch: Vec<Complex<f32>>,
+    /// The block `stereo` last measured, its rate and what it measured
+    /// (`None`: silence, nothing to smooth towards). A paused or stalled
+    /// tap hands the same block again; the measure is then reused and only
+    /// the smoothing steps.
+    stereo_in: Vec<[f32; 2]>,
+    stereo_raw: Option<(u32, Option<RawStereo>)>,
     pub bands: [Band; BANDS.len()],
     pub corr: f32,
     /// Right over left, dB.
@@ -154,10 +181,14 @@ impl Default for Live {
     fn default() -> Self {
         let fft = FftPlanner::<f32>::new().plan_fft_forward(N);
         let win = (0..N).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()).collect();
+        let scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
         Live {
             fft,
             win,
             buf: vec![Complex::default(); N],
+            scratch,
+            stereo_in: Vec::new(),
+            stereo_raw: None,
             bands: Default::default(),
             corr: 1.0,
             balance: 0.0,
@@ -187,6 +218,48 @@ impl Live {
     pub fn stereo(&mut self, frames: &[[f32; 2]], rate: u32, dt: f32) {
         let Some(frames) = frames.len().checked_sub(N).map(|s| &frames[s..]) else { return };
         let k = 1.0 - (-dt / 0.15).exp();
+        // The same block, bit for bit, at the same rate measures the same.
+        let same = match self.stereo_raw {
+            Some((r, _)) => {
+                r == rate
+                    && self.stereo_in.len() == frames.len()
+                    && self
+                        .stereo_in
+                        .iter()
+                        .zip(frames)
+                        .all(|(a, b)| a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits())
+            }
+            None => false,
+        };
+        let raw = if same {
+            self.stereo_raw.and_then(|(_, raw)| raw)
+        } else {
+            let raw = self.measure_stereo(frames, rate);
+            self.stereo_in.clear();
+            self.stereo_in.extend_from_slice(frames);
+            self.stereo_raw = Some((rate, raw));
+            raw
+        };
+        let Some(raw) = raw else { return };
+        self.corr = ema(self.corr, raw.corr, k);
+        self.balance = ema(self.balance, raw.balance, k);
+        self.width = ema(self.width, raw.width, k);
+        for (band, &rb) in self.bands.iter_mut().zip(&raw.bands) {
+            match rb {
+                RawBand::Out => band.level = f32::NEG_INFINITY,
+                RawBand::Silent => band.level = ema(band.level, -120.0, k),
+                RawBand::Live { level, pan, width, corr } => {
+                    band.level = ema(band.level, level, k);
+                    band.pan = ema(band.pan, pan, k);
+                    band.width = ema(band.width, width, k);
+                    band.corr = ema(band.corr, corr, k);
+                }
+            }
+        }
+    }
+
+    /// The unsmoothed stereo image of exactly `N` frames; `None` when silent.
+    fn measure_stereo(&mut self, frames: &[[f32; 2]], rate: u32) -> Option<RawStereo> {
         // Whole-signal correlation and balance, in the time domain.
         let (mut lr, mut ll, mut rr) = (0.0f64, 0.0f64, 0.0f64);
         for &[l, r] in frames {
@@ -195,27 +268,27 @@ impl Live {
             rr += (r * r) as f64;
         }
         if ll + rr < 1e-9 {
-            return;
+            return None;
         }
         let corr = if ll * rr > 1e-18 { (lr / (ll * rr).sqrt()) as f32 } else { 0.0 };
         let (m, s) = (ll + rr + 2.0 * lr, ll + rr - 2.0 * lr);
-        self.corr = ema(self.corr, corr, k);
-        self.balance = ema(self.balance, (10.0 * ((rr + 1e-12) / (ll + 1e-12)).log10()).clamp(-24.0, 24.0) as f32, k);
-        self.width = ema(self.width, (s / (m + s).max(1e-18)) as f32, k);
+        let balance = (10.0 * ((rr + 1e-12) / (ll + 1e-12)).log10()).clamp(-24.0, 24.0) as f32;
+        let width = (s / (m + s).max(1e-18)) as f32;
 
         // Both channels through one FFT: z = l + i·r, then
         // L_k = (Z_k + conj Z_{N-k}) / 2 and R_k = (Z_k − conj Z_{N-k}) / 2i.
         for (i, (&[l, r], w)) in frames.iter().zip(&self.win).enumerate() {
             self.buf[i] = Complex::new(l * w, r * w);
         }
-        self.fft.process(&mut self.buf);
+        self.fft.process_with_scratch(&mut self.buf, &mut self.scratch);
         let bin = rate as f32 / N as f32;
         let norm = (N as f32 * 0.5).powi(2);
-        for (band, &c) in self.bands.iter_mut().zip(&BANDS) {
+        let mut bands = [RawBand::Out; BANDS.len()];
+        for (band, &c) in bands.iter_mut().zip(&BANDS) {
             let lo = ((c / std::f32::consts::SQRT_2) / bin).ceil().max(1.0) as usize;
             let hi = ((c * std::f32::consts::SQRT_2) / bin).floor() as usize;
             if hi >= N / 2 || hi < lo {
-                band.level = f32::NEG_INFINITY;
+                *band = RawBand::Out;
                 continue;
             }
             let (mut pl, mut pr, mut x, mut pm, mut ps) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
@@ -229,16 +302,18 @@ impl Live {
                 pm += (l + r).norm_sqr();
                 ps += (l - r).norm_sqr();
             }
-            let level = 10.0 * ((pl + pr) / norm + 1e-12).log10();
             if pl + pr < 1e-9 {
-                band.level = ema(band.level, -120.0, k);
+                *band = RawBand::Silent;
                 continue;
             }
-            band.level = ema(band.level, level, k);
-            band.pan = ema(band.pan, (pr - pl) / (pr + pl), k);
-            band.width = ema(band.width, ps / (pm + ps), k);
-            band.corr = ema(band.corr, x / (pl * pr).sqrt().max(1e-12), k);
+            *band = RawBand::Live {
+                level: 10.0 * ((pl + pr) / norm + 1e-12).log10(),
+                pan: (pr - pl) / (pr + pl),
+                width: ps / (pm + ps),
+                corr: x / (pl * pr).sqrt().max(1e-12),
+            };
         }
+        Some(RawStereo { corr, balance, width, bands })
     }
 
     /// Notes, chord and key from the last `N` mono samples.
@@ -254,7 +329,7 @@ impl Live {
         for (i, (&s, w)) in mono.iter().zip(&self.win).enumerate() {
             self.buf[i] = Complex::new(s * w, 0.0);
         }
-        self.fft.process(&mut self.buf);
+        self.fft.process_with_scratch(&mut self.buf, &mut self.scratch);
         let norms: Vec<f32> = self.buf[..N / 2].iter().map(|c| c.norm() / N as f32).collect();
         let mut now = compute_chroma(&norms, rate, N);
         let top = now.iter().copied().fold(0.0, f32::max);

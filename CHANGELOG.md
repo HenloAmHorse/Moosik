@@ -1,5 +1,59 @@
 # Changelog
 
+## [1.6.4] - 2026-12-13
+
+- **YouTube plays like a local song:** Moosik fetches the audio and the
+  video itself, side by side, and a seek ahead of what has arrived is
+  fetched first. The spectrum appears while the song downloads, and the
+  finished analysis reuses that preview instead of running again. YouTube
+  analyses are kept coarse (Mix ±0.6 dB, Left/Right ±1.25 dB, at most four
+  wavelets): about 27 MB a song instead of 95. They are kept for the same
+  latest songs as their videos (Settings → YouTube → Keep the last). An
+  outdated yt-dlp is announced by an orange bar with **Update now** and its
+  progress. Cancel, Save and updates stop cleanly at once.
+- **Storage at a glance:** Settings → Library → Storage says how much space
+  Moosik uses in all, beside the free space, with a bar of the parts. The
+  analyses can be cleared, limited (with **Trim now**) and made smaller
+  there. **Smaller analysis files** (the lossless compact form) is now on
+  by default; a choice already saved is kept.
+- **A new look, every part with its own switch (Settings → Visuals, on by
+  default):** the shell takes its tint from the cover with a 0.6 s fade
+  between songs, and a reworked light theme; a shader backdrop of the
+  cover's colours (falls back without OpenGL 3); the cover slides on a
+  track change and wears a spectrum ring with falling peak marks; a
+  full-window visualizer in Listen (Halo, Waves, Aurora; **I** or the
+  Visualize pill, Esc leaves); immersive lyrics where the sung line grows
+  and brightens; **Up next** in the last 15 seconds; titles that scroll
+  gently and format chips (FLAC · 24/96 kHz · Hi-Res); an Analyze curve
+  with a gradient, a glow and slowly falling peak caps; song rows with an
+  eased hover and dancing bars on the playing row; album pages with the
+  cover as a hero; drawn line icons; frosted settings cards and switches;
+  shimmer placeholders, drawn empty states and a progress ring.
+- **Everyday:** a fuzzy, multilingual settings search; one table of every
+  shortcut; Undo with a message for Clear All, removals and deletes; the
+  library follows the music folders as they change and greys queue files
+  that are gone; the Output popup shows the signal path from file to DAC;
+  an EQ chip in the header with recent settings, on/off and AutoEq; a crash
+  report with Copy; the queue and resume point are saved every 30 s.
+- **Audio:** gapless AAC and Vorbis trim the encoder's padding (analyses of
+  the old untrimmed decode are retired); dragging an EQ band retunes in
+  place without a click; each source's ReplayGain applies from its first
+  sample, and a repeated track reuses its measured gain; a dead shared
+  output is noticed, reported and reopened; DSD is lighter (DSD256 fast
+  path, fewer seeks). Labs gains tube colour and early-digital colour (off).
+- **Lighter and quicker:** almost nothing is drawn while the window is
+  covered or minimized; meshes, galleys and buffers are reused frame to
+  frame; startup reads the playlist from the library and prepares the
+  cache in the background; local play and track changes start sooner; the
+  analysis of tracks longer than one GPU pass runs in windows; lyrics are
+  looked up only while on screen; chords, beats and lanes wait for a
+  YouTube download and skip unseen tracks.
+- **Fixes:** many lyrics fixes (Sync offset, BOM, untimed lines, bracketed
+  notes, unsaved work kept per track), library fixes (album artist, disc
+  numbers, junctions, case-insensitive names), queue Undo never loses the
+  playing song, settings files that do not parse are set aside instead of
+  lost, and one Esc closes one layer.
+
 ## [1.6.3] - 2026-12-03
 
 - **Upsampled output, one click:** the output badge (or Settings → Sound →

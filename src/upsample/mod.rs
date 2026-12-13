@@ -383,6 +383,23 @@ impl Filter {
         acc
     }
 
+    /// As `output` at a located (q, p), reading x[i] = `live[i − base]`, zero
+    /// outside it: the same products added in the same order, so the same
+    /// bits. One wrapping index and one bounds check per tap (a negative
+    /// offset wraps past any length, so reads as zero, as before).
+    #[inline]
+    fn output_from(&self, q: i64, p: usize, live: &[f64], base: i64) -> f64 {
+        let qb = q - base;
+        let x = |j: u32| live.get((qb - i64::from(j)) as usize).copied().unwrap_or(0.0);
+        let mut taps = self.phases[p].iter();
+        let Some(&(j, h)) = taps.next() else { return 0.0 };
+        let mut acc = h * x(j);
+        for &(j, h) in taps {
+            acc += h * x(j);
+        }
+        acc
+    }
+
     /// The most any output can be, for inputs within ±1: the largest sum
     /// of |taps| over one phase (plus its rounding). Between the samples a
     /// band-limited signal can rise above them; this bounds by how much.
@@ -410,11 +427,17 @@ impl Filter {
 /// after a seek), fed from input `Stream::first_input(first)` on.
 pub struct Stream<F: std::borrow::Borrow<Filter>> {
     f: F,
-    /// Inputs from absolute index `base` on.
-    buf: std::collections::VecDeque<f64>,
+    /// Inputs from absolute index `base` on: `buf[start..]`, one slice, so
+    /// a tap reads it by index. What lies before `start` has gone; it is
+    /// moved out when it is at least as long as what lives (amortized one
+    /// copy per input, no allocation once the buffer has grown).
+    buf: Vec<f64>,
+    start: usize,
     base: i64,
     next: u64,
     seen: i64,
+    /// `f.reach()`, which scans every phase: once per stream, not per call.
+    reach: i64,
 }
 
 impl<F: std::borrow::Borrow<Filter>> Stream<F> {
@@ -425,16 +448,42 @@ impl<F: std::borrow::Borrow<Filter>> Stream<F> {
 
     pub fn new(f: F, first: u64) -> Stream<F> {
         let base = Stream::<F>::first_input(f.borrow(), first);
-        Stream { f, buf: Default::default(), base, next: first, seen: base }
+        let reach = f.borrow().reach();
+        Stream { f, buf: Vec::new(), start: 0, base, next: first, seen: base, reach }
     }
 
-    fn get(&self, i: i64) -> f64 {
-        if i < self.base { 0.0 } else { self.buf.get((i - self.base) as usize).copied().unwrap_or(0.0) }
+    /// Playback feeds one sample per channel at a time.
+    fn for_playback(f: F) -> Self {
+        let mut stream = Self::new(f, 0);
+        // Compact once the dead prefix is at least as long as the live suffix.
+        stream.buf.reserve_exact(2 * stream.reach as usize + 1);
+        stream
+    }
+
+    fn rewind(&mut self) {
+        self.buf.clear();
+        self.start = 0;
+        self.base = 0;
+        self.next = 0;
+        self.seen = 0;
+    }
+
+    fn copy_history_from(&mut self, other: &Self) {
+        self.buf.clear();
+        self.buf.extend_from_slice(&other.buf[other.start..]);
+        self.start = 0;
+        self.base = other.base;
+        self.next = other.next;
+        self.seen = other.seen;
     }
 
     /// Feed the next inputs; outputs that are now complete go to `out`.
     pub fn push(&mut self, x: &[f64], out: &mut Vec<f64>) {
-        self.buf.extend(x);
+        if self.start > 0 && self.start >= self.buf.len() - self.start {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
+        self.buf.extend_from_slice(x);
         self.seen += x.len() as i64;
         self.drain(out, None);
     }
@@ -445,23 +494,91 @@ impl<F: std::borrow::Borrow<Filter>> Stream<F> {
     }
 
     fn drain(&mut self, out: &mut Vec<f64>, end: Option<u64>) {
+        let f = self.f.borrow();
+        let reach = self.reach;
+        let (mut next, mut base, mut start) = (self.next, self.base, self.start);
+        let mut at = f.locate(next);
         loop {
-            let f = self.f.borrow();
-            let (q, _) = f.locate(self.next);
+            let (q, p) = at;
             match end {
-                Some(e) if self.next >= e => break,
+                Some(e) if next >= e => break,
                 None if q >= self.seen => break,
                 _ => {}
             }
-            let base = self.base;
-            let v = f.output(self.next, |i| if i < base { 0.0 } else { self.get(i) });
-            out.push(v);
-            self.next += 1;
-            // Inputs no later output can read go.
-            let keep_from = (f.locate(self.next).0 - f.reach()).max(self.base);
-            while self.base < keep_from && !self.buf.is_empty() {
-                self.buf.pop_front();
-                self.base += 1;
+            out.push(f.output_from(q, p, &self.buf[start..], base));
+            next += 1;
+            at = f.locate(next);
+            // Inputs no later output can read go (as many as there are).
+            let keep_from = (at.0 - reach).max(base);
+            let gone = (keep_from - base).min((self.buf.len() - start) as i64);
+            start += gone as usize;
+            base += gone;
+        }
+        (self.next, self.base, self.start) = (next, base, start);
+    }
+}
+
+/// The stream as it was before it read its inputs from one slice: kept
+/// only to prove the new one gives the same bits.
+#[cfg(test)]
+pub(crate) mod reference {
+    use super::Filter;
+
+    pub struct Stream<F: std::borrow::Borrow<Filter>> {
+        f: F,
+        /// Inputs from absolute index `base` on.
+        buf: std::collections::VecDeque<f64>,
+        base: i64,
+        next: u64,
+        seen: i64,
+    }
+
+    impl<F: std::borrow::Borrow<Filter>> Stream<F> {
+        /// The first input a stream starting at output `first` needs.
+        pub fn first_input(f: &Filter, first: u64) -> i64 {
+            (f.locate(first).0 - f.reach()).max(0)
+        }
+
+        pub fn new(f: F, first: u64) -> Stream<F> {
+            let base = Stream::<F>::first_input(f.borrow(), first);
+            Stream { f, buf: Default::default(), base, next: first, seen: base }
+        }
+
+        fn get(&self, i: i64) -> f64 {
+            if i < self.base { 0.0 } else { self.buf.get((i - self.base) as usize).copied().unwrap_or(0.0) }
+        }
+
+        /// Feed the next inputs; outputs that are now complete go to `out`.
+        pub fn push(&mut self, x: &[f64], out: &mut Vec<f64>) {
+            self.buf.extend(x);
+            self.seen += x.len() as i64;
+            self.drain(out, None);
+        }
+
+        /// The input has ended at `total` samples: the rest, zero beyond it.
+        pub fn finish(&mut self, total: u64, out: &mut Vec<f64>) {
+            self.drain(out, Some(self.f.borrow().outputs_for(total)));
+        }
+
+        fn drain(&mut self, out: &mut Vec<f64>, end: Option<u64>) {
+            loop {
+                let f = self.f.borrow();
+                let (q, _) = f.locate(self.next);
+                match end {
+                    Some(e) if self.next >= e => break,
+                    None if q >= self.seen => break,
+                    _ => {}
+                }
+                let base = self.base;
+                let v = f.output(self.next, |i| if i < base { 0.0 } else { self.get(i) });
+                out.push(v);
+                self.next += 1;
+                // Inputs no later output can read go.
+                let keep_from = (f.locate(self.next).0 - f.reach()).max(self.base);
+                while self.base < keep_from && !self.buf.is_empty() {
+                    self.buf.pop_front();
+                    self.base += 1;
+                }
             }
         }
     }

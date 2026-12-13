@@ -1130,3 +1130,56 @@ mod wholetrack_int;
 // ── The whole-track view's component cost (ignored benchmark) ─────────────
 #[path = "wholetrack_bench.rs"]
 mod wholetrack_bench;
+
+/// A YouTube song (in the YouTube cache) is analysed coarse: Mix ±0.6 dB,
+/// channels ±1.25 dB. What is shown is what is stored, and a reload shows it
+/// again; elsewhere the same audio stays exact.
+#[test]
+fn a_youtube_song_is_analysed_coarse_and_reloads_as_shown() {
+    let d = Dir::new("yt_coarse");
+    let yt = crate::youtube::cache_dir(&crate::moosik_dir());
+    std::fs::create_dir_all(&yt).unwrap();
+    let song = yt.join(format!("coarse{}x.wav", std::process::id()));
+    write_wav(&song, &[440.0, 2500.0], 11);
+    struct Gone(PathBuf);
+    impl Drop for Gone { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+    let _gone = Gone(song.clone());
+
+    let mut w = window(&d.0.join("cache"), 1.0);
+    w.analyzer.pre_stereo_enabled = true;
+    w.on_play(&song, SR);
+    assert!(settle(&mut w), "the analysis never settled");
+    let shown = (*w.analyzer.pre_frames).clone();
+    assert!(!shown.is_empty());
+    assert!((0..shown.len()).all(|f| shown.row(f).unwrap().iter().all(|&c| c % 64 == 0)), "the Mix is not coarse");
+    let (mix, lr) = unit_files(&w, &song);
+    let raw = std::fs::read(&mix).unwrap();
+    let (_, _, plane) = store::decode_envelope(&raw).unwrap();
+    assert_eq!(plane[21], 6, "the Mix plane's step");
+    let raw = std::fs::read(lr.expect("no channels")).unwrap();
+    let (_, _, side) = store::decode_envelope(&raw).unwrap();
+    let left = &side[64..];
+    assert_eq!((left[20], left[21], left[22]), (1, 7, 6), "the channel plane's step and its reference's");
+
+    let mut again = window(&d.0.join("cache"), 1.0);
+    again.analyzer.pre_stereo_enabled = true;
+    again.on_play(&song, SR);
+    assert!(settle(&mut again));
+    assert_eq!(*again.analyzer.pre_frames, shown, "the reload differs from what was shown");
+    assert_eq!(again.analyzer.lifecycle_probe.spawned.load(Ordering::SeqCst), 0, "the reload analysed again");
+
+    // Another setting's analysis replaces it: one analysis per YouTube song.
+    let first = key(&again, &song);
+    assert!(first.exists());
+    // Not on screen any more: a shown analysis is pinned and stays.
+    drop(again);
+    drop(w);
+    let mut other = window(&d.0.join("cache"), 2.0);
+    other.on_play(&song, SR);
+    assert!(settle(&mut other));
+    assert!(key(&other, &song).exists() && !first.exists(), "the older analysis was kept");
+
+    let elsewhere = d.0.join("same.wav");
+    std::fs::copy(&song, &elsewhere).unwrap();
+    assert!(identity::light_of(&elsewhere).is_none());
+}

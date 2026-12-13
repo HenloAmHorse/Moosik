@@ -112,6 +112,15 @@ See also [BIT_PERFECT.md](BIT_PERFECT.md) and [SPECTRUM.md](SPECTRUM.md).
 - **Labs** (Settings → Sound, prototypes, off) — safety limiter, Mono and balance, stereo width, bass mono, loudness compensation at low volume, live loudness and correlation meters; off is bit for bit untouched, never in bit-perfect output
 - Details: [LIBRARY.md](LIBRARY.md), [UPSAMPLING.md](UPSAMPLING.md)
 
+## YouTube, storage and a new look (1.6.4)
+
+- **YouTube like a local song** — audio and video fetched side by side, seeks ahead fetched first, the spectrum while it downloads, coarse analyses (about 27 MB a song) kept for the latest songs, an orange bar when yt-dlp needs updating
+- **Storage** — the total Moosik uses, a bar of the parts, analyses cleared, limited and trimmed from Settings → Library → Storage; smaller (lossless) analysis files on by default
+- **Look** (Settings → Visuals, each on by default with its own switch) — cover-tinted shell and reworked light theme, shader backdrop, cover slide and spectrum ring, full-window visualizer (Halo, Waves, Aurora), immersive lyrics, Up next, title chips, Analyze glow and peak caps, lively song rows, album hero pages, drawn icons, frosted settings, shimmer placeholders
+- **Everyday** — fuzzy multilingual settings search, a shortcuts table, Undo for Clear All and removals, the library follows its folders, signal path in the Output popup, an EQ chip, crash report
+- **Audio** — gapless AAC/Vorbis padding trims, click-free EQ band drags, ReplayGain from the first sample, Labs tube and early-digital colour (off)
+- Details: [YOUTUBE.md](YOUTUBE.md), [CACHE.md](CACHE.md)
+
 ## Theme & Appearance
 
 - **Cohesive theme, light or dark** — built from the app's own identity colors (the **Eigengrau** #16161d base and **Kugelblitz** #94b1ff accent): a tinted surface ramp, rounded corners, and accent-coloured selection and hover, applied across both the egui widgets and the custom-painted surfaces (seek bar, playlist rows, status text). A light variant is a click away

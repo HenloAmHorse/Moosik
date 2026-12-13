@@ -4162,7 +4162,7 @@ fn the_preprocessing_rate_never_reaches_playback() {
         // Gapless: the next DSD track is appended at the playback rate.
         let (sink, _queue) = rodio::Sink::new_idle();
         e.sink = Some(sink);
-        e.append_next(&dsf).unwrap();
+        e.append_next(&dsf, 1.0).unwrap();
         let queued = e.queued_next.as_ref().expect("queued");
         assert!(
             matches!(queued.transform,
@@ -4635,6 +4635,10 @@ fn a_shuffle_keeps_the_playing_song_first_and_one_artist_apart() {
 
 #[test]
 fn v163r2_piece3_idle_minimized_and_lazy_yt_contracts() {
+    crate::spectrum::test_profile::with_fresh_root(check_idle_minimized_and_lazy_yt_contracts);
+}
+
+fn check_idle_minimized_and_lazy_yt_contracts() {
     use egui_kittest::kittest::Queryable;
     use egui_kittest::Harness;
 
@@ -4666,6 +4670,9 @@ fn v163r2_piece3_idle_minimized_and_lazy_yt_contracts() {
     }
 
     let mut app_cfg = load_appearance(&m);
+    app_cfg.visual.modern = true;
+    app_cfg.visual.animations = true;
+    app_cfg.visual.toys = true;
     app_cfg
         .visual
         .toys_found
@@ -4678,6 +4685,15 @@ fn v163r2_piece3_idle_minimized_and_lazy_yt_contracts() {
         .with_step_dt(1.0 / 180.0)
         .wgpu()
         .build_eframe(|cc| MoosikApp::new(cc));
+    {
+        let v = &mut h.state_mut().appearance.visual;
+        v.modern = true;
+        v.animations = true;
+        v.toys = true;
+        v.toys_found
+            .extend(["owl", "collector", "zoomies", "night", "shades", "faint", "seasons", "gift"].map(String::from));
+        v.toy_set.insert("zoomies".into(), false);
+    }
     h.state_mut().refresh_hz = 180.0;
     h.run_steps(5);
 
@@ -4725,15 +4741,11 @@ fn v163r2_piece3_idle_minimized_and_lazy_yt_contracts() {
 
     // 3. Night Owl (`Your year`) schedules timed edge wakeups instead of 180 FPS immediate spin,
     //    and renders pixel-identical frames to 3a03dc0 at both blink=true (t=30.05) and blink=false (t=31.0):
-    if let Some(node) = h.query_by_label("Library") {
-        node.click();
-    }
+    h.get_by_label("Library").click();
     h.step();
     std::thread::sleep(Duration::from_millis(500));
     h.run_steps(5);
-    if let Some(node) = h.query_by_label("Your year") {
-        node.click();
-    }
+    h.get_by_label("Your year").click();
     h.step();
     std::thread::sleep(Duration::from_millis(1500));
     h.step(); // gift pops at k >= 1.0
@@ -4743,6 +4755,8 @@ fn v163r2_piece3_idle_minimized_and_lazy_yt_contracts() {
         h.input_mut().time = Some(25.0 + step as f64 * 0.016);
         h.step();
     }
+    assert!(h.query_by_label("Most around 23:00, which makes you a night owl.").is_some(),
+        "the wrapped page must use this test's night-owl listening history");
     for &test_t in &[30.05f64, 31.0f64] {
         set_v163r2_piece3_legacy(false);
         for sub in 0..3 {
@@ -4947,12 +4961,12 @@ fn v163r2_piece3_f3_ab_bench() {
             album_artist: None,
             year: Some(2000 + (i % 25)),
             genre: Some(["Rock", "Electronic", "Classical", "Jazz", "Pop"][(i % 5) as usize].into()),
-            track: Some((i % 5) + 1),
+            disc: None, track: Some((i % 5) + 1),
             seconds: Some(200.0),
             added: i as u64,
         })
         .collect();
-    h.state_mut().use_library(library::Library { folders: vec![m.clone()], songs });
+    h.state_mut().use_library(library::Library { tags: crate::library::TAGS, folders: vec![m.clone()], songs });
     {
         let st = h.state_mut();
         st.spectrum_window.analyzer.cache_dir_override = Some(cache_dir.clone());
@@ -5215,6 +5229,57 @@ fn the_spectrum_seeking_analysis_and_tweens_keep_todays_rates() {
     assert_eq!(repaint_plan(&RepaintState { tween: true, ..open }), Plan::Paced(240.0));
 }
 
+/// The lively seek thumb springs after a jump (a click, a drag) and sits
+/// exactly on the position while playback creeps it along, so playing alone
+/// never asks for frames; switched off, the shell leaves the playhead to the
+/// seek bar as before.
+#[test]
+fn the_lively_seek_thumb_springs_on_a_jump_and_tracks_playback_exactly() {
+    use egui_kittest::Harness;
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 860.0))
+        .wgpu()
+        .build_eframe(|cc| MoosikApp::new(cc));
+    {
+        let app = h.state_mut();
+        let v = &mut app.appearance.visual;
+        v.modern = true;
+        v.mode = shell::UiMode::Listen;
+        v.animations = true;
+        v.duration_scale = 1.0;
+        v.lively_controls = true;
+        app.current_index = None;
+        app.seek_pos = 0.2;
+    }
+    // The first frames may have drawn the thumb elsewhere: let it land.
+    h.run_steps(2);
+    std::thread::sleep(Duration::from_millis(600));
+    h.run_steps(2);
+    let thumb = |h: &Harness<'_, MoosikApp>| h.state().shell.spring_value_for_test("seek_thumb").expect("the shell drew its thumb");
+    assert!((thumb(&h) - 0.2).abs() < 1e-6);
+    // Crept along by playback: exactly there, at once.
+    h.state_mut().seek_pos = 0.2001;
+    h.run_steps(1);
+    assert!((thumb(&h) - 0.2001).abs() < 1e-6, "{}", thumb(&h));
+    // A jump: it springs over rather than teleporting...
+    h.state_mut().seek_pos = 0.8;
+    h.run_steps(1);
+    let mid = thumb(&h);
+    assert!(mid < 0.75, "a jump must spring, not snap: {mid}");
+    assert!(h.state().shell.animating, "a springing thumb asks for frames");
+    // ...and lands.
+    std::thread::sleep(Duration::from_millis(600));
+    h.run_steps(2);
+    assert!((thumb(&h) - 0.8).abs() < 2e-3, "{}", thumb(&h));
+    assert!(!h.state().shell.own_playhead, "only while the shell's seek row draws");
+    // Animations off: a jump snaps.
+    h.state_mut().appearance.visual.animations = false;
+    h.state_mut().seek_pos = 0.4;
+    h.run_steps(1);
+    assert!((thumb(&h) - 0.4).abs() < 1e-6);
+}
+
 #[test]
 fn playing_with_animations_off_does_not_draw_every_frame() {
     use egui_kittest::Harness;
@@ -5232,6 +5297,7 @@ fn playing_with_animations_off_does_not_draw_every_frame() {
         v.animations = false;
         v.beat_pulse = false;
         v.ribbon = false;
+        v.cover_ring = false;
         v.toys = false;
         // The harness's first frame ran with the profile's settings: a toy it
         // set off then (zoomies on a fast screen, its "Found" note) would
@@ -5257,6 +5323,91 @@ fn playing_with_animations_off_does_not_draw_every_frame() {
         .map_or(Duration::MAX, |v| v.repaint_delay);
     assert!(delay >= Duration::from_millis(100), "playing with nothing moving must not pace every frame, got {delay:?}");
     h.state_mut().play_state = PlayState::Stopped;
+}
+
+/// Polished song rows (1.6.4): with the paused playing row on screen, a
+/// row's hover eases in over its time, and snaps with animations off.
+#[test]
+fn polished_song_rows_ease_their_hover_and_rest_when_paused() {
+    use egui_kittest::Harness;
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 860.0))
+        .with_step_dt(1.0 / 60.0)
+        .wgpu()
+        .build_eframe(|cc| MoosikApp::new(cc));
+    {
+        let app = h.state_mut();
+        let v = &mut app.appearance.visual;
+        v.modern = true;
+        v.mode = shell::UiMode::Library;
+        v.animations = true;
+        v.duration_scale = 1.0;
+        v.song_rows = true;
+        v.toys = false;
+        v.ambient = false;
+        v.beat_pulse = false;
+        v.ribbon = false;
+        v.cover_ring = false;
+        app.shell.zoomies = None;
+        app.shell.found_toast = None;
+        app.spectrum_window.open = false;
+        app.lyrics_window.set_open(false);
+        let dir = std::env::temp_dir().join("moosik_song_rows_test_missing");
+        app.playlist = ["row_one", "row_two", "row_three"].iter().map(|n| Track::load(dir.join(format!("{n}.flac")))).collect();
+        app.current_index = Some(0);
+        app.play_state = PlayState::Paused;
+    }
+    for step in 0..40 {
+        h.input_mut().time = Some(1.0 + step as f64 / 60.0);
+        h.step();
+    }
+
+    // The hover itself, on the harness's clock.
+    let ctx = h.ctx.clone();
+    let id = egui::Id::new("song_rows_test_hover");
+    let at = |h: &mut Harness<'_, MoosikApp>, t: f64, on: bool| {
+        h.input_mut().time = Some(t);
+        h.step();
+        h.state().row_hover(&ctx, id, on)
+    };
+    assert_eq!(at(&mut h, 3.0, false), 0.0);
+    at(&mut h, 3.02, true);
+    let mid = at(&mut h, 3.07, true);
+    let mid2 = at(&mut h, 3.12, true);
+    assert!(mid > 0.0 && mid < mid2 && mid2 < 1.0, "the hover eases in: {mid} then {mid2}");
+    assert_eq!(at(&mut h, 3.6, true), 1.0);
+    h.state_mut().appearance.visual.animations = false;
+    assert_eq!(at(&mut h, 3.7, false), 0.0, "animations off: the hover snaps");
+    h.state_mut().play_state = PlayState::Stopped;
+}
+
+#[test]
+fn playing_row_bars_dance_with_time_and_reach_with_energy() {
+    let a = shell::row_glyph_heights(0.0, 0.5);
+    let b = shell::row_glyph_heights(0.13, 0.5);
+    assert_ne!(a, b, "the bars move while playing");
+    for t in 0..200 {
+        for e in [0.0, 0.5, 1.0] {
+            assert!(shell::row_glyph_heights(t as f32 * 0.037, e).iter().all(|h| (0.0..=1.0).contains(h)));
+        }
+    }
+    let peak = |e: f32| (0..400).flat_map(|t| shell::row_glyph_heights(t as f32 * 0.011, e)).fold(0.0f32, f32::max);
+    assert!(peak(1.0) > peak(0.0) + 0.2, "louder music, taller bars");
+}
+
+#[test]
+fn tabular_digits_line_up_whatever_the_font() {
+    let fonts = egui::epaint::text::Fonts::new(1.0, 2048, egui::FontDefinitions::default());
+    let w = |t: &str| {
+        let job = shell::tabular_job(&fonts, t, egui::FontId::proportional(12.0), Color32::WHITE);
+        fonts.layout_job(job).size().x
+    };
+    let base = w("0:00");
+    for t in ["1:11", "8:88", "4:17", "9:59"] {
+        assert!((w(t) - base).abs() < 0.01, "{t}: {} vs {base}", w(t));
+    }
+    assert!((w("111") - w("888")).abs() < 0.01);
 }
 
 // -----------------------------------------------------------------------
@@ -5315,6 +5466,143 @@ fn undo_restores_the_playing_row_not_the_first_duplicate() {
     assert_eq!(rc(Some(9), Some(a)), Some(0), "row out of range: first copy");
     assert_eq!(rc(Some(2), Some(Path::new("z"))), None, "not in the old queue");
     assert_eq!(rc(Some(2), None), None, "nothing playing");
+}
+
+/// Removing rows around the playing one moves it up by the rows above it;
+/// removing the playing row itself leaves nothing current.
+#[test]
+fn removal_remaps_the_playing_row() {
+    assert_eq!(current_after_removal(Some(2), &[0, 1]), Some(0), "both rows above");
+    assert_eq!(current_after_removal(Some(2), &[0, 3]), Some(1), "one above, one below");
+    assert_eq!(current_after_removal(Some(2), &[3, 4]), Some(2), "only rows below");
+    assert_eq!(current_after_removal(Some(2), &[1, 2, 3]), None, "the playing row went");
+    assert_eq!(current_after_removal(None, &[0]), None);
+    assert_eq!(current_after_removal(Some(0), &[]), Some(0));
+}
+
+/// A queue Undo goes when the queue changes in a way it does not keep, and
+/// an Undo that puts back a queue without the playing song keeps that song.
+#[test]
+fn a_stale_queue_undo_goes_and_never_loses_the_playing_song() {
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .build_eframe(|cc| MoosikApp::new(cc));
+    h.run_steps(2);
+    let app = h.state_mut();
+    let stubs = |names: &[&str]| names.iter().map(|n| Track::stub(PathBuf::from(format!("{n}.flac")))).collect::<Vec<_>>();
+    let names = |app: &MoosikApp| app.playlist.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
+    app.playlist = stubs(&["a", "b", "c"]);
+    app.current_index = Some(0);
+    app.remove_rows(vec![2]);
+    assert!(app.undo.is_some());
+    app.queue_next(stubs(&["x"]));
+    assert!(app.undo.is_none(), "Play next: the removal's Undo would put back a queue without x");
+    app.remove_rows(vec![2]);
+    assert!(app.undo.is_some());
+    app.sort_playlist(SortKey::Title);
+    assert!(app.undo.is_none(), "sort");
+    app.snapshot("test");
+    app.forget_queue_undo();
+    assert!(app.undo.is_none());
+    // A new queue that skipped Undo: the old one comes back, the song
+    // playing now with it, still current.
+    app.playlist = stubs(&["a", "b"]);
+    app.snapshot("test");
+    app.playlist = stubs(&["z"]);
+    app.current_index = Some(0);
+    app.play_state = PlayState::Playing;
+    app.undo_last();
+    assert_eq!(names(&*app), ["a", "b", "z"]);
+    assert_eq!(app.current_index, Some(2));
+    app.play_state = PlayState::Stopped;
+}
+
+/// Sort and shuffle follow the playing row, not the first copy of its file.
+#[test]
+fn sort_and_shuffle_keep_the_playing_copy() {
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .build_eframe(|cc| MoosikApp::new(cc));
+    h.run_steps(2);
+    let app = h.state_mut();
+    app.playlist = ["b", "a", "c", "a"].iter().map(|n| Track::stub(PathBuf::from(format!("{n}.flac")))).collect();
+    app.playlist[3].artist = "second".into();
+    app.current_index = Some(3);
+    app.sort_playlist(SortKey::Title);
+    let c = app.current_index.expect("still current");
+    assert_eq!(app.playlist[c].artist, "second");
+    app.shuffle_playlist();
+    let c = app.current_index.expect("still current");
+    assert_eq!(app.playlist[c].artist, "second");
+}
+
+/// A dropped folder holding a junction back up to itself is walked once.
+#[cfg(windows)]
+#[test]
+fn a_dropped_folder_with_a_link_loop_is_walked_once() {
+    use std::os::windows::process::CommandExt;
+    let dir = std::env::temp_dir().join(format!("moosik-drop-loop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/a.flac"), b"x").unwrap();
+    let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(dir.join("sub").join("up")).arg(&dir)
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000).status().is_ok_and(|s| s.success());
+    assert!(ok, "make a junction");
+    let found = audio_files_under(dir.clone());
+    let _ = std::fs::remove_dir(dir.join("sub").join("up"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(found, [dir.join("sub/a.flac")]);
+}
+
+/// A saved playlist loads from the library at once (no file opened on the
+/// UI thread); the details are read in the background.
+#[test]
+fn a_saved_playlist_loads_from_the_library_without_reading_files() {
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1000.0, 700.0))
+        .build_eframe(|cc| MoosikApp::new(cc));
+    h.run_steps(2);
+    let app = h.state_mut();
+    let paths: Vec<PathBuf> = (0..6).map(|i| PathBuf::from(format!("Z:/none/{i}.flac"))).collect();
+    let songs = paths.iter().enumerate().map(|(i, p)| library::Song {
+        path: p.clone(), size: 1, mtime: 1, title: format!("Song {i}"), artist: "A".into(), album: "B".into(),
+        album_artist: None, year: None, genre: None, disc: None, track: None, seconds: Some(60.0), added: 0,
+    }).collect();
+    app.use_library(library::Library { tags: library::TAGS, folders: vec![], songs });
+    app.playlist_store.push(SavedPlaylist { name: "t".into(), paths: paths.clone() });
+    let i = app.playlist_store.len() - 1;
+    app.load_saved_playlist(i);
+    let titles: Vec<&str> = app.playlist.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["Song 0", "Song 1", "Song 2", "Song 3", "Song 4", "Song 5"]);
+    assert!(app.playlist_hydrate_rx.is_some(), "details follow in the background");
+    app.playlist_store.pop();
+}
+
+/// Undo of Clear All and of a batch removal, around the playing song.
+#[test]
+fn undo_puts_the_queue_back_around_the_playing_song() {
+    let q: Vec<PathBuf> = ["a", "b", "c", "d", "c"].iter().map(PathBuf::from).collect();
+    let (a, c, z) = (Path::new("a"), Path::new("c"), Path::new("z"));
+    let at = Duration::from_secs(42);
+    let plan = |was, now, stopped| undo_queue_plan(&q, |p: &PathBuf| p.as_path(), was, now, stopped);
+    // Batch removal of rows 0 and 1 while row 2 ("c") plays: it played on
+    // (as row 0) and is row 2 again; playback is not touched.
+    assert_eq!(plan(Some(2), Some(c), None), UndoPlay::Keep(Some(2)));
+    // The second copy of "c" was playing: it comes back to its own row.
+    assert_eq!(plan(Some(4), Some(c), None), UndoPlay::Keep(Some(4)));
+    // Clear All stopped "c" at 0:42: it plays again from there, on its row.
+    assert_eq!(plan(Some(4), None, Some((c, at, false))), UndoPlay::Resume(4, at));
+    // It was paused: current again, Play picks up at 0:42.
+    assert_eq!(plan(Some(2), None, Some((c, at, true))), UndoPlay::PickUp(2, at));
+    // Something else was started since: it keeps playing, at its old row if
+    // it had one, and the stopped song is not brought back.
+    assert_eq!(plan(Some(2), Some(a), Some((c, at, false))), UndoPlay::Keep(Some(0)));
+    assert_eq!(plan(Some(2), Some(z), Some((c, at, false))), UndoPlay::Keep(None));
+    // Nothing was playing: the old current row comes back as it was.
+    assert_eq!(plan(Some(3), None, None), UndoPlay::Keep(Some(3)));
+    assert_eq!(plan(Some(9), None, None), UndoPlay::Keep(None), "row out of range");
+    assert_eq!(plan(None, None, None), UndoPlay::Keep(None));
 }
 
 /// The drawn position runs on between device-buffer steps, never more than
@@ -5427,4 +5715,479 @@ fn status_toasts_are_classified() {
         assert_eq!(kind(m), Warning, "{m}");
     }
     assert_eq!(kind("Shuffle on"), Info);
+}
+
+#[test]
+fn r2_11_q31_scan_survives_same_file_seek_and_caches_failure_for_run() {
+    use bitperfect::q31::{Q31Key, Q31Verdict};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!("moosik-r2-11-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let f = root.join("track.wav");
+    std::fs::write(&f, vec![0xAAu8; 4096]).unwrap();
+    let key = Q31Key::of(&f, 0).expect("key");
+
+    // Part A: seeking within the SAME file must NOT cancel/restart an in-flight scan.
+    let mut e = engine();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let old_cancel = Arc::clone(&e.q31_cancel);
+    e.bp_state.generation = 1;
+    e.bp_audio_gen = 10;
+    e.q31_rx = Some(Q31Scan { rx, generation: 1, audio_generation: 10, key: key.clone() });
+
+    // Simulate a seek in the same file: new session generation & audio generation,
+    // then start_bp calls begin_q31_scan(&f).
+    e.bp_state.generation = 2;
+    e.bp_audio_gen = 11;
+    e.begin_q31_scan(&f);
+    assert!(
+        !old_cancel.load(Ordering::Relaxed),
+        "seek within the same file cancelled the in-flight q31 scan"
+    );
+    let verdict = Q31Verdict { value_exact: true, samples: 128, first_failure: None, schema: 1 };
+    assert!(
+        tx.send(Q31Outcome::Verdict(verdict.clone())).is_ok(),
+        "seek within the same file dropped the in-flight q31 scan receiver"
+    );
+    e.poll_q31_scan(Some(&f));
+    assert_eq!(e.q31_cache.get(&key), Some(verdict), "in-flight scan result was not folded after seek");
+
+    // Part B: a failed scan must be cached for the run so replaying/seeking does not re-scan.
+    let bad = root.join("corrupt.wav");
+    std::fs::write(&bad, vec![0xFFu8; 4096]).unwrap();
+    let mut e2 = engine();
+    e2.bp_state.generation = 1;
+    e2.bp_audio_gen = 1;
+    e2.begin_q31_scan(&bad);
+    assert!(e2.q31_rx.is_some(), "first scan of corrupt file should start");
+    let t0 = std::time::Instant::now();
+    while e2.q31_rx.is_some() && t0.elapsed() < std::time::Duration::from_secs(5) {
+        e2.poll_q31_scan(Some(&bad));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(e2.q31_rx.is_none(), "corrupt file scan should have finished with failure");
+
+    // Second begin_q31_scan for the exact same unchanged failed file in the same run:
+    e2.bp_state.generation = 2;
+    e2.bp_audio_gen = 2;
+    e2.begin_q31_scan(&bad);
+    let respawned = e2.q31_rx.is_some();
+    e2.retire_q31_scan();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!respawned, "failed q31 scan was not cached for the run — spawned a new scan thread");
+}
+
+/// r5 (DSD continuity): the shared DSD route continues the decimator of the
+/// file before across a gapless append only when that file is a matching DSD
+/// track decoded from its top; anything else appends exactly as before.
+/// (The bit-for-bit proofs are in `dsd::decimate`; this checks the wiring.)
+#[test]
+fn a_dsd_append_continues_the_file_before_only_when_it_matches() {
+    let dir = std::env::temp_dir().join(format!("moosik_r5_dsd_tail_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.dsf");
+    let b = dir.join("b.dsf");
+    let c = dir.join("c128.dsf");
+    let wav = dir.join("p.wav");
+    spectrum::dsd_rate_tests::write_dsf(&a, 2_822_400, 0.05, 1_000.0, 2_000.0);
+    spectrum::dsd_rate_tests::write_dsf(&b, 2_822_400, 0.05, 1_500.0, 2_500.0);
+    spectrum::dsd_rate_tests::write_dsf(&c, 5_644_800, 0.05, 1_000.0, 2_000.0);
+    let tail = |e: &Engine| e.dsd_tail.as_ref().map(|(p, _, carried)| (p.clone(), *carried));
+
+    let mut e = engine();
+    e.idle_output = true;
+    e.dsd_fallback_target = 176_400;
+
+    e.start_dsd_fallback(&a, Opening::at(Duration::ZERO)).unwrap();
+    assert_eq!(tail(&e), Some((a.clone(), false)), "a started track continues nothing");
+    e.append_next(&b, 1.0).unwrap();
+    assert_eq!(tail(&e), Some((b.clone(), true)), "a matching DSD successor continues it");
+    // DSD128 lands on the same 176.4 kHz, but its decimator is a different one.
+    e.append_next(&c, 1.0).unwrap();
+    assert_eq!(tail(&e), Some((c.clone(), false)), "a different DSD rate starts fresh");
+
+    // A track started anywhere but its top is off the grid a successor would need.
+    e.start_dsd_fallback(&a, Opening::at(Duration::from_millis(10))).unwrap();
+    assert_eq!(tail(&e), Some((a.clone(), false)));
+    e.append_next(&b, 1.0).unwrap();
+    assert_eq!(tail(&e), Some((b.clone(), false)), "a seeked predecessor is not continued");
+
+    // A PCM track queued in between ends the chain.
+    let mut w = Vec::new();
+    let data: Vec<u8> = (0..4_410u32 * 2).flat_map(|i| ((i % 64) as i16 * 100).to_le_bytes()).collect();
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&44_100u32.to_le_bytes());
+    w.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+    w.extend_from_slice(&4u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    w.extend_from_slice(&data);
+    std::fs::write(&wav, w).unwrap();
+    e.append_next(&wav, 1.0).unwrap();
+    assert_eq!(tail(&e), None, "a PCM successor ends the DSD chain");
+
+    e.start_dsd_fallback(&a, Opening::at(Duration::ZERO)).unwrap();
+    assert!(tail(&e).is_some());
+    e.release_sink();
+    assert_eq!(tail(&e), None, "a released sink holds no chain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The queue and the resume point are written while Moosik runs, not only by
+/// a clean exit: a crash or a kill then loses at most 30 s. A pick-up from
+/// last time that was not played yet survives the write.
+#[test]
+fn the_session_is_saved_while_running_and_keeps_a_pending_pickup() {
+    let dir = crate::spectrum::test_profile::root().join("session-save");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = egui_kittest::Harness::builder().build_eframe(|cc| MoosikApp::new(cc));
+    let st = h.state_mut();
+    st.playlist = vec![Track::load(PathBuf::from("Z:/none/a.flac")), Track::load(PathBuf::from("Z:/none/b.flac"))];
+    st.current_index = Some(1);
+    st.play_state = PlayState::Stopped;
+    st.pickup = Some((1, Duration::from_secs(42)));
+    st.persist_session(&dir);
+    let q: Vec<PathBuf> = serde_json::from_slice(&std::fs::read(dir.join("last_playlist.json")).unwrap()).unwrap();
+    assert_eq!(q, vec![PathBuf::from("Z:/none/a.flac"), PathBuf::from("Z:/none/b.flac")]);
+    let p: Option<(usize, PathBuf, f32)> = serde_json::from_slice(&std::fs::read(dir.join("pickup.json")).unwrap()).unwrap();
+    assert_eq!(p, Some((1, PathBuf::from("Z:/none/b.flac"), 42.0)));
+    // Unchanged: nothing is written again.
+    std::fs::remove_file(dir.join("last_playlist.json")).unwrap();
+    st.persist_session(&dir);
+    assert!(!dir.join("last_playlist.json").exists());
+    // The queue changed: written.
+    st.playlist.truncate(1);
+    st.current_index = Some(0);
+    st.pickup = None;
+    st.persist_session(&dir);
+    let q: Vec<PathBuf> = serde_json::from_slice(&std::fs::read(dir.join("last_playlist.json")).unwrap()).unwrap();
+    assert_eq!(q, vec![PathBuf::from("Z:/none/a.flac")]);
+}
+
+/// One Esc closes one thing, the top-most: the shortcuts sheet, then the
+/// settings drawer, then the queue filter (r7 ux #3).
+#[test]
+fn r7_one_esc_closes_one_layer() {
+    use egui_kittest::Harness;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1300.0, 860.0))
+        .wgpu()
+        .build_eframe(|cc| MoosikApp::new(cc));
+    {
+        let app = h.state_mut();
+        app.appearance.visual.modern = true;
+        app.appearance.visual.mode = shell::UiMode::Listen;
+        app.appearance.visual.toys = false;
+        app.shell.keys_open = true;
+        app.shell.more_open = true;
+        app.filter_query = "abc".into();
+    }
+    h.run_steps(3);
+    let esc = |h: &mut Harness<'_, MoosikApp>| {
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+        h.run_steps(1);
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
+        h.run_steps(2);
+    };
+    esc(&mut h);
+    let s = h.state();
+    assert!(!s.shell.keys_open && s.shell.more_open && s.filter_query == "abc", "first Esc: the sheet only");
+    esc(&mut h);
+    let s = h.state();
+    assert!(!s.shell.more_open && s.filter_query == "abc", "second Esc: the drawer only");
+    esc(&mut h);
+    assert!(h.state().filter_query.is_empty(), "third Esc: the filter");
+}
+
+// -----------------------------------------------------------------------
+// r7 playback audit fixes
+// -----------------------------------------------------------------------
+
+/// A short stereo 48 kHz WAV for the r7 playback tests, in its own dir.
+fn r7_wav(tag: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("moosik_r7_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("t.wav");
+    let pcm: Vec<u8> = (0..48_000u32 * 2)
+        .flat_map(|i| ((i % 97) as i16 * 50).to_le_bytes())
+        .collect();
+    write_seek_wav(&wav, &pcm, 48_000, 2);
+    (dir, wav)
+}
+
+fn r7_settle(e: &mut Engine) -> SeekOutcome {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match e.poll_pending_seek() {
+            SeekOutcome::Working | SeekOutcome::Idle | SeekOutcome::Provisional(_) => {
+                assert!(Instant::now() < deadline, "the seek never resolved");
+                std::thread::yield_now();
+            }
+            other => return other,
+        }
+    }
+}
+
+/// r7 audit 3: a second seek while a slow seek is in flight keeps "paused".
+///
+/// During the slow path there is no sink; the pause intent lives only in
+/// `pending_seek`. `seek_to` read the sink alone, got "not paused", and the
+/// landing started the music under a Paused transport.
+#[test]
+fn r7_a_second_seek_in_flight_keeps_the_pause() {
+    let (dir, wav) = r7_wav("pause_seek");
+    let mut e = engine();
+    e.idle_output = true;
+
+    // Paused restart, still decoding off-thread.
+    e.play_seeked_async(&wav, Duration::from_millis(500), None, true);
+    assert!(e.sink.is_none() && e.pending_seek.is_some(), "setup: not off-thread");
+    // A second seek before it lands.
+    e.seek_to(&wav, Duration::from_millis(250)).unwrap();
+    let SeekOutcome::Landed(_) = r7_settle(&mut e) else { panic!("no landing") };
+    assert!(e.sink.as_ref().expect("installed").is_paused(),
+            "the second seek forgot the pause and started the music");
+    assert!(e.started_at.is_none(), "the clock runs while paused");
+
+    // After a failed async seek nothing is open (the app shows Paused); a
+    // seek from there lands paused too.
+    e.play_seeked_async(&dir.join("gone.wav"), Duration::from_millis(500), None, true);
+    let SeekOutcome::Failed(_) = r7_settle(&mut e) else { panic!("setup: no failure") };
+    assert!(e.sink.is_none() && e.pending_seek.is_none());
+    e.seek_to(&wav, Duration::from_millis(250)).unwrap();
+    let SeekOutcome::Landed(_) = r7_settle(&mut e) else { panic!("no landing") };
+    assert!(e.sink.as_ref().expect("installed").is_paused(),
+            "a seek from a released sink started playback");
+
+    e.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// r7 audit 4: a route opened paused on the shared mixer has no running
+/// clock.
+///
+/// `play_file_shared_at` held the sink paused but started `started_at`
+/// anyway, and `pause()` only takes the clock from an unpaused sink, so the
+/// seek bar moved through a paused restart.
+#[test]
+fn r7_a_paused_shared_open_keeps_the_clock_still() {
+    let (dir, wav) = r7_wav("paused_open");
+    let mut e = engine();
+    e.idle_output = true;
+    let opening = Opening { at: Duration::ZERO, paused: true };
+    e.play_file_shared_at(&wav, None, opening).unwrap();
+    assert!(e.sink.as_ref().unwrap().is_paused(), "setup: the sink is held paused");
+    assert!(e.started_at.is_none(), "the clock started under a paused open");
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(e.elapsed(), Duration::ZERO, "the position moved while paused");
+    // Play starts it.
+    e.resume();
+    assert!(e.started_at.is_some(), "resume did not start the clock");
+
+    // Unpaused opens are unchanged.
+    let opening = Opening { at: Duration::ZERO, paused: false };
+    e.play_file_shared_at(&wav, None, opening).unwrap();
+    assert!(e.started_at.is_some());
+    e.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// r7 audit 1: a dead shared output is noticed, reported, and replaced.
+///
+/// The device's error callback only printed, so a stream whose device went
+/// away left a sink that never emptied: `completion()` said Running forever,
+/// and every later track went to the same dead stream. A detached stream
+/// stands in for the device; the error callback's flag is set by hand.
+#[test]
+fn r7_a_dead_shared_output_fails_the_track_and_is_dropped() {
+    let mut e = engine();
+    let (stream, handle, _mixer) = rodio::OutputStream::detached(2, 48_000);
+    let sink = rodio::Sink::try_new(&handle).unwrap();
+    sink.append(rodio::source::SineWave::new(440.0));
+    e.rodio_out = Some((stream, handle.clone()));
+    e.sink = Some(sink);
+    e.started_at = Some(Instant::now());
+    assert_eq!(e.completion(), bitperfect::Completion::Running, "setup: a live stream runs");
+    assert!(!e.shared_output_dead());
+
+    handle.mark_dead_for_test();
+    assert!(e.shared_output_dead());
+    assert_eq!(
+        e.completion().failure(),
+        Some(bitperfect::fault::BACKEND_DEAD),
+        "a track on a dead output is not still running"
+    );
+    // The next open does not reuse it.
+    e.drop_dead_shared_output();
+    assert!(e.rodio_out.is_none(), "the dead stream would be handed to the next track");
+    e.stop();
+}
+
+/// r7 audit 1: `Sink::try_seek` gives up when nothing performs the seek.
+///
+/// The seek runs inside the source's periodic access on the audio thread.
+/// With nothing pulling the mixer (a dead output, a source blocked on a
+/// download) `recv()` waited forever on the UI thread.
+#[test]
+fn r7_a_seek_nothing_performs_returns_instead_of_hanging() {
+    let (_stream, handle, _mixer) = rodio::OutputStream::detached(2, 48_000);
+    let sink = rodio::Sink::try_new(&handle).unwrap();
+    sink.append(rodio::source::SineWave::new(440.0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = sink.try_seek(Duration::from_secs(1)).is_err();
+        let _ = tx.send(r);
+    });
+    let failed = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("try_seek hung with nothing pulling the mixer");
+    assert!(failed, "an unperformed seek was reported as done");
+}
+
+/// r7 audit 2: seeking a stream that is still downloading does not wait on
+/// the audio thread.
+///
+/// The fast path ran the container seek inside the mixer callback, where
+/// the read waits for the bytes; the UI waited on it. The seek now goes to
+/// the worker at once, and lands when the bytes arrive.
+#[test]
+fn r7_seeking_a_downloading_stream_goes_to_the_worker() {
+    use std::io::Write;
+    let (dir, wav) = r7_wav("downloading");
+    let data = std::fs::read(&wav).unwrap();
+    let (file, part) = (dir.join("yt.wav"), dir.join("yt.wav.part"));
+    // Past the reader's 64 KiB hold-back, well short of 0.8 s.
+    std::fs::write(&part, &data[..100_000]).unwrap();
+    crate::youtube::stream::begin(&file, part.clone(), data.len() as u64);
+
+    let mut e = engine();
+    e.idle_output = true;
+    e.play_file_shared_at(&file, None, Opening { at: Duration::ZERO, paused: true }).unwrap();
+    assert!(e.download_clock.is_some(), "a growing file must use the decoder worker");
+    let t = Instant::now();
+    let at = e.seek_to(&file, Duration::from_millis(800)).unwrap();
+    assert!(t.elapsed() < Duration::from_millis(500),
+            "the seek waited on the audio thread: {:?}", t.elapsed());
+    assert_eq!(at, Duration::from_millis(800));
+    assert!(e.sink.is_none() && e.pending_seek.is_some(), "not handed to the worker");
+
+    // The rest arrives; the seek lands, still paused.
+    std::fs::OpenOptions::new().append(true).open(&part).unwrap()
+        .write_all(&data[100_000..]).unwrap();
+    // The finished file where the download puts it (copied: the part is open).
+    std::fs::copy(&part, &file).unwrap();
+    crate::youtube::stream::end(&file, true);
+    let out = r7_settle(&mut e);
+    let SeekOutcome::Landed(_) = out else { panic!("no landing: {out:?}") };
+    assert!(e.sink.as_ref().unwrap().is_paused());
+    e.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Listen's title block, before (plain lines) and after (chips, a long
+/// title mid-scroll), as PNGs for the owner. Headless wgpu; nothing plays.
+#[test]
+#[ignore]
+fn r7_now_playing_shots() {
+    use egui_kittest::Harness;
+
+    let out = PathBuf::from(r"C:\Users\PC\Programming\moosik-v160-home\notes-164-visual-r7\agents\now-playing-shots");
+    std::fs::create_dir_all(&out).unwrap();
+    let shot = |name: &str, title: &str, block: bool, scroll: Option<f32>| {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1300.0, 860.0))
+            .with_step_dt(1.0 / 60.0)
+            .wgpu()
+            .build_eframe(|cc| MoosikApp::new(cc));
+        {
+            let app = h.state_mut();
+            let v = &mut app.appearance.visual;
+            v.modern = true;
+            v.mode = shell::UiMode::Listen;
+            v.animations = scroll.is_some();
+            v.ambient_drift = false;
+            v.toys = false;
+            v.title_block = block;
+            app.shell.zoomies = None;
+            app.shell.found_toast = None;
+            app.appearance.lyrics_auto = false;
+            app.root_ever_visible = true;
+            app.occluded_override = Some(false);
+            let mut t = Track::stub(PathBuf::from(r"C:\nowhere\r7_now_playing.flac"));
+            t.title = title.to_string();
+            t.artist = "Nils Frahm".to_string();
+            t.album = "All Melody".to_string();
+            t.sample_rate = Some(96_000);
+            t.bit_depth = Some(24);
+            app.playlist = vec![t];
+            app.current_index = Some(0);
+            app.play_state = if scroll.is_some() { PlayState::Playing } else { PlayState::Paused };
+        }
+        for step in 0..8 {
+            if let Some(s) = scroll {
+                h.state_mut().shell.set_marquee_since_for_test(Instant::now() - Duration::from_secs_f32(s));
+            }
+            h.input_mut().time = Some(1.0 + step as f64 / 60.0);
+            h.step();
+        }
+        let img = h.render().expect("wgpu render");
+        img.save(out.join(format!("{name}.png"))).unwrap();
+        h.state_mut().play_state = PlayState::Stopped;
+    };
+    let long = "Sunson (Live at the Barbican, London — An Extended Version for Two Pianos)";
+    shot("before_short", "Sunson", false, None);
+    shot("after_short", "Sunson", true, None);
+    shot("before_long", long, false, None);
+    shot("after_long_paused", long, true, None);
+    shot("after_long_scrolling", long, true, Some(3.6));
+}
+
+
+#[test]
+fn shared_replay_gain_is_track_local_and_live_changes_ramp() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let (sink, mut out) = Sink::new_idle();
+    let volume = 0.613409_f32;
+    let a = 0.792175_f32;
+    let b = 1.21223_f32;
+    let sample = 0.73429_f32;
+    let (old, mut old_out) = Sink::new_idle();
+    old.set_volume(volume * a);
+    old.append(rodio::buffer::SamplesBuffer::new(2, 48_000, vec![sample; 4]));
+    sink.set_volume(volume);
+    sink.append_with_replay_gain(
+        rodio::buffer::SamplesBuffer::new(2, 48_000, vec![sample; 4]), Arc::new(AtomicU32::new(a.to_bits())),
+    );
+    let gain = Arc::new(AtomicU32::new(b.to_bits()));
+    sink.append_with_replay_gain(
+        rodio::buffer::SamplesBuffer::new(2, 48_000, vec![sample; 4000]), gain.clone(),
+    );
+    for _ in 0..4 {
+        assert_eq!(out.next().unwrap().to_bits(), old_out.next().unwrap().to_bits());
+    }
+    for _ in 0..2 {
+        assert_eq!(out.next().unwrap().to_bits(), (sample * (volume * b)).to_bits());
+    }
+    gain.store(a.to_bits(), Ordering::Relaxed);
+    let mut last = sample * (volume * b);
+    let mut intermediate = 0;
+    let target = sample * (volume * a);
+    for _ in 0..800 {
+        let current = out.next().unwrap();
+        assert_eq!(current.to_bits(), out.next().unwrap().to_bits());
+        assert!(current <= last && current >= target);
+        intermediate += usize::from(current < last && current > target);
+        last = current;
+    }
+    assert_eq!(intermediate, 479);
+    assert_eq!(last.to_bits(), target.to_bits());
 }

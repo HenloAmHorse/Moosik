@@ -1,6 +1,6 @@
 [package]
 name = "moosik"
-version = "1.6.3"
+version = "1.6.4"
 edition = "2024"
 
 [[bin]]
@@ -32,7 +32,7 @@ alsa-dsd = ["dep:alsa"]
 leaf-diagnostics = ["rustfft/moosik-diagnostics"]
 
 [dependencies]
-eframe = { version = "=0.31.1", features = ["default", "moosik_windows_linked_viewport", "moosik_child_accesskit"] }
+eframe = { version = "=0.31.1", features = ["default", "moosik_windows_linked_viewport", "moosik_child_accesskit", "moosik_mesh_recycle"] }
 egui = "0.31"
 rodio = { version = "0.20", features = ["symphonia-all"] }
 lofty = "0.22"
@@ -105,6 +105,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects", "Win32_Security",
     # GetProcessMemoryInfo — the frame budget test reports memory.
     "Win32_System_ProcessStatus",
+    # FindFirstChangeNotificationW — the library follows the music folders
+    # (library_watch.rs); declarations only, no new crate.
+    "Win32_Storage_FileSystem",
 ] }
 # Media Foundation decodes the music videos YouTube delivers (video.rs), on
 # the graphics card through Direct3D 11 where it can. 0.58 is already in
@@ -134,6 +137,8 @@ rodio = { path = "vendor/rodio-0.20.1" }
 symphonia = { path = "vendor/symphonia-0.5.5" }
 symphonia-format-mkv = { path = "vendor/symphonia-format-mkv-0.5.5" }
 symphonia-format-ogg = { path = "vendor/symphonia-format-ogg-0.5.5" }
+symphonia-format-isomp4 = { path = "vendor/symphonia-format-isomp4-0.5.5" }
+symphonia-codec-aac = { path = "vendor/symphonia-codec-aac-0.5.5" }
 eframe = { path = "vendor/eframe-0.31.1" }
 # rustfft 6.4.1 plus the requested-output (pruned) inverse entry points and
 # live-row column passes the production ASLT inverse uses (R10-R13); see
@@ -145,6 +150,10 @@ rustfft = { path = "vendor/rustfft-6.4.1" }
 # copy is the exact published archive plus a once-per-frame flush for nested
 # passes; see vendor/egui-0.31.1/PATCH.md.
 egui = { path = "vendor/egui-0.31.1" }
+# epaint 0.31.1 plus Moosik r6 frame-buffer reuse (Tessellator/Mesh pool,
+# zero-alloc GalleyCache single-section lookup, no-op galley tint guard,
+# Mesh::clear fix); see vendor/epaint-0.31.1/PATCH.md.
+epaint = { path = "vendor/epaint-0.31.1" }
 
 [profile.release]
 opt-level = 3

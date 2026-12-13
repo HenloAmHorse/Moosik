@@ -201,8 +201,9 @@ const MAGIC_V4: u32 = 0x4D53_5034;
 const MAGIC_V5: u32 = 0x4D53_5035;
 
 /// Whether analyses published from now on are written as v5 (the cache
-/// settings). Off by default; reading v5 never depends on it.
-static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// settings). On by default since 1.6.4: lossless, about a third smaller,
+/// every file verified on write and on read. Reading v5 never depends on it.
+static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn set_compact(on: bool) {
     COMPACT.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -218,6 +219,9 @@ pub fn is_compact(raw: &[u8]) -> bool {
 }
 
 const V4_HEADER: usize = 24;
+
+/// The coarsest step a v5 plane may declare (1 << 8 codes, 5 dB).
+const MAX_SHIFT: u8 = 8;
 
 /// Header flag: a settings record follows the header.
 const FLAG_RECORD: u8 = 1;
@@ -292,15 +296,581 @@ impl std::fmt::Display for CacheError {
 // Compact resident frames
 // ---------------------------------------------------------------------------
 
-/// A whole track's analysis, held as quantiser codes.
+/// Compact resident code storage shared by [`PreFrames`] and whole-track
+/// reduction structures (`Pyramid` / `Level`).
+///
+/// * `Packed12`: 12-bit codes (`0..=4095`), stored as `lo` (1 B/cell) +
+///   nibble-packed `hi` (0.5 B/cell) = **1.5 B/cell** (-25% vs `Vec<u16>`).
+/// * `Packed8`: coarse 12-bit codes with `shift >= 4` (e.g. YouTube light
+///   format with shift 6 or 7), stored shifted down in `u8` = **1.0 B/cell**
+///   (-50% vs `Vec<u16>`). Every code reconstructs bit-identically as
+///   `(data[i] as u16) << shift`.
+/// * `Full16`: fallback for legacy 16-bit caches (`max_code == 65535`).
+#[derive(Clone, PartialEq)]
+pub(crate) enum CodeStorage {
+    Packed12 { lo: Vec<u8>, hi: Vec<u8> },
+    Packed8 { data: Vec<u8>, shift: u8 },
+    Full16(Vec<u16>),
+}
+
+#[derive(Clone)]
+pub(crate) struct CompactCodes {
+    storage: CodeStorage,
+    len: usize,
+}
+
+impl PartialEq for CompactCodes {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        match (&self.storage, &other.storage) {
+            (CodeStorage::Packed12 { lo: l1, hi: h1 }, CodeStorage::Packed12 { lo: l2, hi: h2 }) => {
+                l1 == l2 && h1 == h2
+            }
+            (CodeStorage::Packed8 { data: d1, shift: s1 }, CodeStorage::Packed8 { data: d2, shift: s2 })
+                if s1 == s2 =>
+            {
+                d1 == d2
+            }
+            (CodeStorage::Full16(a), CodeStorage::Full16(b)) => a == b,
+            _ => self.to_vec_u16() == other.to_vec_u16(),
+        }
+    }
+}
+
+impl std::fmt::Debug for CompactCodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CompactCodes(len={}, {} B)", self.len, self.payload_bytes())
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<Vec<u16>> for CompactCodes {
+    fn eq(&self, other: &Vec<u16>) -> bool {
+        if self.len != other.len() {
+            return false;
+        }
+        match &self.storage {
+            CodeStorage::Full16(v) => v == other,
+            _ => self.to_vec_u16() == *other,
+        }
+    }
+}
+
+impl Default for CompactCodes {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl CompactCodes {
+    pub(crate) fn empty() -> Self {
+        Self { storage: CodeStorage::Packed12 { lo: Vec::new(), hi: Vec::new() }, len: 0 }
+    }
+
+    pub(crate) fn from_packed12(lo: Vec<u8>, hi: Vec<u8>) -> Self {
+        let len = lo.len();
+        debug_assert_eq!(hi.len(), len.div_ceil(2));
+        Self { storage: CodeStorage::Packed12 { lo, hi }, len }
+    }
+
+    pub(crate) fn from_packed8(data: Vec<u8>, shift: u8) -> Self {
+        let len = data.len();
+        debug_assert!(shift >= 4 && shift <= MAX_SHIFT);
+        Self { storage: CodeStorage::Packed8 { data, shift }, len }
+    }
+
+    pub(crate) fn from_full16(codes: Vec<u16>) -> Self {
+        let len = codes.len();
+        Self { storage: CodeStorage::Full16(codes), len }
+    }
+
+    pub(crate) fn new_zeroed_like(&self, len: usize) -> Self {
+        if len == 0 {
+            return Self::empty();
+        }
+        match &self.storage {
+            CodeStorage::Packed8 { shift, .. } => {
+                Self { storage: CodeStorage::Packed8 { data: vec![0u8; len], shift: *shift }, len }
+            }
+            CodeStorage::Packed12 { .. } => Self {
+                storage: CodeStorage::Packed12 { lo: vec![0u8; len], hi: vec![0u8; len.div_ceil(2)] },
+                len,
+            },
+            CodeStorage::Full16(_) => {
+                Self { storage: CodeStorage::Full16(vec![0u16; len]), len }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn to_vec_u16(&self) -> Vec<u16> {
+        let mut out = vec![0u16; self.len];
+        self.read_slice_into(0, &mut out);
+        out
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new_zeroed_for(len: usize, max_code: u16, shift: u8) -> Self {
+        if len == 0 {
+            return Self::empty();
+        }
+        if max_code == V4_MAX_CODE && shift >= 4 {
+            Self { storage: CodeStorage::Packed8 { data: vec![0u8; len], shift }, len }
+        } else if max_code == V4_MAX_CODE {
+            Self {
+                storage: CodeStorage::Packed12 { lo: vec![0u8; len], hi: vec![0u8; len.div_ceil(2)] },
+                len,
+            }
+        } else {
+            Self { storage: CodeStorage::Full16(vec![0u16; len]), len }
+        }
+    }
+
+    pub(crate) fn from_u16_vec(codes: Vec<u16>, max_code: u16, shift: u8) -> Self {
+        let len = codes.len();
+        if len == 0 {
+            return Self::empty();
+        }
+        if max_code == V4_MAX_CODE {
+            if shift >= 4 {
+                let mask = (1u16 << shift) - 1;
+                if codes.iter().all(|&c| c <= V4_MAX_CODE && (c & mask) == 0) {
+                    let data: Vec<u8> = if len >= 65_536 {
+                        use rayon::prelude::*;
+                        let work = || {
+                            let mut out = vec![0u8; len];
+                            out.par_chunks_mut(65_536)
+                                .zip(codes.par_chunks(65_536))
+                                .for_each(|(dst, src)| {
+                                    for (d, &c) in dst.iter_mut().zip(src) {
+                                        *d = (c >> shift) as u8;
+                                    }
+                                });
+                            out
+                        };
+                        match crate::spectrum::gpu_calib::pool() {
+                            Some(pool) => pool.install(work),
+                            None => work(),
+                        }
+                    } else {
+                        codes.iter().map(|&c| (c >> shift) as u8).collect()
+                    };
+                    return Self::from_packed8(data, shift);
+                }
+            }
+            if codes.iter().all(|&c| c <= V4_MAX_CODE) {
+                let hi_len = len.div_ceil(2);
+                let mut lo = vec![0u8; len];
+                let mut hi = vec![0u8; hi_len];
+                if len >= 65_536 {
+                    use rayon::prelude::*;
+                    let mut work = || {
+                        let pairs = len / 2;
+                        let even_len = pairs * 2;
+                        lo[..even_len]
+                            .par_chunks_mut(65_536)
+                            .zip(hi[..pairs].par_chunks_mut(32_768))
+                            .zip(codes[..even_len].par_chunks(65_536))
+                            .for_each(|((lo_blk, hi_blk), src_blk)| {
+                                for ((lo2, hb), src2) in lo_blk
+                                    .chunks_exact_mut(2)
+                                    .zip(hi_blk.iter_mut())
+                                    .zip(src_blk.chunks_exact(2))
+                                {
+                                    lo2[0] = (src2[0] & 0xFF) as u8;
+                                    lo2[1] = (src2[1] & 0xFF) as u8;
+                                    *hb = (((src2[0] >> 8) as u8) & 0x0F)
+                                        | ((((src2[1] >> 8) as u8) & 0x0F) << 4);
+                                }
+                            });
+                        if len % 2 == 1 {
+                            let last = codes[len - 1];
+                            lo[len - 1] = (last & 0xFF) as u8;
+                            hi[hi_len - 1] = ((last >> 8) as u8) & 0x0F;
+                        }
+                    };
+                    match crate::spectrum::gpu_calib::pool() {
+                        Some(pool) => pool.install(work),
+                        None => work(),
+                    }
+                } else {
+                    let pairs = len / 2;
+                    for p in 0..pairs {
+                        let c0 = codes[2 * p];
+                        let c1 = codes[2 * p + 1];
+                        lo[2 * p] = (c0 & 0xFF) as u8;
+                        lo[2 * p + 1] = (c1 & 0xFF) as u8;
+                        hi[p] = (((c0 >> 8) as u8) & 0x0F) | ((((c1 >> 8) as u8) & 0x0F) << 4);
+                    }
+                    if len % 2 == 1 {
+                        let last = codes[len - 1];
+                        lo[len - 1] = (last & 0xFF) as u8;
+                        hi[hi_len - 1] = ((last >> 8) as u8) & 0x0F;
+                    }
+                }
+                return Self::from_packed12(lo, hi);
+            }
+        }
+        Self::from_full16(codes)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn payload_bytes(&self) -> usize {
+        match &self.storage {
+            CodeStorage::Packed12 { lo, hi } => lo.len() + hi.len(),
+            CodeStorage::Packed8 { data, .. } => data.len(),
+            CodeStorage::Full16(v) => v.len() * std::mem::size_of::<u16>(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        match &self.storage {
+            CodeStorage::Packed12 { lo, hi } => lo.capacity() + hi.capacity(),
+            CodeStorage::Packed8 { data, .. } => data.capacity(),
+            CodeStorage::Full16(v) => v.capacity() * std::mem::size_of::<u16>(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::empty();
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn get(&self, idx: usize) -> Option<u16> {
+        if idx >= self.len {
+            return None;
+        }
+        Some(match &self.storage {
+            CodeStorage::Packed12 { lo, hi } => {
+                let nib = if idx & 1 == 0 { hi[idx >> 1] & 0x0F } else { hi[idx >> 1] >> 4 };
+                lo[idx] as u16 | ((nib as u16) << 8)
+            }
+            CodeStorage::Packed8 { data, shift } => (data[idx] as u16) << *shift,
+            CodeStorage::Full16(v) => v[idx],
+        })
+    }
+
+    #[inline]
+    pub(crate) fn read_slice_into(&self, offset: usize, out: &mut [u16]) {
+        let count = out.len();
+        debug_assert!(offset + count <= self.len);
+        match &self.storage {
+            CodeStorage::Packed12 { lo, hi } => {
+                let lo_s = &lo[offset..offset + count];
+                if offset & 1 == 0 {
+                    let pairs = count / 2;
+                    let hi_s = &hi[offset >> 1..(offset >> 1) + pairs];
+                    for ((dst2, lo2), &hb) in out[..pairs * 2]
+                        .chunks_exact_mut(2)
+                        .zip(lo_s[..pairs * 2].chunks_exact(2))
+                        .zip(hi_s.iter())
+                    {
+                        dst2[0] = lo2[0] as u16 | (((hb & 0x0F) as u16) << 8);
+                        dst2[1] = lo2[1] as u16 | (((hb >> 4) as u16) << 8);
+                    }
+                    if count & 1 == 1 {
+                        let i = offset + count - 1;
+                        let hb = hi[i >> 1];
+                        out[count - 1] = lo_s[count - 1] as u16 | (((hb & 0x0F) as u16) << 8);
+                    }
+                } else {
+                    for (j, d) in out.iter_mut().enumerate() {
+                        let i = offset + j;
+                        let hb = hi[i >> 1];
+                        let nib = if i & 1 == 0 { hb & 0x0F } else { hb >> 4 };
+                        *d = lo_s[j] as u16 | ((nib as u16) << 8);
+                    }
+                }
+            }
+            CodeStorage::Packed8 { data, shift } => {
+                let sh = *shift;
+                for (d, &b) in out.iter_mut().zip(&data[offset..offset + count]) {
+                    *d = (b as u16) << sh;
+                }
+            }
+            CodeStorage::Full16(v) => {
+                out.copy_from_slice(&v[offset..offset + count]);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn max_slice_into(&self, offset: usize, out: &mut [u16]) {
+        let count = out.len();
+        debug_assert!(offset + count <= self.len);
+        match &self.storage {
+            CodeStorage::Packed12 { lo, hi } => {
+                let lo_s = &lo[offset..offset + count];
+                if offset & 1 == 0 {
+                    let pairs = count / 2;
+                    let hi_s = &hi[offset >> 1..(offset >> 1) + pairs];
+                    for ((dst2, lo2), &hb) in out[..pairs * 2]
+                        .chunks_exact_mut(2)
+                        .zip(lo_s[..pairs * 2].chunks_exact(2))
+                        .zip(hi_s.iter())
+                    {
+                        let c0 = lo2[0] as u16 | (((hb & 0x0F) as u16) << 8);
+                        let c1 = lo2[1] as u16 | (((hb >> 4) as u16) << 8);
+                        dst2[0] = dst2[0].max(c0);
+                        dst2[1] = dst2[1].max(c1);
+                    }
+                    if count & 1 == 1 {
+                        let i = offset + count - 1;
+                        let hb = hi[i >> 1];
+                        let c = lo_s[count - 1] as u16 | (((hb & 0x0F) as u16) << 8);
+                        out[count - 1] = out[count - 1].max(c);
+                    }
+                } else {
+                    for (j, d) in out.iter_mut().enumerate() {
+                        let i = offset + j;
+                        let hb = hi[i >> 1];
+                        let nib = if i & 1 == 0 { hb & 0x0F } else { hb >> 4 };
+                        let c = lo_s[j] as u16 | ((nib as u16) << 8);
+                        *d = (*d).max(c);
+                    }
+                }
+            }
+            CodeStorage::Packed8 { data, shift } => {
+                let sh = *shift;
+                for (d, &b) in out.iter_mut().zip(&data[offset..offset + count]) {
+                    *d = (*d).max((b as u16) << sh);
+                }
+            }
+            CodeStorage::Full16(v) => {
+                for (d, &c) in out.iter_mut().zip(&v[offset..offset + count]) {
+                    *d = (*d).max(c);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_slice(&mut self, offset: usize, src: &[u16]) {
+        let count = src.len();
+        debug_assert!(offset + count <= self.len);
+        match &mut self.storage {
+            CodeStorage::Packed12 { lo, hi } => {
+                let lo_s = &mut lo[offset..offset + count];
+                if offset & 1 == 0 {
+                    let pairs = count / 2;
+                    let hi_s = &mut hi[offset >> 1..(offset >> 1) + pairs];
+                    for ((lo2, hb), src2) in lo_s[..pairs * 2]
+                        .chunks_exact_mut(2)
+                        .zip(hi_s.iter_mut())
+                        .zip(src[..pairs * 2].chunks_exact(2))
+                    {
+                        lo2[0] = (src2[0] & 0xFF) as u8;
+                        lo2[1] = (src2[1] & 0xFF) as u8;
+                        *hb = (((src2[0] >> 8) as u8) & 0x0F)
+                            | ((((src2[1] >> 8) as u8) & 0x0F) << 4);
+                    }
+                    if count & 1 == 1 {
+                        let i = offset + count - 1;
+                        let c = src[count - 1];
+                        lo_s[count - 1] = (c & 0xFF) as u8;
+                        let hb = &mut hi[i >> 1];
+                        *hb = (*hb & 0xF0) | (((c >> 8) as u8) & 0x0F);
+                    }
+                } else {
+                    for (j, &c) in src.iter().enumerate() {
+                        let i = offset + j;
+                        lo_s[j] = (c & 0xFF) as u8;
+                        let nib = ((c >> 8) as u8) & 0x0F;
+                        let hb = &mut hi[i >> 1];
+                        if i & 1 == 0 {
+                            *hb = (*hb & 0xF0) | nib;
+                        } else {
+                            *hb = (*hb & 0x0F) | (nib << 4);
+                        }
+                    }
+                }
+            }
+            CodeStorage::Packed8 { data, shift } => {
+                let sh = *shift;
+                for (d, &c) in data[offset..offset + count].iter_mut().zip(src.iter()) {
+                    *d = (c >> sh) as u8;
+                }
+            }
+            CodeStorage::Full16(v) => {
+                v[offset..offset + count].copy_from_slice(src);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn slice_cow(&self, offset: usize, count: usize) -> std::borrow::Cow<'_, [u16]> {
+        match &self.storage {
+            CodeStorage::Full16(v) => std::borrow::Cow::Borrowed(&v[offset..offset + count]),
+            _ => {
+                let mut out = vec![0u16; count];
+                self.read_slice_into(offset, &mut out);
+                std::borrow::Cow::Owned(out)
+            }
+        }
+    }
+
+    pub(crate) fn all_divisible_by_pow2(&self, shift: u8) -> bool {
+        if shift == 0 {
+            return true;
+        }
+        let mask = (1u16 << shift) - 1;
+        match &self.storage {
+            CodeStorage::Packed8 { shift: my_sh, data } => {
+                if *my_sh >= shift {
+                    true
+                } else {
+                    let rem = shift - *my_sh;
+                    let m = (1u8 << rem) - 1;
+                    data.iter().all(|&b| (b & m) == 0)
+                }
+            }
+            CodeStorage::Packed12 { lo, hi } => {
+                if shift <= 8 {
+                    let m = mask as u8;
+                    lo.iter().all(|&b| (b & m) == 0)
+                } else {
+                    let hi_m = (mask >> 8) as u8;
+                    lo.iter().all(|&b| b == 0)
+                        && (0..self.len).all(|i| {
+                            let hb = hi[i >> 1];
+                            let nib = if i & 1 == 0 { hb & 0x0F } else { hb >> 4 };
+                            (nib & hi_m) == 0
+                        })
+                }
+            }
+            CodeStorage::Full16(v) => v.iter().all(|&c| (c & mask) == 0),
+        }
+    }
+
+    pub(crate) fn down_shifted(&self, shift: u8) -> std::borrow::Cow<'_, [u16]> {
+        match &self.storage {
+            CodeStorage::Full16(v) if shift == 0 => std::borrow::Cow::Borrowed(v.as_slice()),
+            CodeStorage::Full16(v) => {
+                if v.len() >= 65_536 {
+                    use rayon::prelude::*;
+                    let work = || {
+                        let mut out = vec![0u16; v.len()];
+                        out.par_chunks_mut(65_536)
+                            .zip(v.par_chunks(65_536))
+                            .for_each(|(dst, src)| {
+                                for (d, &s) in dst.iter_mut().zip(src) {
+                                    *d = s >> shift;
+                                }
+                            });
+                        out
+                    };
+                    let out = match crate::spectrum::gpu_calib::pool() {
+                        Some(pool) => pool.install(work),
+                        None => work(),
+                    };
+                    std::borrow::Cow::Owned(out)
+                } else {
+                    std::borrow::Cow::Owned(v.iter().map(|&x| x >> shift).collect())
+                }
+            }
+            CodeStorage::Packed8 { data, shift: my_sh } => {
+                let len = self.len;
+                let sh_my = *my_sh;
+                let conv = |b: u8| -> u16 {
+                    if sh_my >= shift {
+                        (b as u16) << (sh_my - shift)
+                    } else {
+                        (b as u16) >> (shift - sh_my)
+                    }
+                };
+                if len >= 65_536 {
+                    use rayon::prelude::*;
+                    let work = || {
+                        let mut out = vec![0u16; len];
+                        out.par_chunks_mut(65_536)
+                            .zip(data.par_chunks(65_536))
+                            .for_each(|(dst, src)| {
+                                for (d, &b) in dst.iter_mut().zip(src) {
+                                    *d = conv(b);
+                                }
+                            });
+                        out
+                    };
+                    let out = match crate::spectrum::gpu_calib::pool() {
+                        Some(pool) => pool.install(work),
+                        None => work(),
+                    };
+                    std::borrow::Cow::Owned(out)
+                } else {
+                    std::borrow::Cow::Owned(data.iter().map(|&b| conv(b)).collect())
+                }
+            }
+            CodeStorage::Packed12 { lo, hi } => {
+                let len = self.len;
+                if len >= 65_536 {
+                    use rayon::prelude::*;
+                    let work = || {
+                        let mut out = vec![0u16; len];
+                        let pairs = len / 2;
+                        let even_len = pairs * 2;
+                        out[..even_len]
+                            .par_chunks_mut(65_536)
+                            .zip(lo[..even_len].par_chunks(65_536))
+                            .zip(hi[..pairs].par_chunks(32_768))
+                            .for_each(|((dst_blk, lo_blk), hi_blk)| {
+                                for ((dst2, lo2), &hb) in dst_blk
+                                    .chunks_exact_mut(2)
+                                    .zip(lo_blk.chunks_exact(2))
+                                    .zip(hi_blk.iter())
+                                {
+                                    let c0 = lo2[0] as u16 | (((hb & 0x0F) as u16) << 8);
+                                    let c1 = lo2[1] as u16 | (((hb >> 4) as u16) << 8);
+                                    dst2[0] = c0 >> shift;
+                                    dst2[1] = c1 >> shift;
+                                }
+                            });
+                        if len & 1 == 1 {
+                            let c = lo[len - 1] as u16 | (((hi[len >> 1] & 0x0F) as u16) << 8);
+                            out[len - 1] = c >> shift;
+                        }
+                        out
+                    };
+                    let out = match crate::spectrum::gpu_calib::pool() {
+                        Some(pool) => pool.install(work),
+                        None => work(),
+                    };
+                    std::borrow::Cow::Owned(out)
+                } else {
+                    let mut out = vec![0u16; len];
+                    self.read_slice_into(0, &mut out);
+                    if shift > 0 {
+                        for c in &mut out {
+                            *c >>= shift;
+                        }
+                    }
+                    std::borrow::Cow::Owned(out)
+                }
+            }
+        }
+    }
+}
+
+/// A whole track's analysis, held as compact quantiser codes.
 #[derive(Clone, Default, PartialEq)]
 pub struct PreFrames {
-    codes: Vec<u16>,
+    storage: CompactCodes,
     bars: usize,
     frames: usize,
     /// Largest code, and therefore what returns the `0.0..=1.0` domain. 4095
     /// for v4, 65535 for a legacy cache kept at its own precision.
     max_code: u16,
+    /// Codes are multiples of `1 << shift` (a coarse analysis, see
+    /// [`PreFrames::coarsen`]); 0 for exact. v5 stores them divided.
+    shift: u8,
     /// `1 / max_code`, stored so every consumer computes a value the same way.
     ///
     /// Not a micro-optimisation. The display multiplies by a reciprocal and a
@@ -313,6 +883,14 @@ pub struct PreFrames {
 
 /// Summarised, never dumped. A failing `assert_eq!` on a whole track would
 /// otherwise print tens of millions of codes.
+/// A v4 code rounded to the nearest multiple of `1 << shift` (see
+/// [`PreFrames::coarsen`]), never past the top.
+pub fn coarse_code(c: u16, shift: u8) -> u16 {
+    let step = 1u32 << shift;
+    let top = V4_MAX_CODE as u32 / step;
+    (((c as u32 + step / 2) / step).min(top) * step) as u16
+}
+
 impl std::fmt::Debug for PreFrames {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -339,11 +917,31 @@ impl PreFrames {
             return Self::default();
         }
         let frames = rows.iter().filter(|r| r.len() == bars).count();
-        let mut codes = Vec::with_capacity(frames * bars);
+        let cells = frames * bars;
+        let mut lo = Vec::with_capacity(cells);
+        let mut hi = vec![0u8; cells.div_ceil(2)];
+        let mut idx = 0usize;
         for row in rows.iter().filter(|r| r.len() == bars) {
-            codes.extend(row.iter().map(|&v| quantise(v, V4_MAX_CODE)));
+            for &v in row {
+                let c = quantise(v, V4_MAX_CODE);
+                lo.push((c & 0xFF) as u8);
+                let nib = ((c >> 8) as u8) & 0x0F;
+                if idx & 1 == 0 {
+                    hi[idx >> 1] = nib;
+                } else {
+                    hi[idx >> 1] |= nib << 4;
+                }
+                idx += 1;
+            }
         }
-        Self::assemble(codes, frames, bars, V4_MAX_CODE)
+        Self {
+            storage: CompactCodes::from_packed12(lo, hi),
+            bars,
+            frames,
+            max_code: V4_MAX_CODE,
+            shift: 0,
+            inv_max: 1.0 / V4_MAX_CODE as f32,
+        }
     }
 
     /// Build from v4 codes already laid out frames × bars.
@@ -358,26 +956,108 @@ impl PreFrames {
     }
 
     fn assemble(codes: Vec<u16>, frames: usize, bars: usize, max_code: u16) -> Self {
-        Self { codes, bars, frames, max_code, inv_max: 1.0 / max_code as f32 }
+        let storage = CompactCodes::from_u16_vec(codes, max_code, 0);
+        Self { storage, bars, frames, max_code, shift: 0, inv_max: 1.0 / max_code as f32 }
     }
 
-    /// Drop every row **and release the memory holding them**.
+    /// Round every code to a multiple of `1 << shift` (error at most half a
+    /// step), never above the top code. For a lossy source (YouTube), whose
+    /// analysis then stores in a fraction of the bytes. Done before display, so
+    /// what is shown is what is stored.
     ///
-    /// `Vec::clear` sets the length to zero and keeps the capacity, which for a
-    /// long track is 87 MiB retained by a cache nobody is going to read again.
-    /// The whole point of clearing an obsolete analysis is to get that back, so
-    /// the buffer is replaced rather than emptied.
-    ///
-    /// Still called `clear`, and still called through `clear_pre_frames`, so
-    /// the source-level guard in `nothing_writes_the_cached_matrix_directly`
-    /// keeps counting what it was written to count.
-    ///
-    /// Outside the tests nothing calls it any more: the shared planes
-    /// (`pre_frames`, and `Stereo`'s since the whole-track view) are released
-    /// by replacing their `Arc`, never by clearing what another holder sees.
+    /// When `shift >= 4`, re-packs directly into 1-byte/cell `Packed8` (-50% RAM).
+    pub fn coarsen(&mut self, shift: u8) {
+        if shift == 0 || self.max_code != V4_MAX_CODE || self.shift != 0 {
+            return;
+        }
+        let cells = self.storage.len();
+        if shift >= 4 {
+            let mut data = vec![0u8; cells];
+            if cells >= 65_536 {
+                use rayon::prelude::*;
+                let mut work = || {
+                    let s = &self.storage;
+                    data.par_chunks_mut(65_536).enumerate().for_each(|(bi, dst)| {
+                        let base = bi * 65_536;
+                        let mut tmp = vec![0u16; dst.len()];
+                        s.read_slice_into(base, &mut tmp);
+                        for (d, &c) in dst.iter_mut().zip(&tmp) {
+                            *d = (coarse_code(c, shift) >> shift) as u8;
+                        }
+                    });
+                };
+                match crate::spectrum::gpu_calib::pool() {
+                    Some(pool) => pool.install(work),
+                    None => work(),
+                }
+            } else {
+                let mut tmp = vec![0u16; cells];
+                self.storage.read_slice_into(0, &mut tmp);
+                for (d, &c) in data.iter_mut().zip(&tmp) {
+                    *d = (coarse_code(c, shift) >> shift) as u8;
+                }
+            }
+            self.storage = CompactCodes::from_packed8(data, shift);
+            self.shift = shift;
+            return;
+        }
+        match &mut self.storage.storage {
+            CodeStorage::Packed12 { lo, hi } => {
+                let len = lo.len();
+                let pairs = len / 2;
+                let even_len = pairs * 2;
+                let mut work = || {
+                    if len >= 65_536 {
+                        use rayon::prelude::*;
+                        lo[..even_len]
+                            .par_chunks_mut(65_536)
+                            .zip(hi[..pairs].par_chunks_mut(32_768))
+                            .for_each(|(lo_blk, hi_blk)| {
+                                for (lo2, hb) in lo_blk.chunks_exact_mut(2).zip(hi_blk.iter_mut()) {
+                                    let c0 = coarse_code(lo2[0] as u16 | (((*hb & 0x0F) as u16) << 8), shift);
+                                    let c1 = coarse_code(lo2[1] as u16 | (((*hb >> 4) as u16) << 8), shift);
+                                    lo2[0] = (c0 & 0xFF) as u8;
+                                    lo2[1] = (c1 & 0xFF) as u8;
+                                    *hb = (((c0 >> 8) as u8) & 0x0F) | ((((c1 >> 8) as u8) & 0x0F) << 4);
+                                }
+                            });
+                    } else {
+                        for (lo2, hb) in lo[..even_len].chunks_exact_mut(2).zip(hi[..pairs].iter_mut()) {
+                            let c0 = coarse_code(lo2[0] as u16 | (((*hb & 0x0F) as u16) << 8), shift);
+                            let c1 = coarse_code(lo2[1] as u16 | (((*hb >> 4) as u16) << 8), shift);
+                            lo2[0] = (c0 & 0xFF) as u8;
+                            lo2[1] = (c1 & 0xFF) as u8;
+                            *hb = (((c0 >> 8) as u8) & 0x0F) | ((((c1 >> 8) as u8) & 0x0F) << 4);
+                        }
+                    }
+                    if len & 1 == 1 {
+                        let c = coarse_code(lo[len - 1] as u16 | (((hi[len >> 1] & 0x0F) as u16) << 8), shift);
+                        lo[len - 1] = (c & 0xFF) as u8;
+                        hi[len >> 1] = ((c >> 8) as u8) & 0x0F;
+                    }
+                };
+                if len >= 65_536 {
+                    match crate::spectrum::gpu_calib::pool() {
+                        Some(pool) => pool.install(work),
+                        None => work(),
+                    }
+                } else {
+                    work();
+                }
+            }
+            CodeStorage::Full16(v) => {
+                for c in v {
+                    *c = coarse_code(*c, shift);
+                }
+            }
+            CodeStorage::Packed8 { .. } => {}
+        }
+        self.shift = shift;
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear(&mut self) {
-        self.codes = Vec::new();
+        self.storage.clear();
         self.frames = 0;
         self.bars = 0;
     }
@@ -395,11 +1075,18 @@ impl PreFrames {
         self.bars
     }
 
+    #[inline]
+    pub(crate) fn new_compact_like(&self, len: usize) -> CompactCodes {
+        self.storage.new_zeroed_like(len)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn shift(&self) -> u8 {
+        self.shift
+    }
+
     /// Largest code in this cache's own depth.
-    ///
-    /// Used by the tests that check a legacy cache was not requantised on load.
-    /// The display path uses [`PreFrames::inv_max`] instead, which is the same
-    /// fact in the form every consumer needs it.
     #[allow(dead_code)]
     pub fn max_code(&self) -> u16 {
         self.max_code
@@ -407,14 +1094,76 @@ impl PreFrames {
 
     /// One row of codes. `None` past the end.
     ///
-    /// A subslice: no decode, no allocation, no scan of the rows before it.
+    /// O(1) random access: borrows directly for 16-bit caches or unpacks one
+    /// single row on the fly from `Packed12` / `Packed8`. Hot loops should use
+    /// [`PreFrames::read_row_into`] or [`PreFrames::max_row_into`] for zero allocation.
     #[inline]
-    pub fn row(&self, frame: usize) -> Option<&[u16]> {
+    pub fn row(&self, frame: usize) -> Option<std::borrow::Cow<'_, [u16]>> {
         if frame >= self.frames {
             return None;
         }
         let base = frame * self.bars;
-        self.codes.get(base..base + self.bars)
+        Some(self.storage.slice_cow(base, self.bars))
+    }
+
+    /// Unpack `frame`'s first `out.len().min(self.bars)` codes into `out` with
+    /// zero heap allocation. Returns `false` if `frame >= self.frames`.
+    #[inline]
+    pub fn read_row_into(&self, frame: usize, out: &mut [u16]) -> bool {
+        if frame >= self.frames {
+            return false;
+        }
+        let n = out.len().min(self.bars);
+        let base = frame * self.bars;
+        self.storage.read_slice_into(base, &mut out[..n]);
+        true
+    }
+
+    /// Fold `frame`'s first `out.len().min(self.bars)` codes into `out` via
+    /// element-wise maximum, with zero heap allocation.
+    #[inline]
+    pub fn max_row_into(&self, frame: usize, out: &mut [u16]) -> bool {
+        if frame >= self.frames {
+            return false;
+        }
+        let n = out.len().min(self.bars);
+        let base = frame * self.bars;
+        self.storage.max_slice_into(base, &mut out[..n]);
+        true
+    }
+
+    /// Unpack bars `g_lo..g_hi` of `frame` into `out` (zero heap allocation).
+    #[inline]
+    pub fn read_row_range_into(&self, frame: usize, g_lo: usize, g_hi: usize, out: &mut [u16]) -> bool {
+        if frame >= self.frames || g_hi > self.bars || g_lo > g_hi {
+            return false;
+        }
+        let n = g_hi - g_lo;
+        debug_assert_eq!(out.len(), n);
+        self.storage.read_slice_into(frame * self.bars + g_lo, out);
+        true
+    }
+
+    /// Fold bars `g_lo..g_hi` of `frame` into `out` via element-wise max (zero allocation).
+    #[inline]
+    pub fn max_row_range_into(&self, frame: usize, g_lo: usize, g_hi: usize, out: &mut [u16]) -> bool {
+        if frame >= self.frames || g_hi > self.bars || g_lo > g_hi {
+            return false;
+        }
+        let n = g_hi - g_lo;
+        debug_assert_eq!(out.len(), n);
+        self.storage.max_slice_into(frame * self.bars + g_lo, out);
+        true
+    }
+
+    /// Single cell lookup in O(1) with zero allocation.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn get_cell(&self, frame: usize, bar: usize) -> Option<u16> {
+        if frame >= self.frames || bar >= self.bars {
+            return None;
+        }
+        self.storage.get(frame * self.bars + bar)
     }
 
     /// The `0.0..=1.0` value a code stands for, at this cache's depth.
@@ -430,11 +1179,6 @@ impl PreFrames {
         self.inv_max
     }
 
-    /// One row as floats, allocating.
-    ///
-    /// For tests. The display path deliberately does not use it — it reads
-    /// codes and converts in place — so this is dead in a non-test build and
-    /// says so rather than being kept alive by a caller invented for it.
     #[allow(dead_code)]
     pub fn row_vec(&self, frame: usize) -> Vec<f32> {
         self.row(frame)
@@ -443,33 +1187,23 @@ impl PreFrames {
     }
 
     /// Largest value each bar reaches across the whole track.
-    ///
-    /// Replaces a full-track scan that took `&[Vec<f32>]`. One pass over the
-    /// codes, no intermediate rows.
     pub fn peak_per_bar(&self) -> Vec<f32> {
         let mut peak = vec![0u16; self.bars];
-        for row in self.codes.chunks_exact(self.bars.max(1)) {
-            for (p, &c) in peak.iter_mut().zip(row) {
-                *p = (*p).max(c);
-            }
+        for f in 0..self.frames {
+            self.max_row_into(f, &mut peak);
         }
         peak.into_iter().map(|c| self.value(c)).collect()
     }
 
-    /// Bytes of payload — what the codes actually occupy.
-    ///
-    /// Distinct from [`PreFrames::capacity_bytes`] on purpose: a `Vec` that has
-    /// been emptied reports zero length while still holding its buffer, so a
-    /// length-derived figure is the wrong number to answer "did clearing this
-    /// give the memory back".
+    /// Bytes of payload — what the codes actually occupy in compact storage.
     #[allow(dead_code)]
     pub fn payload_bytes(&self) -> usize {
-        self.codes.len() * std::mem::size_of::<u16>()
+        self.storage.payload_bytes()
     }
 
     /// Bytes of backing allocation — what the process is actually holding.
     pub fn capacity_bytes(&self) -> usize {
-        self.codes.capacity() * std::mem::size_of::<u16>()
+        self.storage.capacity_bytes()
     }
 
     // ── encoding ────────────────────────────────────────────────────────────
@@ -507,15 +1241,30 @@ impl PreFrames {
     /// rows, a reference of another shape) or when the bytes just written do
     /// not decode back to these rows. The caller then writes v4: a compact
     /// file is only ever published after it has been read back whole.
+    /// Codes shifted down to their stored step (`codes >> shift`), borrowed
+    /// directly when `shift == 0` and computed in parallel on the analysis
+    /// pool when large and shifted.
+    pub(crate) fn down_shifted(&self) -> std::borrow::Cow<'_, [u16]> {
+        self.storage.down_shifted(self.shift)
+    }
+
     pub fn to_v5_with(&self, record: &[u8], reference: Option<&PreFrames>) -> Option<Vec<u8>> {
+        let refd = reference.map(|r| r.down_shifted());
+        let ref_pair = reference.zip(refd.as_deref());
+        self.to_v5_with_ref_down(record, ref_pair)
+    }
+
+    pub(crate) fn to_v5_with_ref_down(&self, record: &[u8], reference: Option<(&PreFrames, &[u16])>) -> Option<Vec<u8>> {
         assert!(record.len() <= u16::MAX as usize, "a settings record is at most 64 KiB");
-        let same_shape = |r: &PreFrames| r.frames == self.frames && r.bars == self.bars && r.max_code == V4_MAX_CODE;
+        let same_shape = |(r, _): (&PreFrames, &[u16])| r.frames == self.frames && r.bars == self.bars && r.max_code == V4_MAX_CODE;
         if self.max_code != V4_MAX_CODE || self.frames == 0 || self.bars == 0 || !reference.is_none_or(same_shape) {
             return None;
         }
-        let refc = reference.map(|r| &r.codes[..]);
-        let body = v5::encode(&self.codes, self.frames, self.bars, refc);
-        if body.len() > u32::MAX as usize || v5::decode(&body, self.frames, self.bars, refc).ok().as_deref() != Some(&self.codes[..]) {
+        let ref_shift = reference.map_or(0, |(r, _)| r.shift);
+        let refc = reference.map(|(_, c)| c);
+        let mine = self.down_shifted();
+        let body = v5::encode(&mine, self.frames, self.bars, refc);
+        if body.len() > u32::MAX as usize || !v5::verify(&body, &mine, self.frames, self.bars, refc) {
             crate::mlog!("[cache] a compact plane did not read back; writing the plain form instead");
             return None;
         }
@@ -527,7 +1276,7 @@ impl PreFrames {
         out.push(if record.is_empty() { 0 } else { FLAG_RECORD });
         out.extend_from_slice(&(record.len() as u16).to_le_bytes());
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&[reference.is_some() as u8, 0, 0, 0]);
+        out.extend_from_slice(&[reference.is_some() as u8, self.shift, if reference.is_some() { ref_shift } else { 0 }, 0]);
         out.extend_from_slice(record);
         out.extend_from_slice(&body);
         Some(out)
@@ -543,11 +1292,74 @@ impl PreFrames {
     /// be larger compact than plain (the compact form carries its tables), so
     /// the smaller is kept.
     pub fn to_bytes_as(&self, record: &[u8], reference: Option<&PreFrames>, compact: bool) -> Vec<u8> {
-        let plain = self.to_v4_with(record);
-        match compact.then(|| self.to_v5_with(record, reference)).flatten() {
-            Some(small) if small.len() < plain.len() => small,
-            _ => plain,
+        let refd = reference.map(|r| r.down_shifted());
+        self.to_bytes_as_with_ref_down(record, reference.zip(refd.as_deref()), compact)
+    }
+
+    pub(crate) fn to_bytes_as_with_ref_down(
+        &self,
+        record: &[u8],
+        reference: Option<(&PreFrames, &[u16])>,
+        compact: bool,
+    ) -> Vec<u8> {
+        if (compact || self.shift > 0)
+            && let Some(small) = self.to_v5_with_ref_down(record, reference)
+        {
+            // Coarse planes (`shift > 0`) always take v5. Full-depth planes of
+            // real audio are far larger than v5's ~42 KB + 34 B/bar fixed table
+            // overhead and ~35% smaller than v4, so skip encoding a throwaway
+            // v4 plane unless the plane is small or unusually sparse.
+            let cells = self.frames.saturating_mul(self.bars);
+            let v5_tables = 8usize.saturating_add(self.bars.saturating_mul(34)).saturating_add(41_600);
+            if self.shift > 0 || (cells >= 262_144 && small.len() > v5_tables.saturating_mul(4)) {
+                return small;
+            }
+            let plain = self.to_v4_with(record);
+            return if small.len() < plain.len() { small } else { plain };
         }
+        self.to_v4_with(record)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn r2_profile_encode_parts(&self, record: &[u8], reference: Option<&PreFrames>) -> (f64, f64, f64, f64, usize, usize) {
+        let t0 = std::time::Instant::now();
+        let plain = self.to_v4_with(record);
+        let v4_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let v4_len = plain.len();
+        drop(plain);
+
+        let t1 = std::time::Instant::now();
+        let refd = reference.map(|r| r.down_shifted());
+        let refc = refd.as_deref();
+        let mine = self.down_shifted();
+        let down_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let t2 = std::time::Instant::now();
+        let body = v5::encode(&mine, self.frames, self.bars, refc);
+        let v5_enc_ms = t2.elapsed().as_secs_f64() * 1e3;
+        let v5_len = body.len();
+
+        let t3 = std::time::Instant::now();
+        assert!(v5::verify(&body, &mine, self.frames, self.bars, refc), "v5 verify failed");
+        let v5_dec_ms = t3.elapsed().as_secs_f64() * 1e3;
+        (v4_ms, down_ms, v5_enc_ms, v5_dec_ms, v4_len, v5_len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn r2_codes_sha256_hex(&self) -> String {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut row = vec![0u16; self.bars];
+        let mut buf = vec![0u8; self.bars * 2];
+        for f in 0..self.frames {
+            self.read_row_into(f, &mut row);
+            for (i, &c) in row.iter().enumerate() {
+                let le = c.to_le_bytes();
+                buf[2 * i] = le[0];
+                buf[2 * i + 1] = le[1];
+            }
+            ctx.update(&buf);
+        }
+        ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// v4 with a settings record in the header; an empty record writes the
@@ -563,11 +1375,6 @@ impl PreFrames {
         let legacy = false;
         let use_par = !legacy && cells >= 65_536;
 
-        // One scan, two planes: the low bytes, and the high nibbles already
-        // packed two to a byte. When `self.bars` is even (all shipped bar
-        // counts: 32..=4096), every row resets `prev = 0` and aligns on a whole
-        // byte in `hi`, so 64-row blocks can be encoded in parallel with zero
-        // byte difference.
         let mut lo: Vec<u8> = vec![0u8; cells];
         let mut hi: Vec<u8> = vec![0u8; packed_len];
         if self.bars > 0 && self.bars % 2 == 0 {
@@ -594,35 +1401,40 @@ impl PreFrames {
             if use_par {
                 let blk_cells = bars * 64;
                 let blk_hi = (bars / 2) * 64;
-                self.codes
-                    .par_chunks(blk_cells)
-                    .zip(lo.par_chunks_mut(blk_cells))
+                lo.par_chunks_mut(blk_cells)
                     .zip(hi.par_chunks_mut(blk_hi))
-                    .for_each(|((code_blk, lo_blk), hi_blk)| {
-                        for ((row, lo_row), hi_row) in code_blk
-                            .chunks_exact(bars)
-                            .zip(lo_blk.chunks_exact_mut(bars))
+                    .enumerate()
+                    .for_each(|(bi, (lo_blk, hi_blk))| {
+                        let f0 = bi * 64;
+                        let mut scratch = vec![0u16; bars];
+                        for (ri, (lo_row, hi_row)) in lo_blk
+                            .chunks_exact_mut(bars)
                             .zip(hi_blk.chunks_exact_mut(bars / 2))
+                            .enumerate()
                         {
-                            encode_row(row, lo_row, hi_row);
+                            self.read_row_into(f0 + ri, &mut scratch);
+                            encode_row(&scratch, lo_row, hi_row);
                         }
                     });
             } else {
-                for ((row, lo_row), hi_row) in self
-                    .codes
-                    .chunks_exact(bars)
-                    .zip(lo.chunks_exact_mut(bars))
+                let mut scratch = vec![0u16; bars];
+                for (f, (lo_row, hi_row)) in lo
+                    .chunks_exact_mut(bars)
                     .zip(hi.chunks_exact_mut(bars / 2))
+                    .enumerate()
                 {
-                    encode_row(row, lo_row, hi_row);
+                    self.read_row_into(f, &mut scratch);
+                    encode_row(&scratch, lo_row, hi_row);
                 }
             }
         } else {
             let mut idx = 0usize;
             let mut pending = 0u8;
-            for row in self.codes.chunks_exact(self.bars.max(1)) {
+            let mut scratch = vec![0u16; self.bars];
+            for f in 0..self.frames {
+                self.read_row_into(f, &mut scratch);
                 let mut prev = 0i32;
-                for &q in row {
+                for &q in &scratch {
                     let q = q.min(V4_MAX_CODE) as i32;
                     let d = wrap_signed(q - prev, V4_BITS);
                     prev = q;
@@ -876,7 +1688,7 @@ fn decode_v4(
     #[cfg(not(test))]
     let legacy = false;
     let use_par = !legacy && cells >= 65_536;
-    let (lo, hi_bytes) = if use_par {
+    let (mut lo, mut hi_bytes) = if use_par {
         let (lo_r, hi_r) = rayon::join(
             || lz4_flex::decompress(&raw[start..start + lo_len], cells),
             || lz4_flex::decompress(&raw[start + lo_len..], hi_packed),
@@ -899,50 +1711,44 @@ fn decode_v4(
         return Err(CacheError::PayloadSize { want: hi_packed, got: hi_bytes.len() });
     }
 
-    let mut codes = reserve_codes(cells)?;
-    codes.resize(cells, 0u16);
+    // Decode delta+zigzag IN-PLACE straight into the decompressed `lo` + `hi_bytes`
+    // buffers so we never allocate a transient 2 B/cell `Vec<u16>` at load time.
     if bars > 0 && bars % 2 == 0 {
-        let decode_row = |out_row: &mut [u16], lo_row: &[u8], hi_row: &[u8]| {
+        let decode_row_inplace = |lo_row: &mut [u8], hi_row: &mut [u8]| {
             let mut prev = 0i32;
-            for ((out_pair, lo_pair), &packed) in out_row
-                .chunks_exact_mut(2)
-                .zip(lo_row.chunks_exact(2))
-                .zip(hi_row.iter())
-            {
+            for (lo_pair, hi_byte) in lo_row.chunks_exact_mut(2).zip(hi_row.iter_mut()) {
+                let packed = *hi_byte;
                 let z0 = (lo_pair[0] as u32) | (((packed & 0x0F) as u32) << 8);
                 let d0 = ((z0 >> 1) as i32) ^ -((z0 & 1) as i32);
                 let p0 = (prev + d0) & V4_MAX_CODE as i32;
                 let z1 = (lo_pair[1] as u32) | (((packed >> 4) as u32) << 8);
                 let d1 = ((z1 >> 1) as i32) ^ -((z1 & 1) as i32);
                 prev = (p0 + d1) & V4_MAX_CODE as i32;
-                out_pair[0] = p0 as u16;
-                out_pair[1] = prev as u16;
+                lo_pair[0] = (p0 & 0xFF) as u8;
+                lo_pair[1] = (prev & 0xFF) as u8;
+                *hi_byte = (((p0 >> 8) as u8) & 0x0F) | ((((prev >> 8) as u8) & 0x0F) << 4);
             }
         };
         if use_par {
             use rayon::prelude::*;
             let blk_cells = bars * 64;
             let blk_hi = (bars / 2) * 64;
-            codes
-                .par_chunks_mut(blk_cells)
-                .zip(lo.par_chunks(blk_cells))
-                .zip(hi_bytes.par_chunks(blk_hi))
-                .for_each(|((out_blk, lo_blk), hi_blk)| {
-                    for ((out_row, lo_row), hi_row) in out_blk
+            lo.par_chunks_mut(blk_cells)
+                .zip(hi_bytes.par_chunks_mut(blk_hi))
+                .for_each(|(lo_blk, hi_blk)| {
+                    for (lo_row, hi_row) in lo_blk
                         .chunks_exact_mut(bars)
-                        .zip(lo_blk.chunks_exact(bars))
-                        .zip(hi_blk.chunks_exact(bars / 2))
+                        .zip(hi_blk.chunks_exact_mut(bars / 2))
                     {
-                        decode_row(out_row, lo_row, hi_row);
+                        decode_row_inplace(lo_row, hi_row);
                     }
                 });
         } else {
-            for ((out_row, lo_row), hi_row) in codes
+            for (lo_row, hi_row) in lo
                 .chunks_exact_mut(bars)
-                .zip(lo.chunks_exact(bars))
-                .zip(hi_bytes.chunks_exact(bars / 2))
+                .zip(hi_bytes.chunks_exact_mut(bars / 2))
             {
-                decode_row(out_row, lo_row, hi_row);
+                decode_row_inplace(lo_row, hi_row);
             }
         }
     } else {
@@ -955,11 +1761,24 @@ fn decode_v4(
                 let z = (lo[i] as u32) | ((nib as u32) << 8);
                 let d = ((z >> 1) as i32) ^ -((z & 1) as i32);
                 prev = (prev + d) & V4_MAX_CODE as i32;
-                codes[i] = prev as u16;
+                lo[i] = (prev & 0xFF) as u8;
+                let out_nib = ((prev >> 8) as u8) & 0x0F;
+                if i % 2 == 0 {
+                    hi_bytes[i >> 1] = (packed & 0xF0) | out_nib;
+                } else {
+                    hi_bytes[i >> 1] = (packed & 0x0F) | (out_nib << 4);
+                }
             }
         }
     }
-    Ok(PreFrames::from_codes(codes, frames, bars, V4_MAX_CODE))
+    Ok(PreFrames {
+        storage: CompactCodes::from_packed12(lo, hi_bytes),
+        bars,
+        frames,
+        max_code: V4_MAX_CODE,
+        shift: 0,
+        inv_max: 1.0 / V4_MAX_CODE as f32,
+    })
 }
 
 fn decode_v5(
@@ -984,24 +1803,58 @@ fn decode_v5(
     if declared != raw.len() {
         return Err(CacheError::LengthMismatch { declared, actual: raw.len() });
     }
-    let needs_reference = match raw[20..24] {
-        [0, 0, 0, 0] => false,
-        [1, 0, 0, 0] => true,
+    // Byte 21: this plane's coarse shift; byte 22: its reference's.
+    let (needs_reference, shift, ref_shift) = match raw[20..24] {
+        [0, s, 0, 0] if s <= MAX_SHIFT => (false, s, 0),
+        [1, s, r, 0] if s <= MAX_SHIFT && r <= MAX_SHIFT => (true, s, r),
         _ => return Err(CacheError::Reserved),
     };
     // The plane's size comes from the dimensions, and is weighed against the
     // bytes present before anything is allocated for it.
     check_expansion("compact plane", body_len, cells, limits)?;
-    let reference = match (needs_reference, reference) {
+    let ref_cow = match (needs_reference, reference) {
         (false, _) => None,
-        (true, Some(r)) if r.frames == frames && r.bars == bars && r.max_code == V4_MAX_CODE => Some(&r.codes[..]),
+        (true, Some(r))
+            if r.frames == frames
+                && r.bars == bars
+                && r.max_code == V4_MAX_CODE
+                && (r.shift == ref_shift || r.storage.all_divisible_by_pow2(ref_shift)) =>
+        {
+            Some(r.storage.down_shifted(ref_shift))
+        }
         (true, _) => return Err(CacheError::NeedsReference),
     };
-    let codes = v5::decode(&raw[start..], frames, bars, reference).map_err(|e| match e {
+    let mut codes = v5::decode(&raw[start..], frames, bars, ref_cow.as_deref()).map_err(|e| match e {
         v5::Refused::Malformed(why) => CacheError::Malformed(why),
         v5::Refused::Checksum => CacheError::Checksum,
     })?;
-    Ok(PreFrames::from_codes(codes, frames, bars, V4_MAX_CODE))
+    drop(ref_cow);
+    if shift > 0 {
+        if codes.iter().any(|&q| (q as u32) << shift > V4_MAX_CODE as u32) {
+            return Err(CacheError::Malformed("a coarse code past the top"));
+        }
+        if shift >= 4 {
+            let data: Vec<u8> = codes.into_iter().map(|q| q as u8).collect();
+            return Ok(PreFrames {
+                storage: CompactCodes::from_packed8(data, shift),
+                bars,
+                frames,
+                max_code: V4_MAX_CODE,
+                shift,
+                inv_max: 1.0 / V4_MAX_CODE as f32,
+            });
+        }
+        codes.iter_mut().for_each(|q| *q <<= shift);
+    }
+    let storage = CompactCodes::from_u16_vec(codes, V4_MAX_CODE, shift);
+    Ok(PreFrames {
+        storage,
+        bars,
+        frames,
+        max_code: V4_MAX_CODE,
+        shift,
+        inv_max: 1.0 / V4_MAX_CODE as f32,
+    })
 }
 
 /// The length of the settings record a v4 header declares; 0 for none.
@@ -1267,6 +2120,8 @@ mod codec_screen;
 #[cfg(test)]
 mod v5_tests;
 #[cfg(test)]
+mod yt_light_study;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1424,9 +2279,10 @@ mod tests {
             let cells = pf.len() * pf.bars();
             let mut lo: Vec<u8> = Vec::with_capacity(cells);
             let mut hi: Vec<u8> = Vec::with_capacity(cells);
-            for row in pf.codes.chunks_exact(pf.bars().max(1)) {
+            for f in 0..pf.len() {
+                let row = pf.row(f).unwrap();
                 let mut prev = 0i32;
-                for &q in row {
+                for &q in row.iter() {
                     let q = q.min(V4_MAX_CODE) as i32;
                     let d = wrap_signed(q - prev, V4_BITS);
                     prev = q;
@@ -1952,27 +2808,29 @@ mod tests {
     }
 
     #[test]
-    fn payload_size_is_two_bytes_a_cell() {
-        let pf = PreFrames::from_analysis(&rows(1000, 1024));
-        assert_eq!(pf.payload_bytes(), 1000 * 1024 * 2);
+    fn payload_size_is_compact_packed12_and_packed8() {
+        let mut pf = PreFrames::from_analysis(&rows(1000, 1024));
+        // 12-bit packed: 1.5 bytes per cell (-25% vs u16).
+        let cells: usize = 1000 * 1024;
+        assert_eq!(pf.payload_bytes(), cells + cells.div_ceil(2));
         assert!(
             pf.capacity_bytes() >= pf.payload_bytes(),
             "capacity cannot be below the payload it holds"
         );
+        // Coarse YouTube shift >= 4 packs down to 1.0 byte per cell (-50% vs u16).
+        pf.coarsen(6);
+        assert_eq!(pf.payload_bytes(), cells);
+        assert!(pf.capacity_bytes() >= pf.payload_bytes());
     }
 
-    /// Clearing must give the memory back, not merely report zero.
-    ///
-    /// `Vec::clear` keeps the buffer, so a cache that had been cleared still
-    /// held 87 MiB for a long track while `len()` said nothing was there. A
-    /// test on `is_empty()` or `len() == 0` passes in both worlds, which is why
-    /// this one asserts on capacity.
     #[test]
     fn clearing_releases_the_backing_allocation() {
         let mut pf = PreFrames::from_analysis(&rows(2_000, 512));
+        let cells: usize = 2_000 * 512;
+        let expected = cells + cells.div_ceil(2);
         let held = pf.capacity_bytes();
-        assert!(held >= 2_000 * 512 * 2, "setup: expected a real allocation");
-        assert_eq!(pf.payload_bytes(), 2_000 * 512 * 2);
+        assert!(held >= expected, "setup: expected a real allocation");
+        assert_eq!(pf.payload_bytes(), expected);
 
         pf.clear();
 
@@ -1988,8 +2846,9 @@ mod tests {
 
     fn v162_peak_per_bar(pf: &PreFrames) -> Vec<f32> {
         let mut peak = vec![0u16; pf.bars];
-        for row in pf.codes.chunks_exact(pf.bars.max(1)) {
-            for (p, &c) in peak.iter_mut().zip(row) {
+        for f in 0..pf.frames {
+            let row = pf.row(f).unwrap();
+            for (p, &c) in peak.iter_mut().zip(row.iter()) {
                 if c > *p {
                     *p = c;
                 }
@@ -2005,9 +2864,10 @@ mod tests {
         let mut lo: Vec<u8> = Vec::with_capacity(cells);
         let mut hi: Vec<u8> = Vec::with_capacity(packed_len);
         let mut pending = 0u8;
-        for row in pf.codes.chunks_exact(pf.bars.max(1)) {
+        for f in 0..pf.frames {
+            let row = pf.row(f).unwrap();
             let mut prev = 0i32;
-            for &q in row {
+            for &q in row.iter() {
                 let q = q.min(V4_MAX_CODE) as i32;
                 let d = wrap_signed(q - prev, V4_BITS);
                 prev = q;
@@ -2200,12 +3060,12 @@ mod tests {
             let mut lo: Vec<u8> = vec![0u8; cells];
             let mut hi: Vec<u8> = vec![0u8; packed_len];
             if pf.bars > 0 && pf.bars % 2 == 0 {
-                for ((row, lo_row), hi_row) in pf
-                    .codes
-                    .chunks_exact(pf.bars)
-                    .zip(lo.chunks_exact_mut(pf.bars))
+                for (f, (lo_row, hi_row)) in lo
+                    .chunks_exact_mut(pf.bars)
                     .zip(hi.chunks_exact_mut(pf.bars / 2))
+                    .enumerate()
                 {
+                    let row = pf.row(f).unwrap();
                     let mut prev = 0i32;
                     for ((c, lo_pair), hi_byte) in row
                         .chunks_exact(2)
@@ -2227,9 +3087,10 @@ mod tests {
             } else {
                 let mut idx = 0usize;
                 let mut pending = 0u8;
-                for row in pf.codes.chunks_exact(pf.bars.max(1)) {
+                for f in 0..pf.frames {
+                    let row = pf.row(f).unwrap();
                     let mut prev = 0i32;
-                    for &q in row {
+                    for &q in row.iter() {
                         let q = q.min(V4_MAX_CODE) as i32;
                         let d = wrap_signed(q - prev, V4_BITS);
                         prev = q;

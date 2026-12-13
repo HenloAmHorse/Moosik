@@ -19,3 +19,9 @@ these checked-in fixture tests.
 the first packet is fully discarded by the encoder's 120-frame pre-skip.
 `video-first.webm`: a synthetic 16x16 black VP8 track precedes a stream-copy
 of `tone.opus`; this tests selecting audio, not video rendering support.
+
+`tone-vorbis-1page.ogg`: the same source cut to its first 18,037 frames,
+libvorbis q4. One audio page (20 packets) that is also EOS, final granule
+18,037: the single-page Vorbis tail trim (1.6.4).
+`tone-vorbis.ogg`: the full 54,576 frames, libvorbis q4, 100 ms Ogg pages
+(13 pages, final granule 54,576): a multi-page stream the trim leaves alone.

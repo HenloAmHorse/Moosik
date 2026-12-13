@@ -1075,8 +1075,10 @@ fn retire(root: &Path, dir: &Path, pack: &Pack) -> Result<(), String> {
     }
     let trash = beneath(root, &[".trash"])?;
     plain_or_create(&trash)?;
+    static TRASH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    std::fs::rename(dir, trash.join(format!("{}-{nanos}", pack.id))).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let seq = TRASH_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::fs::rename(dir, trash.join(format!("{}-{nanos}-{seq}", pack.id))).map_err(|e| format!("{}: {e}", dir.display()))?;
     sweep(root, pack);
     Ok(())
 }
@@ -1121,7 +1123,14 @@ pub struct FetchCtx<'a> {
 /// — ends within that. `download` reconnects at the next byte when a window
 /// closes after progress.
 pub fn https_fetch(ctx: &FetchCtx, url: &str, offset: u64, _remaining: u64) -> Result<(Box<dyn Read + Send>, bool), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(BODY_WINDOW)).build().into();
+    // Enforce HTTPS unconditionally in production; unit tests bind a local
+    // 127.0.0.1 stall server to verify Cancel and BODY_WINDOW timeouts.
+    let require_https = !cfg!(test) || !url.starts_with("http://127.0.0.1:");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(require_https)
+        .timeout_global(Some(BODY_WINDOW))
+        .build()
+        .into();
     fetch_on_thread(ctx, move |url, offset| {
         let mut req = agent.get(url);
         if offset > 0 {
@@ -1413,24 +1422,27 @@ fn download(root: &Path, f: &PackFile, staging: &Path, fetch: &mut Fetch, cancel
     }
     let mut fetched = 0u64;
     let mut first = true;
-    // One body request per window (see `BODY_WINDOW`). Each body is read on
-    // its own thread, so a stalled connection cannot hold this one: Cancel is
-    // seen within a quarter second, and nothing arriving for DOWNLOAD_IDLE
-    // fails the download. A reader is registered as outstanding until its
-    // read loop ends, so one left blocked by a Cancel or a stall keeps the
-    // pack's installs refused until it has; it only ever sends to this
-    // download's channel, so it can never write into a later one.
-    loop {
+    // If a previous run finished writing every byte and stopped during SHA-256
+    // verification before renaming, skip straight to checksum verification
+    // instead of sending an out-of-range `Range: bytes=<len>-` (HTTP 416).
+    while have < f.bytes {
         if cancel.load(Ordering::Acquire) {
             return Err(CANCELLED.into());
         }
         let ctx = FetchCtx { root, name: f.name, cancel };
-        if !first {
+        let reconnecting = !first;
+        if reconnecting {
             progress(Event::Reconnected);
         }
         first = false;
         let (body, resumed) = fetch(&ctx, f.url, have, f.bytes - have)?;
         if !resumed && have > 0 {
+            if reconnecting {
+                return Err(format!(
+                    "{} could not resume from byte {have} (the server restarted from the beginning); install again later.",
+                    f.name
+                ));
+            }
             out.set_len(0).map_err(io)?;
             have = 0;
         }
@@ -2254,6 +2266,9 @@ fn parse_hy(answer: &str, job: &Job, rows: &[usize], want: &[usize]) -> Result<V
         if t.is_empty() {
             return Err(bad("an empty translation"));
         }
+        if t.len() > MAX_ROW_BYTES {
+            return Err(bad("a row over the length limit"));
+        }
         validate_translation_line(t).map_err(|e| bad(&e))?;
         let (wrong, foreign) = script_check(t, job.identity.target);
         let flags = RowFlags { unchanged: t == job.texts[i].trim(), wrong_script: wrong, model_doubtful: false, foreign_script: foreign };
@@ -2261,6 +2276,10 @@ fn parse_hy(answer: &str, job: &Job, rows: &[usize], want: &[usize]) -> Result<V
             Target::TraditionalChinese => canonical_zh(t),
             Target::English => t.to_string(),
         };
+        if stored.len() > MAX_ROW_BYTES {
+            return Err(bad("a row over the length limit"));
+        }
+        validate_translation_line(&stored).map_err(|e| bad(&e))?;
         out.push((i, stored, flags));
     }
     Ok(out)
@@ -2352,6 +2371,9 @@ fn parse(answer: &str, job: &Job, want: &[usize]) -> Result<Vec<(usize, String, 
         if t.is_empty() {
             return Err(bad("an empty translation"));
         }
+        if t.len() > MAX_ROW_BYTES {
+            return Err(bad("a row over the length limit"));
+        }
         validate_translation_line(t).map_err(|e| bad(&e))?;
         let (wrong, foreign) = script_check(t, job.identity.target);
         let flags = RowFlags {
@@ -2364,6 +2386,10 @@ fn parse(answer: &str, job: &Job, want: &[usize]) -> Result<Vec<(usize, String, 
             Target::TraditionalChinese => canonical_zh(t),
             Target::English => t.to_string(),
         };
+        if stored.len() > MAX_ROW_BYTES {
+            return Err(bad("a row over the length limit"));
+        }
+        validate_translation_line(&stored).map_err(|e| bad(&e))?;
         out.push((i, stored, flags));
     }
     Ok(out)
@@ -2648,11 +2674,32 @@ fn supervise_kept(spec: contain::Spec, stop: &Stop, limit: Duration, keep: &Keep
     let (out_over, err_over) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
     let (out_tx, out_rx) = std::sync::mpsc::channel();
     let (err_tx, err_rx) = std::sync::mpsc::channel();
-    {
+    let spawn_err = {
         let o = out_over.clone();
-        std::thread::spawn(move || drain(so, MAX_ANSWER_BYTES as u64, None, o, out_tx));
+        let r1 = std::thread::Builder::new()
+            .name("local-ai-stdout".into())
+            .spawn(move || drain(so, MAX_ANSWER_BYTES as u64, None, o, out_tx));
         let e = err_over.clone();
-        std::thread::spawn(move || drain(se, MAX_LOG_BYTES, Some(LOG_TAIL), e, err_tx));
+        let r2 = std::thread::Builder::new()
+            .name("local-ai-stderr".into())
+            .spawn(move || drain(se, MAX_LOG_BYTES, Some(LOG_TAIL), e, err_tx));
+        r1.err().or_else(|| r2.err())
+    };
+    if let Some(e) = spawn_err {
+        let why = format!("Could not start reader threads for the local runtime ({e}); it was stopped and nothing was applied.");
+        return match retire_child(&mut child, &keep.root, Duration::from_secs(10)) {
+            Ok(_) => {
+                #[cfg(test)]
+                custody::ended(child.id(), true);
+                Err(why)
+            }
+            Err(_) => {
+                #[cfg(test)]
+                custody::ended(child.id(), false);
+                let lost = quarantine(child, keep);
+                Err(format!("{why} Also, {lost}."))
+            }
+        };
     }
     let deadline = (Instant::now() + limit).min(stop.deadline);
     #[cfg(test)]

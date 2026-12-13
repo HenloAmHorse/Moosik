@@ -242,8 +242,20 @@ impl Ring {
 
     /// What `view` needs that the ring does not hold.
     pub fn plan(&self, view: View, frames: usize) -> Plan {
+        self.plan_from(view, Self::camera_spans(&view, self.w, frames))
+    }
+
+    /// Each of a `w`-column camera's frame spans: what `plan` reads the ring
+    /// against. Rings of one width share them, so a frame makes them once.
+    pub fn camera_spans(view: &View, w: usize, frames: usize) -> Vec<(usize, usize)> {
+        (0..w).map(|x| span(view.t0, view.t1, w, x, frames)).collect()
+    }
+
+    /// `plan` with the camera's spans already made (`camera_spans` at this
+    /// ring's width).
+    pub fn plan_from(&self, view: View, spans: Vec<(usize, usize)>) -> Plan {
+        debug_assert_eq!(spans.len(), self.w);
         let base = Self::base_of(&view, self.w);
-        let spans: Vec<(usize, usize)> = (0..self.w).map(|x| span(view.t0, view.t1, self.w, x, frames)).collect();
         let missing = (0..spans.len()).filter(|&x| self.span[self.slot(base, x)] != Some(spans[x])).collect();
         Plan { view, base, spans, missing }
     }
@@ -370,11 +382,12 @@ impl Ring {
 
     /// Compute every missing column of `plan` here with `read` (a column's
     /// span into its maxima; returns the source rows it read), and paint the
-    /// camera.
+    /// camera. `plan` must be made against the ring as it stands (no column
+    /// put since), which is what lets the painting skip its comparison.
     pub fn fill_with(&mut self, plan: &Plan, mut read: impl FnMut((usize, usize), &mut [u16]) -> usize) {
         if plan.missing.is_empty() {
             self.stats.sync_frames += 1;
-            self.present(plan);
+            self.present_held(plan);
             return;
         }
         let db = self.data_bars;
@@ -392,7 +405,20 @@ impl Ring {
         }
         self.stats.cells_sync += (rows * db) as u64;
         self.stats.sync_frames += 1;
-        self.present(plan);
+        self.present_held(plan);
+    }
+
+    /// `present` for a plan made against this ring as it stands, after
+    /// every column of `plan.missing` was put: the columns not missing were
+    /// held for their span when the plan was made, the missing ones now are
+    /// (distinct camera columns are distinct slots), so nothing is pending
+    /// and the per-column comparison is skipped.
+    fn present_held(&mut self, plan: &Plan) {
+        debug_assert!((0..plan.spans.len()).all(|x| self.span[self.slot(plan.base, x)] == Some(plan.spans[x])));
+        self.painted = Some(plan.view);
+        self.base = plan.base;
+        self.pending.clear();
+        self.shown = Some(plan.view);
     }
 
     /// Paint `plan`'s camera: what of it the ring holds is drawn as data, the

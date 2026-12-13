@@ -205,7 +205,7 @@ fn plane_digest(plane: &cache::PreFrames) -> String {
     let mut bytes = Vec::with_capacity(plane.bars() * 2);
     for frame in 0..plane.len() {
         bytes.clear();
-        for &value in plane.row(frame).expect("complete memory row") {
+        for &value in plane.row(frame).expect("complete memory row").iter() {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         digest.update(&bytes);

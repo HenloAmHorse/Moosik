@@ -451,3 +451,63 @@ fn the_winding_of_a_circle_is_one_turn_per_zero() {
     }
 }
 
+
+/// The slice-reading stream gives the very bits of the one it replaced
+/// (`reference::Stream`, a VecDeque read through `get`), whatever the
+/// signal, rates, phase, block sizes or seek.
+#[test]
+fn the_slice_stream_is_bit_identical_to_the_old_one() {
+    let cases: Vec<(&str, Filter)> = vec![
+        ("44.1→88.2 stopband", Filter::new(Rates::new(44_100, 88_200).unwrap(), Keep::Stopband).unwrap()),
+        ("44.1→88.2 originals", Filter::new(Rates::new(44_100, 88_200).unwrap(), Keep::Originals).unwrap()),
+        ("44.1→48 stopband", Filter::new(Rates::new(44_100, 48_000).unwrap(), Keep::Stopband).unwrap()),
+        ("44.1→88.2 minimum phase", Filter::minimum_phase(Rates::new(44_100, 88_200).unwrap(), Keep::Stopband).unwrap()),
+    ];
+    let mut signals: Vec<Vec<f64>> = (0..3u64).map(|k| f32ish(&noise(1500 + 317 * k as usize, 0x9e37_79b9_7f4a_7c15 ^ (k + 1)))).collect();
+    // Raw f64 noise too, and the awkward values: signed zeros, a
+    // subnormal, ±1, a run of silence.
+    signals.push(noise(1700, 77));
+    let mut odd = f32ish(&noise(1600, 31));
+    odd[0] = -0.0;
+    odd[5] = f64::from(f32::MIN_POSITIVE) / 8.0;
+    odd[6] = 1.0;
+    odd[7] = -1.0;
+    odd[100..400].iter_mut().for_each(|v| *v = 0.0);
+    odd[400..450].iter_mut().for_each(|v| *v = -0.0);
+    signals.push(odd);
+    let same = |what: &str, a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len(), "{what}: lengths");
+        for (m, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{what}: output {m}");
+        }
+    };
+    for (name, f) in &cases {
+        for (k, x) in signals.iter().enumerate() {
+            // One sample at a time (as playback feeds it), awkward blocks,
+            // and the whole signal in one push.
+            let plans: [&[usize]; 3] = [&[1], &[1, 7, 333, 2, 999, 64], &[x.len()]];
+            for (pi, plan) in plans.iter().enumerate() {
+                for first in [0u64, 777] {
+                    let from = Stream::<&Filter>::first_input(f, first) as usize;
+                    assert_eq!(from as i64, reference::Stream::<&Filter>::first_input(f, first));
+                    let (mut new, mut old) = (Stream::new(f, first), reference::Stream::new(f, first));
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    let mut i = from;
+                    for &n in plan.iter().cycle() {
+                        if i >= x.len() {
+                            break;
+                        }
+                        let e = (i + n).min(x.len());
+                        new.push(&x[i..e], &mut a);
+                        old.push(&x[i..e], &mut b);
+                        i = e;
+                    }
+                    new.finish(x.len() as u64, &mut a);
+                    old.finish(x.len() as u64, &mut b);
+                    same(&format!("{name}, signal {k}, plan {pi}, first {first}"), &a, &b);
+                    assert!(!a.is_empty());
+                }
+            }
+        }
+    }
+}

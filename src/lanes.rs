@@ -273,8 +273,8 @@ impl Lanes {
     }
 }
 
-// ponytail: 32 songs or 32 MiB of lanes (about 125 KB for four minutes), in
-// memory only; reopening the app decodes again.
+// ponytail: 32 songs or 32 MiB of lanes (about 125 KB for four minutes) in
+// memory; behind them, a file per song beside the chords (see `encode`).
 const MEMO_ITEMS: usize = 32;
 const MEMO_BYTES: usize = 32 << 20;
 
@@ -321,22 +321,101 @@ fn memo() -> &'static Mutex<Memo> {
 }
 
 /// As `analyze`, but a file seen before and unchanged since (same
-/// `SourceSnapshot`) is not decoded again. Only kept when the file is the
-/// same before and after the decode; errors and cancelled runs are not kept.
+/// `SourceSnapshot`) is not decoded again: from memory, else from its file
+/// beside the chords' cache. Only kept when the file is the same before and
+/// after the decode; errors and cancelled runs are not kept.
 /// Reads the file to snapshot it, so call it off the UI thread.
 pub fn analyze_cached(path: &Path, cancel: &AtomicBool) -> Result<Arc<Lanes>, String> {
     let progress = AtomicU32::new(0);
-    let Ok(before) = SourceSnapshot::of_path(path) else {
+    let Ok(before) = SourceSnapshot::of_path_bytes(path) else {
         return analyze(path, cancel, &progress).map(Arc::new);
     };
     if let Some(l) = memo().lock().unwrap_or_else(|e| e.into_inner()).get(&before) {
         return Ok(l);
     }
+    let cache = crate::moosik_dir().join("cache").join("chords");
+    let file = cache.join(format!("{:016x}.lanes1.bin", crate::chords::file_key(&before)));
+    if let Some(l) = std::fs::read(&file).ok().and_then(|b| decode(&b, &before)) {
+        let l = Arc::new(l);
+        memo().lock().unwrap_or_else(|e| e.into_inner()).put(before, l.clone());
+        return Ok(l);
+    }
     let l = Arc::new(analyze(path, cancel, &progress)?);
-    if !cancel.load(Ordering::Relaxed) && SourceSnapshot::of_path(path).is_ok_and(|after| after == before) {
+    if !cancel.load(Ordering::Relaxed) && SourceSnapshot::of_path_bytes(path).is_ok_and(|after| after == before) {
+        let _ = std::fs::create_dir_all(&cache);
+        let _ = crate::write_atomic(&file, encode(&l, &before));
         memo().lock().unwrap_or_else(|e| e.into_inner()).put(before, l.clone());
     }
     Ok(l)
+}
+
+const MAGIC: &[u8; 4] = b"MLAN";
+const VERSION: u32 = 1;
+
+/// The lanes on disk: magic, version, the source's key, size and modified
+/// time, the eight lengths, then every f32 as it is (little-endian), so a
+/// read gives back exactly what was worked out, NaNs and all.
+fn encode(l: &Lanes, src: &SourceSnapshot) -> Vec<u8> {
+    let mut b = Vec::with_capacity(l.bytes());
+    b.extend(MAGIC);
+    b.extend(VERSION.to_le_bytes());
+    b.extend(crate::chords::file_key(src).to_le_bytes());
+    b.extend(src.size.to_le_bytes());
+    b.extend(src.mtime_ns.to_le_bytes());
+    let plain = [&l.momentary, &l.short, &l.peak, &l.centroid, &l.flux];
+    for v in plain {
+        b.extend((v.len() as u32).to_le_bytes());
+    }
+    b.extend((l.width.len() as u32).to_le_bytes());
+    b.extend((l.drift.len() as u32).to_le_bytes());
+    b.extend(u32::from(l.a4.is_some()).to_le_bytes());
+    let floats = plain.into_iter().flatten()
+        .chain(l.width.iter().flatten())
+        .chain(l.drift.iter().flat_map(|(a, c)| [a, c]))
+        .chain(l.a4.as_ref());
+    for x in floats {
+        b.extend(x.to_le_bytes());
+    }
+    b
+}
+
+/// The next `n` bytes of `b` from `at`, if there are that many.
+fn take<'a>(b: &'a [u8], at: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let s = b.get(*at..at.checked_add(n)?)?;
+    *at += n;
+    Some(s)
+}
+
+/// `encode` read back; `None` for another version, another source, or a
+/// file of the wrong size.
+fn decode(b: &[u8], src: &SourceSnapshot) -> Option<Lanes> {
+    let mut at = 0;
+    let mut take = |n: usize| take(b, &mut at, n);
+    if take(4)? != &MAGIC[..] || take(4)? != &VERSION.to_le_bytes()[..]
+        || take(8)? != &crate::chords::file_key(src).to_le_bytes()[..]
+        || take(8)? != &src.size.to_le_bytes()[..] || take(16)? != &src.mtime_ns.to_le_bytes()[..]
+    {
+        return None;
+    }
+    let mut n = [0usize; 8];
+    for x in &mut n {
+        *x = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    }
+    if n[7] > 1 {
+        return None;
+    }
+    let total = n[..5].iter().sum::<usize>() + 8 * n[5] + 2 * n[6] + n[7];
+    let rest = take(total.checked_mul(4)?)?;
+    if rest.len() != b.len() - (4 + 4 + 8 + 8 + 16 + 4 * 8) {
+        return None;
+    }
+    let mut f = rest.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    let mut vec = |k: usize| f.by_ref().take(k).collect::<Vec<f32>>();
+    let (momentary, short, peak, centroid, flux) = (vec(n[0]), vec(n[1]), vec(n[2]), vec(n[3]), vec(n[4]));
+    let width = vec(8 * n[5]).chunks_exact(8).map(|c| <[f32; 8]>::try_from(c).unwrap()).collect();
+    let drift = vec(2 * n[6]).chunks_exact(2).map(|c| (c[0], c[1])).collect();
+    let a4 = vec(n[7]).first().copied();
+    Some(Lanes { momentary, short, peak, centroid, flux, width, a4, drift })
 }
 
 #[cfg(test)]
@@ -388,6 +467,28 @@ mod tests {
     }
 
     #[test]
+    fn lanes_on_disk_read_back_bit_for_bit_and_a_cut_file_is_refused() {
+        let l = Lanes {
+            momentary: vec![-20.0, -19.5], short: vec![-21.0], peak: vec![-1.0, f32::NEG_INFINITY, -3.0],
+            centroid: vec![1000.0], flux: vec![], width: vec![[f32::NAN, 0.5, -1.0, 1.0, 0.0, 0.25, 0.75, -0.5]; 2],
+            a4: Some(441.5), drift: vec![(0.0, 5.0), (30.0, 6.5)],
+        };
+        let src = SourceSnapshot { path: "x.flac".into(), size: 123, mtime_ns: 456, sample: Default::default(), decode: None };
+        let b = encode(&l, &src);
+        let back = decode(&b, &src).expect("read back");
+        let bits = |l: &Lanes| -> Vec<u32> {
+            [&l.momentary, &l.short, &l.peak, &l.centroid, &l.flux].into_iter().flatten()
+                .chain(l.width.iter().flatten()).chain(l.drift.iter().flat_map(|(a, c)| [a, c])).chain(l.a4.as_ref())
+                .map(|x| x.to_bits()).collect()
+        };
+        assert_eq!(bits(&back), bits(&l));
+        assert_eq!((back.width.len(), back.drift.len(), back.a4.is_some()), (2, 2, true));
+        assert!(decode(&b[..b.len() - 1], &src).is_none(), "truncated");
+        assert!(decode(&b[..20], &src).is_none(), "header only");
+        assert!(decode(&b, &SourceSnapshot { size: 124, ..src.clone() }).is_none(), "another source");
+    }
+
+    #[test]
     fn the_tuning_is_found_off_440() {
         // An A-major chord tuned to A4 = 443 Hz, 40 seconds.
         let a4 = 443.0f32;
@@ -400,7 +501,7 @@ mod tests {
     }
 
     fn snap(name: &str) -> SourceSnapshot {
-        SourceSnapshot { path: name.into(), size: 0, mtime_ns: 0, sample: [0; 32] }
+        SourceSnapshot { path: name.into(), size: 0, mtime_ns: 0, sample: [0; 32], decode: None }
     }
 
     fn sized(steps: usize) -> Arc<Lanes> {

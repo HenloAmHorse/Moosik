@@ -4316,6 +4316,10 @@ fn run_blocks_pass(
 // ---------------------------------------------------------------------------
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "aslt_cuda_probe.rs"]
+pub(super) mod cuda_probe;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[path = "aslt_exact_gpu.rs"]
 mod exact_gpu;
 
@@ -4348,6 +4352,10 @@ pub(crate) mod hp {
 
     pub fn take_device_failure() -> Option<String> { None }
 
+    pub fn driver_admission() -> Result<(), (String, bool)> {
+        Err(("needs Windows and an NVIDIA GPU".into(), true))
+    }
+
     pub fn admits(_: usize, _: f32, _: f32, _: &AsltConfig, _: f32) -> Result<(), String> {
         Err("needs Windows and an NVIDIA GPU".into())
     }
@@ -4359,6 +4367,21 @@ pub(crate) mod hp {
     ) -> Result<([Vec<u16>; 3], usize), HpError> {
         Err(HpError::Unavailable("needs Windows and an NVIDIA GPU".into()))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_planned_on_this_thread(
+        _: &[f32], _: &[f32], _: u32, _: usize, _: f32, _: f32, _: &AsltConfig, _: f32,
+        _: &AtomicBool, _: &(dyn Fn(usize) + Sync), _: Option<usize>,
+    ) -> Result<([Vec<u16>; 3], usize), HpError> {
+        Err(HpError::Unavailable("needs Windows and an NVIDIA GPU".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_shape(_: u32, _: usize, _: f32, _: f32, _: &AsltConfig, _: f32, _: usize, _: usize) -> Result<(usize, usize), String> {
+        Err("needs Windows and an NVIDIA GPU".into())
+    }
+
+    pub fn max_frames(_: usize) -> usize { 0 }
 }
 
 /// Elsewhere there is no lane: these keep the callers' shape and admit nothing.

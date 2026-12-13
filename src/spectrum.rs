@@ -1,4 +1,5 @@
 pub mod eq;
+pub(crate) mod eq_preamp;
 pub mod fir;
 pub mod art;
 pub mod aslt;
@@ -28,9 +29,13 @@ pub mod cache;
 pub mod stereo;
 pub mod alt_cache;
 pub mod identity;
+pub mod progressive;
 pub mod store;
 pub mod wholetrack;
 mod wholetrack_ring;
+#[cfg(test)]
+pub(crate) mod wholetrack_ui;
+#[cfg(not(test))]
 mod wholetrack_ui;
 pub mod wholetrack_marks;
 pub mod match_eq;
@@ -53,6 +58,8 @@ mod bar_capacity_tests;
 mod level_tests;
 #[cfg(test)]
 mod eq_gain_tests;
+#[cfg(test)]
+mod r7_eq_fix_tests;
 mod live_mapping;
 #[cfg(test)]
 mod realtime_padding_tests;
@@ -352,6 +359,24 @@ const PROG_LOUDNESS_END: usize = 49;
 
 /// Which stage a raw progress percentage belongs to. Named so a stalled-looking
 /// number is at least an *explained* stalled-looking number.
+/// How far the analysis is, as a ring that fills clockwise from the top.
+fn progress_ring(ui: &mut egui::Ui, frac: f32, accent: egui::Color32) {
+    let size = ui.spacing().interact_size.y;
+    let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    let (c, rad) = (r.center(), size * 0.5 - 2.5);
+    let dim = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    ui.painter().circle_stroke(c, rad, egui::Stroke::new(2.5, dim));
+    let frac = frac.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let n = ((frac * 48.0).ceil() as usize).max(2);
+        let pts: Vec<egui::Pos2> = (0..=n).map(|k| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * frac * k as f32 / n as f32;
+            c + egui::Vec2::angled(a) * rad
+        }).collect();
+        ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(2.5, accent)));
+    }
+}
+
 fn phase_label(pct: usize) -> &'static str {
     match pct {
         0..=PROG_DECODE_END   => "Decoding…",
@@ -762,6 +787,12 @@ pub const STEREO_CAP: usize = MAX_ANALYSIS_WINDOW * 2;
 const _: () = assert!(MONO_CAP >= MAX_ANALYSIS_WINDOW);
 const _: () = assert!(STEREO_CAP >= MAX_ANALYSIS_WINDOW);
 
+/// What each live buffer may grow to before it is trimmed back to its cap.
+/// Trimming moves everything that stays, so trimming at the cap moved two
+/// whole windows (about 760 KB) on the audio thread every 512 frames; with
+/// room for one more cap it moves them once per cap. Readers take the tail.
+const LIVE_ROOM: usize = 2;
+
 /// Stereo sample pairs, plus the facts needed to know what they are.
 ///
 /// The frames alone cannot say whether they are the current track's: nothing
@@ -807,7 +838,7 @@ pub type StereoBuf = Arc<Mutex<StereoTapBuf>>;
 
 pub fn new_stereo_buf() -> StereoBuf {
     Arc::new(Mutex::new(StereoTapBuf {
-        frames: Vec::with_capacity(STEREO_CAP),
+        frames: Vec::with_capacity(STEREO_CAP * LIVE_ROOM),
         channels: channels::NO_LIVE_TAP,
         generation: 0,
         route_epoch: 0,
@@ -834,14 +865,14 @@ pub fn prepare_live_tap(stereo_buf: &StereoBuf, sample_buf: &SampleBuf) -> u64 {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    let want = STEREO_CAP.saturating_sub(v.frames.len());
+    let want = (STEREO_CAP * LIVE_ROOM).saturating_sub(v.frames.len());
     v.frames.reserve(want);
-    debug_assert!(v.frames.capacity() >= STEREO_CAP);
+    debug_assert!(v.frames.capacity() >= STEREO_CAP * LIVE_ROOM);
     let epoch = v.route_epoch;
     if let Ok(mut m) = sample_buf.lock() {
-        let want = MONO_CAP.saturating_sub(m.len());
+        let want = (MONO_CAP * LIVE_ROOM).saturating_sub(m.len());
         m.reserve(want);
-        debug_assert!(m.capacity() >= MONO_CAP);
+        debug_assert!(m.capacity() >= MONO_CAP * LIVE_ROOM);
     }
     epoch
 }
@@ -936,17 +967,15 @@ pub fn publish_live_pcm(
         let Ok(mut m) = sample_buf.try_lock() else {
             return false;
         };
-        let room = MONO_CAP.saturating_sub(mono.len());
-        if m.len() > room {
-            let d = m.len() - room;
+        if m.len() + mono.len() > MONO_CAP * LIVE_ROOM {
+            let d = (m.len() + mono.len()).saturating_sub(MONO_CAP).min(m.len());
             m.drain(0..d);
         }
         m.extend_from_slice(mono);
     }
     if !pairs.is_empty() {
-        let room = STEREO_CAP.saturating_sub(pairs.len());
-        if v.frames.len() > room {
-            let d = v.frames.len() - room;
+        if v.frames.len() + pairs.len() > STEREO_CAP * LIVE_ROOM {
+            let d = (v.frames.len() + pairs.len()).saturating_sub(STEREO_CAP).min(v.frames.len());
             v.frames.drain(0..d);
         }
         v.frames.extend_from_slice(pairs);
@@ -1380,9 +1409,54 @@ pub enum PreMessage {
     Aborted,
 }
 
+/// Messages sent by a live background analysis worker.
+///
+/// Kept private beside [`PreMessage`] so the public/test `PreMessage` enum
+/// stays unchanged while live runs can hand finished rows to the display as
+/// soon as the transform completes — before v5 cache encoding and disk
+/// publication finish — with zero copy of the `PreFrames` matrix.
+enum LiveMessage {
+    DisplayReady {
+        frames: Arc<cache::PreFrames>,
+        stereo: Option<stereo::Stereo>,
+        frame_rate: f64,
+        waveform: Vec<f32>,
+        analysis: TrackAnalysis,
+        source: store::SourceSnapshot,
+    },
+    Published {
+        frames: Arc<cache::PreFrames>,
+        stereo: Option<stereo::Stereo>,
+        frame_rate: f64,
+        waveform: Vec<f32>,
+        analysis: TrackAnalysis,
+        meta: Box<DoneMeta>,
+    },
+    Final(PreMessage),
+}
+
+enum WorkerRx {
+    Live(std::sync::mpsc::Receiver<LiveMessage>),
+    #[cfg(test)]
+    Test(std::sync::mpsc::Receiver<PreMessage>),
+}
+
 // ---------------------------------------------------------------------------
 // SpectrumAnalyzer — owns FFT state, waterfall history, pre-process frames
 // ---------------------------------------------------------------------------
+
+/// Result of a background Mix cache lookup & v5 decode spawned by
+/// `request_preprocess` when `async_cache_load` is enabled (prevents the
+/// 120–140 ms synchronous UI freeze on cached track clicks & gapless handoffs).
+struct AsyncCacheOutcome {
+    serial: u64,
+    path: PathBuf,
+    sample_rate: u32,
+    n_bars: usize,
+    explicit: bool,
+    fresh: bool,
+    hit: Option<(AnalysisSettings, cache::PreFrames, store::Installed, Option<AnalysisSettings>)>,
+}
 
 pub struct SpectrumAnalyzer {
     pub sample_buf: SampleBuf,
@@ -1435,6 +1509,9 @@ pub struct SpectrumAnalyzer {
     pre_record: Option<String>,
     /// The cache store for `cache_dir()`, opened once (see `store()`).
     store: Option<(PathBuf, Arc<store::Store>)>,
+    /// Optional background pre-open of `store` started at launch so first song
+    /// playback does not block on NTFS lock-scope probing.
+    store_warm_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Option<Arc<store::Store>>)>>,
     /// Bumped whenever the installed matrix changes. A read that completes
     /// against a stale generation is dropped rather than installed.
     pre_generation: u64,
@@ -1705,6 +1782,9 @@ pub struct SpectrumAnalyzer {
     /// wholesale by `set_pre_frames_with` and released by `clear_pre_frames`.
     pub pre_frames: std::sync::Arc<cache::PreFrames>,
     pub pre_frame_rate: f64,
+    /// A YouTube song's rows while it downloads, shown until the full
+    /// analysis is installed (`progressive`).
+    pub preview: Option<progressive::Preview>,
     /// The analysis job this analyser owns, from the moment its worker is
     /// spawned until its completion has been consumed or discarded **and** its
     /// thread has exited. At most one: a second worker never starts beside it.
@@ -1723,9 +1803,17 @@ pub struct SpectrumAnalyzer {
     pub is_analyzing: Arc<AtomicBool>,
     /// 0–100 progress updated by the background thread.
     pub analysis_progress: Arc<AtomicUsize>,
+    /// When enabled (live UI app), disk Mix cache hits are read, SHA-256
+    /// verified, and v5-decoded on a background `"cache-load"` thread instead
+    /// of blocking the UI thread for ~120 ms on every cached track change.
+    pub(crate) async_cache_load: bool,
+    cache_load_serial: u64,
+    /// The background cache read in flight, and the request it answers (asked
+    /// again as an analysis if the reader dies without answering).
+    cache_load_rx: Option<(u64, std::sync::mpsc::Receiver<AsyncCacheOutcome>, (PathBuf, bool, bool))>,
 
     // Waterfall
-    pub waterfall: Vec<Vec<f32>>,
+    pub waterfall: std::collections::VecDeque<Vec<f32>>,
     pub waterfall_dirty: bool,
     /// Total rows ever pushed. The renderer diffs this against what it has
     /// already uploaded to know how many rows are genuinely new.
@@ -1757,23 +1845,44 @@ fn live_norm(c: &Complex<f32>) -> f32 {
     }
 }
 
+fn cached_fft_plan(n: usize) -> Arc<dyn rustfft::Fft<f32>> {
+    use std::sync::OnceLock;
+    static PLANS: OnceLock<Mutex<std::collections::HashMap<usize, Arc<dyn rustfft::Fft<f32>>>>> =
+        OnceLock::new();
+    let cache = PLANS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(g) = cache.lock()
+        && let Some(plan) = g.get(&n)
+    {
+        return Arc::clone(plan);
+    }
+    let plan = FftPlanner::new().plan_fft_forward(n);
+    if let Ok(mut g) = cache.lock() {
+        g.insert(n, Arc::clone(&plan));
+    }
+    plan
+}
+
 impl SpectrumAnalyzer {
     pub fn new(sample_buf: SampleBuf) -> Self {
+        Self::new_with_pads(sample_buf, 16, DEFAULT_REALTIME_PAD)
+    }
+
+    fn new_with_pads(sample_buf: SampleBuf, pad_factor: usize, rt_pad: usize) -> Self {
         let fft_size = DEFAULT_FFT_SIZE;
-        const DEFAULT_PAD: usize = 16;
-        let mut planner = FftPlanner::new();
-        let fft_plan = planner.plan_fft_forward(fft_size * DEFAULT_PAD);
-        let rt_fft_plan = planner.plan_fft_forward(fft_size * DEFAULT_REALTIME_PAD);
-        let rt_scratch = vec![Complex::default(); rt_fft_plan.get_inplace_scratch_len()];
+        let pad_factor = pad_factor.clamp(1, 64);
+        let rt_pad_factor = realtime_pad(rt_pad);
+        let fft_plan = cached_fft_plan(fft_size * pad_factor);
+        let rt_fft_plan = cached_fft_plan(fft_size * rt_pad_factor);
         let window_coeffs = make_window(fft_size, &WindowFn::Hann);
         Self {
             sample_buf,
             window_coeffs,
             fft_plan,
             rt_fft_plan,
-            rt_samples: Vec::with_capacity(fft_size),
-            rt_work: vec![Complex::default(); fft_size * DEFAULT_REALTIME_PAD],
-            rt_scratch,
+            // Allocated lazily on first live FFT tick (not needed in PreProcess mode).
+            rt_samples: Vec::new(),
+            rt_work: Vec::new(),
+            rt_scratch: Vec::new(),
             ch_norms: [Vec::new(), Vec::new()],
             ch_samples: [Vec::new(), Vec::new()],
             magnitudes: vec![0.0f32; DEFAULT_BAR_COUNT],
@@ -1783,6 +1892,7 @@ impl SpectrumAnalyzer {
             pre_cache: None,
             pre_record: None,
             store: None,
+            store_warm_rx: None,
             pre_generation: 0,
             pre_request_serial: 0,
             sidecar_outstanding: None,
@@ -1845,8 +1955,8 @@ impl SpectrumAnalyzer {
             eq_weights: Vec::new(),
             level_offset_db: 0.0,
             interp_mode: InterpolationMode::None,
-            pad_factor: DEFAULT_PAD,
-            rt_pad_factor: DEFAULT_REALTIME_PAD,
+            pad_factor,
+            rt_pad_factor,
             overlap: 0.875,
             bar_mapping: BarMappingMode::Cqt,
             dsd_rate: crate::dsd::decimate::DEFAULT_PREPROCESS_RATE,
@@ -1861,12 +1971,16 @@ impl SpectrumAnalyzer {
             pending_analysis: None,
             pre_frames: std::sync::Arc::new(cache::PreFrames::default()),
             pre_frame_rate: 60.0,
+            preview: None,
             analysis_job: None,
             celebrate: false,
             pending_request: None,
             is_analyzing: Arc::new(AtomicBool::new(false)),
             analysis_progress: Arc::new(AtomicUsize::new(0)),
-            waterfall: Vec::new(),
+            async_cache_load: false,
+            cache_load_serial: 0,
+            cache_load_rx: None,
+            waterfall: std::collections::VecDeque::new(),
             waterfall_dirty: false,
             waterfall_seq: 0,
             waterfall_enabled: false,
@@ -1880,8 +1994,10 @@ impl SpectrumAnalyzer {
 
     /// Rebuild the FFT plan and window coefficients after parameter changes.
     pub fn rebuild_fft(&mut self) {
-        let mut planner = FftPlanner::new();
-        self.fft_plan = planner.plan_fft_forward(self.pre_fft_size * self.pad_factor);
+        let want = self.pre_fft_size * self.pad_factor;
+        if self.fft_plan.len() != want {
+            self.fft_plan = cached_fft_plan(want);
+        }
         self.rebuild_realtime_fft();
     }
 
@@ -1893,12 +2009,18 @@ impl SpectrumAnalyzer {
     /// pre-process analysis. All live consumers use this plan's actual size.
     fn rebuild_realtime_fft(&mut self) {
         self.rt_pad_factor = realtime_pad(self.rt_pad_factor);
-        self.rt_fft_plan = FftPlanner::new().plan_fft_forward(self.realtime_padded_size());
+        let rt_want = self.realtime_padded_size();
+        if self.rt_fft_plan.len() != rt_want {
+            self.rt_fft_plan = cached_fft_plan(rt_want);
+        }
         self.window_coeffs = make_window(self.fft_size, &self.window_fn);
         self.rt_samples.clear();
-        self.rt_samples.reserve(self.fft_size);
-        self.rt_work.resize(self.realtime_padded_size(), Complex::default());
-        self.rt_scratch.resize(self.rt_fft_plan.get_inplace_scratch_len(), Complex::default());
+        if !self.rt_work.is_empty() {
+            self.rt_work.resize(rt_want, Complex::default());
+        }
+        if !self.rt_scratch.is_empty() {
+            self.rt_scratch.resize(self.rt_fft_plan.get_inplace_scratch_len(), Complex::default());
+        }
         // A different window length means a different number of bins behind
         // each bar, so the channel filter state no longer describes the same
         // measurement. The scratch is dropped with it rather than resized.
@@ -2429,9 +2551,19 @@ impl SpectrumAnalyzer {
 
     /// The rows half of `tick_pre`: advance through what is installed.
     fn tick_pre_rows(&mut self, elapsed: f64, dt: f64) {
-        let Some(target) = timing::target_frame(
-            elapsed, self.pre_frame_rate, self.pre_frames.len(),
-        ) else {
+        if self.preview.is_some() && !self.pre_frames.is_empty() {
+            self.retire_preview();
+        }
+        // The installed analysis, or else the preview's rows up to where they
+        // reach; past them the live FFT, as with no analysis at all.
+        let (rows, rate, n) = match &self.preview {
+            Some(p) if self.pre_frames.is_empty() => {
+                let g = p.rows.lock().unwrap_or_else(|e| e.into_inner());
+                if elapsed * g.rate < g.len() as f64 { (g.len(), g.rate, g.bars) } else { (0, 0.0, 0) }
+            }
+            _ => (self.pre_frames.len(), self.pre_frame_rate, self.pre_frames.bars()),
+        };
+        let Some(target) = timing::target_frame(elapsed, rate, rows) else {
             // No pre-processed frames yet (first analysis still running, or no
             // cache for the current settings) — fall back to the live FFT so
             // the display is not dead meanwhile. For DSD there is no live PCM
@@ -2442,7 +2574,6 @@ impl SpectrumAnalyzer {
             return;
         };
 
-        let n = self.pre_frames.bars();
         // Guard: if bar_count changed mid-stream, resize the derived buffers.
         // A resize discards the filter state along with the old width, so the
         // cursor has to go with it, or the next tick would continue a cascade
@@ -2473,7 +2604,9 @@ impl SpectrumAnalyzer {
                         self.push_waterfall_row();
             }
             timing::FramePlan::Consume { first, last } => {
-                let step = timing::source_dt(self.pre_frame_rate);
+                // The rate of the rows being read: a preview's own, not the
+                // last installed analysis's.
+                let step = timing::source_dt(rate);
                 let alpha = timing::alpha_for_dt(self.pre_smoothing, step);
                 // Reset before the cascade, not after: peak-hold wants the
                 // largest value over the whole interval, and the interval is
@@ -2508,14 +2641,37 @@ impl SpectrumAnalyzer {
     /// smoothing slider at zero has to mean, and what it did not mean while
     /// this path hard-coded 0.5.
     fn apply_pre_frame(&mut self, frame: usize, alpha: f32) {
-        let Some(mags) = self.pre_frames.row(frame) else { return };
+        let preview = match &self.preview {
+            Some(p) if self.pre_frames.is_empty() => Some(Arc::clone(&p.rows)),
+            _ => None,
+        };
+        let guard = preview.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut stack_row = [0u16; MAX_BAR_COUNT];
+        let mut heap_row = Vec::new();
+        let (mags, inv): (&[u16], f32) = match &guard {
+            Some(g) => match g.row(frame) {
+                Some(r) => (r, 1.0 / cache::V4_MAX_CODE as f32),
+                None => return,
+            },
+            None => {
+                let bars = self.pre_frames.bars();
+                if bars == 0 || frame >= self.pre_frames.len() {
+                    return;
+                }
+                let slice: &mut [u16] = if bars <= MAX_BAR_COUNT {
+                    &mut stack_row[..bars]
+                } else {
+                    heap_row.resize(bars, 0);
+                    &mut heap_row[..bars]
+                };
+                if !self.pre_frames.read_row_into(frame, slice) {
+                    return;
+                }
+                (&*slice, self.pre_frames.inv_max())
+            }
+        };
         self.rows_consumed = self.rows_consumed.saturating_add(1);
         let w = &self.eq_weights;
-        // Codes, converted one at a time inside the loop that was already
-        // running. No decoded row is materialised and nothing is allocated:
-        // the display needs `bars` values per frame and this is where they are
-        // needed.
-        let inv = self.pre_frames.inv_max();
         let off = self.level_offset_db / 80.0;
         for (bar, (sm, &code)) in self.smoothed.iter_mut().zip(mags.iter()).enumerate() {
             // The floor (and above the file's Nyquist) stays silent.
@@ -2533,35 +2689,70 @@ impl SpectrumAnalyzer {
             }
         }
         self.magnitudes.copy_from_slice(&self.smoothed);
+        drop(guard);
         self.apply_pre_channels(frame, alpha);
     }
 
-    /// The same row, the same alpha, the same EQ — for each channel.
-    ///
-    /// Everything about this is deliberately identical to the Mix above except
-    /// where the numbers come from. Diff draws the difference between the two
-    /// channels, so any difference in *treatment* — a different retention, a
-    /// row offset by one, EQ on one and not the other — would appear as a
-    /// difference in the audio that is not there. Following the Mix's row index
-    /// rather than keeping a second cursor is what makes a Split guaranteed to
-    /// show one instant in all three plots.
-    ///
-    /// Mix does not pay for this: `pre_channels_wanted` is false unless a
-    /// channel view is selected, which is the same rule `tick_channels`
-    /// applies in real time.
+    /// Show `path` (a YouTube song still downloading) while it arrives, when
+    /// its analysis will be High-accuracy GPU superlet (`progressive`).
+    pub fn start_preview(&mut self, path: &Path) {
+        self.preview = None;
+        let s = self.effective_settings(path);
+        let (Some((cfg, fps)), Some((mix_shift, lr_shift))) = (s.aslt.clone(), identity::light_of(path)) else { return };
+        if s.numerics() != Numerics::HighAccuracyGpu {
+            return;
+        }
+        let spec = progressive::Spec { bars: s.bars, min_freq: s.min_freq, max_freq: s.max_freq, cfg, fps, mix_shift, lr_shift };
+        self.preview = Some(progressive::start(path.to_path_buf(), spec));
+    }
+
+    /// The full analysis is installed: the preview goes, after the log says
+    /// whether what it showed was the full analysis's rows (it must be).
+    fn retire_preview(&mut self) {
+        let Some(p) = self.preview.take() else { return };
+        let g = p.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = self.pre_record.as_deref().is_some_and(|r| r.contains(";num=gpu-hp1"));
+        if g.handed {
+            crate::mlog!("[preview] the analysis took the preview's {} rows (HP not run again)", g.len());
+            return;
+        }
+        if g.is_empty() || !hp || g.bars != self.pre_frames.bars() {
+            return;
+        }
+        let rows = g.len().min(self.pre_frames.len());
+        let differ = (0..rows).filter(|&i| g.row(i) != self.pre_frames.row(i).as_deref()).count();
+        crate::mlog!("[preview] {rows} rows shown before the analysis, {differ} differ from it");
+    }
+
     fn apply_pre_channels(&mut self, frame: usize, alpha: f32) {
         if !self.pre_channels_wanted {
             return;
         }
         let Some(pair) = self.pre_channels.resident() else { return };
-        let Some((left, right)) = pair.row(frame) else { return };
-        // Each channel converts with its own ceiling. They are written by the
-        // same encoder and so always agree today, but a shared `inv` would be a
-        // silent scaling error the day one of them came from somewhere else.
+        let n = pair.bars();
+        if n == 0 || frame >= pair.len() {
+            return;
+        }
+        let mut stack_l = [0u16; MAX_BAR_COUNT];
+        let mut stack_r = [0u16; MAX_BAR_COUNT];
+        let mut heap_l = Vec::new();
+        let mut heap_r = Vec::new();
+        let (left, right): (&[u16], &[u16]) = if n <= MAX_BAR_COUNT {
+            if !pair.read_row_into(frame, &mut stack_l[..n], &mut stack_r[..n]) {
+                return;
+            }
+            (&stack_l[..n], &stack_r[..n])
+        } else {
+            heap_l.resize(n, 0);
+            heap_r.resize(n, 0);
+            if !pair.read_row_into(frame, &mut heap_l[..n], &mut heap_r[..n]) {
+                return;
+            }
+            (&heap_l[..n], &heap_r[..n])
+        };
         let inv_l = pair.left().inv_max();
         let inv_r = pair.right().inv_max();
         let w = &self.eq_weights;
-        let n = left.len();
         if self.smoothed_left.len() != n {
             self.smoothed_left = vec![0.0; n];
         }
@@ -2677,11 +2868,19 @@ impl SpectrumAnalyzer {
         } else { self.aslt_cfg.scale }
     }
 
+    /// Cancel any in-flight background Mix cache load so its completion is
+    /// ignored if it finishes later.
+    fn cancel_cache_load(&mut self) {
+        self.cache_load_serial = self.cache_load_serial.wrapping_add(1);
+        self.cache_load_rx = None;
+    }
+
     /// Ask a running analysis to stop, and forget any request waiting behind
     /// it: the user asked for no analysis, not for the next one. Returns to
     /// the live view; no cache is written, so nothing partial is ever
     /// reloaded later as if it were whole.
     pub fn abort_preprocess(&mut self) {
+        self.cancel_cache_load();
         self.abort_analysis.store(true, Ordering::Relaxed);
         self.retire_job();
         self.pending_request = None;
@@ -2698,6 +2897,7 @@ impl SpectrumAnalyzer {
     /// it was given. The displayed frames are left alone; the caller installs
     /// what replaces them.
     pub fn retire_analysis(&mut self) {
+        self.cancel_cache_load();
         self.retire_job();
         self.pending_request = None;
         self.pending_waveform = None;
@@ -2719,17 +2919,47 @@ impl SpectrumAnalyzer {
             let wf_n = 1000usize;
             let n_frames = frames.len();
             let inv = frames.inv_max();
+            let mut row = vec![0u16; frames.bars()];
             let raw: Vec<f32> = (0..wf_n).map(|i| {
                 let fi = (i * n_frames / wf_n).min(n_frames - 1);
-                let row = frames.row(fi).unwrap_or(&[]);
-                let sum: f32 = row.iter().map(|&c| c as f32 * inv).sum();
-                sum / row.len().max(1) as f32
+                if frames.read_row_into(fi, &mut row) {
+                    let sum: f32 = row.iter().map(|&c| c as f32 * inv).sum();
+                    sum / row.len().max(1) as f32
+                } else {
+                    0.0
+                }
             }).collect();
             let peak = raw.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
             self.pending_waveform = Some(raw.iter().map(|&v| v / peak).collect());
         }
         self.set_pre_frames_with(frames, channels, Some(cache), rate);
         self.pre_record = record;
+    }
+
+    /// Pre-open the cache store on a background thread at launch so the first
+    /// song play does not wait for filesystem lock-scope probing.
+    pub fn warm_store_in_background(&mut self) {
+        if self.store.is_some() || self.store_warm_rx.is_some() {
+            return;
+        }
+        let dir = identity::store_dir(&self.cache_dir());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.store_warm_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("moosik-store-warm".into())
+            .spawn(move || {
+                let opened = match store::Store::open(&dir) {
+                    Ok(s) => {
+                        crate::mlog!("[cache] store {} — {:?}", s.dir().display(), s.capability);
+                        Some(Arc::new(s))
+                    }
+                    Err(e) => {
+                        crate::mlog!("[cache] store unavailable at {}: {e}", dir.display());
+                        None
+                    }
+                };
+                let _ = tx.send((dir, opened));
+            });
     }
 
     /// The cache store for this analyser's cache directory, opened (and its
@@ -2740,6 +2970,17 @@ impl SpectrumAnalyzer {
             && *d == dir
         {
             return Some(s.clone());
+        }
+        if let Some(rx) = self.store_warm_rx.take() {
+            if let Ok((warm_dir, warm_store)) = rx.recv()
+                && warm_dir == dir
+            {
+                if let Some(s) = warm_store {
+                    self.store = Some((dir, s.clone()));
+                    return Some(s);
+                }
+                return None;
+            }
         }
         let p = store::prof::span("store.open");
         let opened = store::Store::open(&dir);
@@ -2786,15 +3027,26 @@ impl SpectrumAnalyzer {
 
     /// The exact hit for `settings` at this rate: the head generation of its
     /// stem, if its descriptor — settings record and the source as it is
-    /// *now* — is the one asked for. One source snapshot (at most 1 MiB read)
-    /// per request; never per frame.
-    fn lookup_exact(&mut self, settings: &AnalysisSettings, n_bars: usize) -> Option<(cache::PreFrames, store::Installed)> {
+    /// *now* — is the one asked for. Checks `head_state` first (~50 µs) so an
+    /// absent cache never pays for a 1 MiB SHA-256 `SourceSnapshot` (~2.1 ms),
+    /// and reuses `cached_snap` across multiple lookups in the same play event.
+    fn lookup_exact_with_snapshot(
+        &mut self,
+        settings: &AnalysisSettings,
+        n_bars: usize,
+        cached_snap: &mut Option<Result<store::SourceSnapshot, String>>,
+    ) -> Option<(cache::PreFrames, store::Installed)> {
         let store = self.store()?;
-        let p = store::prof::span("source.snapshot");
-        let source = store::SourceSnapshot::of_path(&settings.track);
-        drop(p);
-        let source = match source {
-            Ok(s) => s,
+        let stem = settings.stem();
+        if matches!(store.head_state(&stem), store::HeadState::Absent) {
+            return None;
+        }
+        let snap_res = cached_snap.get_or_insert_with(|| {
+            let _p = store::prof::span("source.snapshot");
+            store::SourceSnapshot::of_path(&settings.track).map_err(|e| e.to_string())
+        });
+        let source = match snap_res {
+            Ok(s) => s.clone(),
             Err(e) => {
                 crate::mlog!("[cache] cannot snapshot {}: {e}", settings.track.display());
                 return None;
@@ -2802,24 +3054,24 @@ impl SpectrumAnalyzer {
         };
         let record = settings.record(self.sample_rate);
         let desc = store::Descriptor { record, source };
-        lookup_generation(&store, &settings.stem(), &desc, n_bars).map(|(f, i, _)| (f, i))
+        lookup_generation(&store, &stem, &desc, n_bars).map(|(f, i, _)| (f, i))
     }
 
-    /// Whether what is installed is exactly the hit `start_preprocess(path)`
-    /// would install now at `sample_rate`: a store generation keyed by the
-    /// current settings, still the head of its stem, whose descriptor — the
-    /// settings record and the source file as it is *now* — is the one that
-    /// would be asked for. Then a repeat of the track keeps it rather than
-    /// reading and decoding it again.
-    ///
-    /// The same checks as the exact lookup, minus re-reading the payload:
-    /// one source snapshot (at most 1 MiB) and the head file. The rows are
-    /// the ones already in memory, verified when they were installed, and the
-    /// generation behind them is pinned by the installed handle. A chosen
-    /// alternate, a legacy file, a result shown from memory only, a newer
-    /// generation, other settings, a changed file or a pending request for
-    /// this track's channels all answer no, and take the ordinary path.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn installed_matches(&mut self, path: &Path, sample_rate: u32) -> bool {
+        let mut snap = None;
+        self.installed_matches_with_snapshot(path, sample_rate, &mut snap)
+    }
+
+    /// Like [`installed_matches`], reusing a per-play `SourceSnapshot` so the
+    /// pre- and post-`sync_params` retention checks (and `refresh_alternates`)
+    /// never read and SHA-256 hash 1 MiB of the file more than once.
+    fn installed_matches_with_snapshot(
+        &mut self,
+        path: &Path,
+        sample_rate: u32,
+        cached_snap: &mut Option<Result<store::SourceSnapshot, String>>,
+    ) -> bool {
         self.hp.current = Some(path.to_owned());
         if self.pre_frames.is_empty() || self.pre_stereo_request.as_deref() == Some(path) {
             return false;
@@ -2840,8 +3092,12 @@ impl SpectrumAnalyzer {
         {
             return false;
         }
-        match store::SourceSnapshot::of_path(path) {
-            Ok(source) => store::Descriptor { record, source }.digest() == installed.envelope.descriptor,
+        let snap_res = cached_snap.get_or_insert_with(|| {
+            let _p = store::prof::span("source.snapshot");
+            store::SourceSnapshot::of_path(path).map_err(|e| e.to_string())
+        });
+        match snap_res {
+            Ok(source) => store::Descriptor { record, source: source.clone() }.digest() == installed.envelope.descriptor,
             Err(_) => false,
         }
     }
@@ -2864,13 +3120,23 @@ impl SpectrumAnalyzer {
     fn lookup_preferred(&mut self, settings: AnalysisSettings, bars: usize)
         -> Option<(AnalysisSettings, cache::PreFrames, store::Installed)>
     {
+        let mut snap = None;
+        self.lookup_preferred_with_snapshot(settings, bars, &mut snap)
+    }
+
+    fn lookup_preferred_with_snapshot(
+        &mut self,
+        settings: AnalysisSettings,
+        bars: usize,
+        cached_snap: &mut Option<Result<store::SourceSnapshot, String>>,
+    ) -> Option<(AnalysisSettings, cache::PreFrames, store::Installed)> {
         self.hp.current = Some(settings.track.clone());
-        if let Some((frames, installed)) = self.lookup_exact(&settings, bars) {
+        if let Some((frames, installed)) = self.lookup_exact_with_snapshot(&settings, bars, cached_snap) {
             return Some((settings, frames, installed));
         }
         if settings.numerics() == Numerics::HighAccuracyGpu {
             let standard = settings.clone().with_numerics(Numerics::Standard);
-            if let Some((frames, installed)) = self.lookup_exact(&standard, bars) {
+            if let Some((frames, installed)) = self.lookup_exact_with_snapshot(&standard, bars, cached_snap) {
                 self.hp.standard(settings, "Existing Standard analysis; HP reanalysis is optional".into());
                 return Some((standard, frames, installed));
             }
@@ -2931,11 +3197,20 @@ impl SpectrumAnalyzer {
     /// when the owned job's slot is free — see
     /// [`SpectrumAnalyzer::service_preprocess`].
     pub fn start_preprocess(&mut self, path: PathBuf) {
+        let mut snap = None;
+        self.start_preprocess_with_snapshot(path, &mut snap);
+    }
+
+    fn start_preprocess_with_snapshot(
+        &mut self,
+        path: PathBuf,
+        cached_snap: &mut Option<Result<store::SourceSnapshot, String>>,
+    ) {
         // An explicit "analyse channels for this track", and for *this* track:
         // a request left over from another one is dropped rather than applied
         // to whatever is being opened now.
         let explicit = self.pre_stereo_request.take().is_some_and(|p| p == path);
-        self.request_preprocess(path, explicit, false);
+        self.request_preprocess_with_snapshot(path, explicit, false, cached_snap);
     }
 
     /// Ask for a fresh analysis of `path` at the current settings, even if an
@@ -2943,10 +3218,23 @@ impl SpectrumAnalyzer {
     /// when it is published; the old one is collected once nothing pins it.
     pub fn start_fresh_preprocess(&mut self, path: PathBuf) {
         let explicit = self.pre_stereo_request.take().is_some_and(|p| p == path);
-        self.request_preprocess(path, explicit, true);
+        let mut snap = None;
+        self.request_preprocess_with_snapshot(path, explicit, true, &mut snap);
     }
 
     fn request_preprocess(&mut self, path: PathBuf, explicit: bool, fresh: bool) {
+        let mut snap = None;
+        self.request_preprocess_with_snapshot(path, explicit, fresh, &mut snap);
+    }
+
+    fn request_preprocess_with_snapshot(
+        &mut self,
+        path: PathBuf,
+        explicit: bool,
+        fresh: bool,
+        cached_snap: &mut Option<Result<store::SourceSnapshot, String>>,
+    ) {
+        self.cancel_cache_load();
         self.hp.current = Some(path.clone());
         let n_bars = self.bar_count;
         let settings = self.effective_settings(&path);
@@ -2954,33 +3242,155 @@ impl SpectrumAnalyzer {
         // Ordinary reuse. An explicit request falls through to the analysis
         // below even though the Mix is valid — the producer republishes that
         // Mix byte for byte with the channels beside it.
-        if !explicit
-            && !fresh
-            && let Some((settings, frames, installed)) = self.lookup_preferred(settings.clone(), n_bars)
-        {
-            // A job for anything else is obsolete now: its result must never
-            // replace the picture installed here. A pending request for other
-            // settings is obsolete too; one asking for channels of this very
-            // track is not.
-            self.retire_job_unless(&settings, self.sample_rate);
-            if self.pending_request.as_ref().is_some_and(|p| !(p.explicit && p.path == path)) {
-                self.pending_request = None;
+        if !explicit && !fresh {
+            if self.async_cache_load {
+                if let Some(store) = self.store() {
+                    let has_exact = !matches!(store.head_state(&settings.stem()), store::HeadState::Absent);
+                    let std_settings = (settings.numerics() == Numerics::HighAccuracyGpu)
+                        .then(|| settings.clone().with_numerics(Numerics::Standard));
+                    let has_std = std_settings.as_ref().is_some_and(|s| {
+                        !matches!(store.head_state(&s.stem()), store::HeadState::Absent)
+                    });
+                    if has_exact || has_std {
+                        self.retire_job_unless(&settings, self.sample_rate);
+                        if self.pending_request.as_ref().is_some_and(|p| !(p.explicit && p.path == path)) {
+                            self.pending_request = None;
+                        }
+                        self.clear_pre_frames();
+                        let serial = self.cache_load_serial.wrapping_add(1);
+                        self.cache_load_serial = serial;
+                        let sr = self.sample_rate;
+                        let pre_snap = cached_snap.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let path_bg = path.clone();
+                        let settings_bg = settings.clone();
+                        let spawned = std::thread::Builder::new()
+                            .name("cache-load".into())
+                            .spawn(move || {
+                                let source = pre_snap.or_else(|| {
+                                    let _p = store::prof::span("source.snapshot");
+                                    store::SourceSnapshot::of_path(&path_bg).ok()
+                                });
+                                let hit = source.and_then(|src| {
+                                    if has_exact {
+                                        let desc = store::Descriptor {
+                                            record: settings_bg.record(sr),
+                                            source: src.clone(),
+                                        };
+                                        if let Some((f, inst, _)) = lookup_generation(&store, &settings_bg.stem(), &desc, n_bars) {
+                                            return Some((settings_bg, f, inst, None));
+                                        }
+                                    }
+                                    if has_std && let Some(std_s) = std_settings {
+                                        let desc = store::Descriptor {
+                                            record: std_s.record(sr),
+                                            source: src,
+                                        };
+                                        if let Some((f, inst, _)) = lookup_generation(&store, &std_s.stem(), &desc, n_bars) {
+                                            return Some((std_s, f, inst, Some(settings_bg)));
+                                        }
+                                    }
+                                    None
+                                });
+                                let _ = tx.send(AsyncCacheOutcome {
+                                    serial,
+                                    path: path_bg,
+                                    sample_rate: sr,
+                                    n_bars,
+                                    explicit,
+                                    fresh,
+                                    hit,
+                                });
+                            });
+                        if spawned.is_ok() {
+                            self.cache_load_rx = Some((serial, rx, (path.clone(), explicit, fresh)));
+                            return;
+                        }
+                    }
+                }
+            } else if let Some((settings, frames, installed)) =
+                self.lookup_preferred_with_snapshot(settings.clone(), n_bars, cached_snap)
+            {
+                self.install_lookup_hit(&path, settings, frames, installed);
+                return;
             }
-            // Channels are looked for, not read, and looked for whatever the
-            // preference says. Whether a sidecar exists is a `stat`; reading and
-            // checking it costs tens of megabytes and a hash of the mono cache,
-            // and neither belongs on this thread or in this moment. The read
-            // happens when a channel view actually asks for it.
-            //
-            // Gating this on the generation preference was a conflation of two
-            // questions: whether future analyses should *produce* channels, and
-            // whether channels this track already has can be *found*. With the
-            // preference off, a track analysed in stereo appeared to have none.
-            let record = settings.record(self.sample_rate);
-            let (identity, unit) = settings.key(&self.cache_dir());
-            self.install_cached(frames, CacheRef::Store { unit, installed: Arc::new(installed), identity }, Some(record));
-            return;
         }
+        self.launch_or_queue_analysis(path, explicit, fresh);
+    }
+
+    fn install_lookup_hit(
+        &mut self,
+        path: &Path,
+        settings: AnalysisSettings,
+        frames: cache::PreFrames,
+        installed: store::Installed,
+    ) {
+        // A job for anything else is obsolete now: its result must never
+        // replace the picture installed here. A pending request for other
+        // settings is obsolete too; one asking for channels of this very
+        // track is not.
+        self.retire_job_unless(&settings, self.sample_rate);
+        if self.pending_request.as_ref().is_some_and(|p| !(p.explicit && p.path == path)) {
+            self.pending_request = None;
+        }
+        // Channels are looked for, not read, and looked for whatever the
+        // preference says. Whether a sidecar exists is a `stat`; reading and
+        // checking it costs tens of megabytes and a hash of the mono cache,
+        // and neither belongs on this thread or in this moment. The read
+        // happens when a channel view actually asks for it.
+        //
+        // Gating this on the generation preference was a conflation of two
+        // questions: whether future analyses should *produce* channels, and
+        // whether channels this track already has can be *found*. With the
+        // preference off, a track analysed in stereo appeared to have none.
+        let record = settings.record(self.sample_rate);
+        let (identity, unit) = settings.key(&self.cache_dir());
+        self.install_cached(frames, CacheRef::Store { unit, installed: Arc::new(installed), identity }, Some(record));
+    }
+
+    fn poll_async_cache_load(&mut self) {
+        let Some((serial, rx, asked)) = self.cache_load_rx.take() else { return };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                if outcome.serial != self.cache_load_serial || outcome.serial != serial {
+                    return;
+                }
+                if outcome.sample_rate != self.sample_rate || outcome.n_bars != self.bar_count {
+                    return;
+                }
+                if let Some((hit_settings, frames, installed, hp_fallback_req)) = outcome.hit {
+                    let cur = self.effective_settings(&outcome.path);
+                    let still_matches = cur == hit_settings
+                        || hp_fallback_req.as_ref().is_some_and(|r| *r == cur);
+                    if !still_matches {
+                        // Settings moved on under the read: analyse for them.
+                        self.launch_or_queue_analysis(outcome.path, outcome.explicit, outcome.fresh);
+                        return;
+                    }
+                    if let Some(req) = hp_fallback_req {
+                        self.hp.standard(req, "Existing Standard analysis; HP reanalysis is optional".into());
+                    }
+                    self.install_lookup_hit(&outcome.path, hit_settings, frames, installed);
+                } else {
+                    self.launch_or_queue_analysis(outcome.path, outcome.explicit, outcome.fresh);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.cache_load_rx = Some((serial, rx, asked));
+            }
+            // The reader died (a panic on a damaged file, say): analyse instead
+            // of leaving the track with no analysis until it is replayed.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if serial == self.cache_load_serial {
+                    let (path, explicit, fresh) = asked;
+                    self.launch_or_queue_analysis(path, explicit, fresh);
+                }
+            }
+        }
+    }
+
+    fn launch_or_queue_analysis(&mut self, path: PathBuf, explicit: bool, fresh: bool) {
+        let n_bars = self.bar_count;
         let settings = self.effective_settings(&path);
         let (_, unit) = settings.key(&self.cache_dir());
         // Either the standing preference, or the explicit request.
@@ -3023,16 +3433,20 @@ impl SpectrumAnalyzer {
         self.eta_secs.store(usize::MAX, Ordering::Relaxed);
         #[cfg(test)]
         self.lifecycle_probe.launched.lock().unwrap().push((settings.clone(), self.sample_rate, want_stereo));
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel::<LiveMessage>();
         let numerics = settings.numerics();
+        // The transform the settings name, which for a YouTube song is not
+        // quite the user's (`identity::light_cfg`).
+        let job_cfg = settings.aslt.as_ref().map(|(c, _)| c.clone());
         self.analysis_job = Some(AnalysisJob {
             settings,
             sample_rate: self.sample_rate,
             stereo: want_stereo,
             explicit,
-            rx,
+            rx: WorkerRx::Live(rx),
             retired: false,
             done: false,
+            displayed_gen: None,
             thread: None,
         });
         let sr = self.sample_rate;
@@ -3045,7 +3459,7 @@ impl SpectrumAnalyzer {
         let overlap     = self.overlap;
         let bar_mapping = self.bar_mapping.clone();
         let dsd_rate    = self.dsd_rate;
-        let aslt_cfg    = self.aslt_cfg.clone();
+        let aslt_cfg    = job_cfg.unwrap_or_else(|| self.aslt_cfg.clone());
         let pre_fps     = self.pre_fps;
         let store       = self.store();
         let abort       = Arc::clone(&self.abort_analysis);
@@ -3068,7 +3482,8 @@ impl SpectrumAnalyzer {
         let calib_gate = self.calib_gate.clone();
         #[cfg(test)]
         let outcomes = Arc::clone(&self.lifecycle_probe.outcomes);
-        let hp_attempt = self.hp.attempt();
+        let mut hp_attempt = self.hp.attempt();
+        hp_attempt.handoff = self.preview.as_ref().and_then(|p| p.handoff(&path));
         let thread = std::thread::spawn(move || {
             // First, so it is the last thing this thread lets go of.
             #[cfg(test)]
@@ -3111,32 +3526,40 @@ impl SpectrumAnalyzer {
                 n_bars,
                 path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             );
-            let result = preprocess_file_mode(
+            let result = preprocess_file_mode_inner(
                 &path, &unit, store, fresh, sr, n_bars, &progress,
                 fft_size, pad_factor, overlap, &window_fn, min_freq, max_freq, &interp_mode, &bar_mapping,
                 dsd_rate, &aslt_cfg, pre_fps, &abort, &eta,
                 if want_stereo { StereoRequest::Joint } else { StereoRequest::MixOnly },
                 numerics, &hp_attempt,
+                Some(&tx),
             );
             crate::mlog!(
                 "[analysis] {} after {:.1}s",
                 match &result {
-                    PreMessage::Done { frames, .. } => format!("done, {} frames", frames.len()),
-                    PreMessage::Aborted => "aborted".to_string(),
-                    PreMessage::Error(e) => format!("error: {e}"),
-                    PreMessage::HpUnavailable { reason, cancelled, .. } => format!("HP {}: {reason}", if *cancelled { "cancelled" } else { "unavailable" }),
+                    LiveMessage::Published { frames, .. } => format!("done, {} frames", frames.len()),
+                    LiveMessage::Final(PreMessage::Done { frames, .. }) => format!("done, {} frames", frames.len()),
+                    LiveMessage::Final(PreMessage::Aborted) => "aborted".to_string(),
+                    LiveMessage::Final(PreMessage::Error(e)) => format!("error: {e}"),
+                    LiveMessage::Final(PreMessage::HpUnavailable { reason, cancelled, .. }) => format!("HP {}: {reason}", if *cancelled { "cancelled" } else { "unavailable" }),
+                    LiveMessage::DisplayReady { .. } => unreachable!(),
                 },
                 t0.elapsed().as_secs_f32(),
             );
             #[cfg(test)]
             outcomes.lock().unwrap().push(match &result {
-                PreMessage::Done { frames, stereo, .. } => WorkerOutcome {
+                LiveMessage::Published { frames, stereo, .. } => WorkerOutcome {
                     track: path.clone(), kind: "done", frames: frames.len(),
                     width: frames.row(0).map_or(0, |r| r.len()), stereo: stereo.is_some(),
                 },
-                PreMessage::Aborted => WorkerOutcome { track: path.clone(), kind: "aborted", frames: 0, width: 0, stereo: false },
-                PreMessage::Error(_) => WorkerOutcome { track: path.clone(), kind: "error", frames: 0, width: 0, stereo: false },
-                PreMessage::HpUnavailable { cancelled, .. } => WorkerOutcome { track: path.clone(), kind: if *cancelled { "aborted" } else { "hp_unavailable" }, frames: 0, width: 0, stereo: false },
+                LiveMessage::Final(PreMessage::Done { frames, stereo, .. }) => WorkerOutcome {
+                    track: path.clone(), kind: "done", frames: frames.len(),
+                    width: frames.row(0).map_or(0, |r| r.len()), stereo: stereo.is_some(),
+                },
+                LiveMessage::Final(PreMessage::Aborted) => WorkerOutcome { track: path.clone(), kind: "aborted", frames: 0, width: 0, stereo: false },
+                LiveMessage::Final(PreMessage::Error(_)) => WorkerOutcome { track: path.clone(), kind: "error", frames: 0, width: 0, stereo: false },
+                LiveMessage::Final(PreMessage::HpUnavailable { cancelled, .. }) => WorkerOutcome { track: path.clone(), kind: if *cancelled { "aborted" } else { "hp_unavailable" }, frames: 0, width: 0, stereo: false },
+                LiveMessage::DisplayReady { .. } => unreachable!(),
             });
             let _ = tx.send(result);
             // Sent, and the thread is still alive: the moment at which the
@@ -3180,7 +3603,9 @@ impl SpectrumAnalyzer {
     /// — and for anything that must not race a worker that can still write:
     /// a cancelled worker past its last check still publishes its cache.
     pub fn analysis_active(&self) -> bool {
-        self.analysis_job.is_some() || self.pending_request.is_some()
+        self.analysis_job.is_some()
+            || self.pending_request.is_some()
+            || self.cache_load_rx.is_some()
     }
 
     /// Whether the owned job is a live analysis of `path` at the current
@@ -3205,7 +3630,7 @@ impl SpectrumAnalyzer {
     ) {
         let settings = self.effective_settings(path);
         self.analysis_job = Some(AnalysisJob {
-            settings, sample_rate: self.sample_rate, stereo: false, explicit: false, rx, retired: false, done: false, thread,
+            settings, sample_rate: self.sample_rate, stereo: false, explicit: false, rx: WorkerRx::Test(rx), retired: false, done: false, displayed_gen: None, thread,
         });
     }
 
@@ -3234,18 +3659,45 @@ impl SpectrumAnalyzer {
     /// been consumed (or its channel has closed) **and** its thread has
     /// exited. A sent result is not proof the worker has stopped; the exit is.
     pub fn service_preprocess(&mut self) {
+        self.poll_async_cache_load();
         if let Some(mut job) = self.analysis_job.take() {
-            if !job.done {
-                match job.rx.try_recv() {
-                    Ok(msg) => {
+            while !job.done {
+                let recv = match &job.rx {
+                    WorkerRx::Live(rx) => match rx.try_recv() {
+                        Ok(msg) => Ok(msg),
+                        Err(e) => Err(e),
+                    },
+                    #[cfg(test)]
+                    WorkerRx::Test(rx) => match rx.try_recv() {
+                        Ok(msg) => Ok(LiveMessage::Final(msg)),
+                        Err(e) => Err(e),
+                    },
+                };
+                match recv {
+                    Ok(LiveMessage::DisplayReady { frames, stereo, frame_rate, waveform, analysis, source }) => {
+                        self.apply_early_display(&mut job, frames, stereo, frame_rate, waveform, analysis, source);
+                    }
+                    Ok(LiveMessage::Published { frames, stereo, frame_rate, waveform, analysis, meta }) => {
+                        job.done = true;
+                        self.finish_published(&mut job, frames, stereo, frame_rate, waveform, analysis, meta);
+                    }
+                    Ok(LiveMessage::Final(msg)) => {
+                        if matches!(msg, PreMessage::Error(_))
+                            && job.displayed_gen == Some(self.pre_generation)
+                        {
+                            self.clear_pre_frames();
+                        }
                         job.done = true;
                         self.finish_job(&mut job, msg);
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         // The worker went away without sending anything — a
                         // panic, say. There is nothing to install.
                         crate::mlog!("[analysis] the worker ended without a result");
+                        if job.displayed_gen == Some(self.pre_generation) {
+                            self.clear_pre_frames();
+                        }
                         job.done = true;
                     }
                 }
@@ -3287,6 +3739,45 @@ impl SpectrumAnalyzer {
     /// and it is used. A settings change alone does not cancel a job: the
     /// cache it publishes is valid for the settings it was given, and
     /// returning to them finds it.
+    fn apply_early_display(
+        &mut self,
+        job: &mut AnalysisJob,
+        frames: Arc<cache::PreFrames>,
+        stereo: Option<stereo::Stereo>,
+        frame_rate: f64,
+        waveform: Vec<f32>,
+        analysis: TrackAnalysis,
+        source: store::SourceSnapshot,
+    ) {
+        let now = store::SourceSnapshot::of_path(&job.settings.track).ok();
+        let same_source = now.as_ref() == Some(&source);
+        let same_settings = job.sample_rate == self.sample_rate
+            && job.settings == self.effective_settings(&job.settings.track);
+        let current = !job.retired && same_settings && same_source;
+        #[cfg(test)]
+        let current = current || self.lifecycle_probe.is("no_identity_check");
+        if !job.retired && same_source {
+            self.pending_waveform = Some(waveform);
+            self.pending_analysis = Some(analysis);
+        }
+        if !current {
+            return;
+        }
+        crate::mlog!(
+            "[analysis] {} frames displayed early while cache encodes{}",
+            frames.len(),
+            if stereo.is_some() { " (with channels)" } else { "" },
+        );
+        self.celebrate = true;
+        let channels = match stereo {
+            Some(p) => PreChannels::Resident(p),
+            None => PreChannels::Missing,
+        };
+        self.set_pre_frames_with(frames, channels, None, frame_rate);
+        self.pre_record = Some(job.settings.record(job.sample_rate));
+        job.displayed_gen = Some(self.pre_generation);
+    }
+
     fn finish_job(&mut self, job: &mut AnalysisJob, msg: PreMessage) {
         if let PreMessage::HpUnavailable { reason, device, cancelled } = &msg {
             // Check before changing the effective mode. A retired or settings-
@@ -3310,13 +3801,27 @@ impl SpectrumAnalyzer {
             // The slot is never given back: a job whose channel stays open.
             let (tx, rx) = std::sync::mpsc::channel();
             std::mem::forget(tx);
-            job.rx = rx;
+            job.rx = WorkerRx::Test(rx);
             job.done = false;
             return;
         }
         let PreMessage::Done { frames, stereo, frame_rate, waveform, analysis, meta } = msg else {
             return;
         };
+        self.finish_published(job, Arc::new(frames), stereo.map(|b| *b), frame_rate, waveform, analysis, meta);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_published(
+        &mut self,
+        job: &mut AnalysisJob,
+        frames: Arc<cache::PreFrames>,
+        stereo: Option<stereo::Stereo>,
+        frame_rate: f64,
+        waveform: Vec<f32>,
+        analysis: TrackAnalysis,
+        meta: Box<DoneMeta>,
+    ) {
         let DoneMeta { work, unit, identity, source, published, store } = *meta;
         // Installation eligibility, split (prototype `eligibility`): every
         // payload derived from the audio needs the selected path to still be
@@ -3356,22 +3861,20 @@ impl SpectrumAnalyzer {
             None
         };
         let current = self.settle_completion(&unit, stem.as_deref(), &work, current, was_published);
+        let already_shown = job.displayed_gen == Some(self.pre_generation);
         // The track's waveform and statistics do not depend on the analysis
         // settings, but they do depend on the audio: a cancelled job may have
         // been another track's, and a replaced file is another file.
-        if !job.retired && same_source {
+        if !job.retired && same_source && !already_shown {
             self.pending_waveform = Some(waveform);
             self.pending_analysis = Some(analysis);
         }
         if !current {
+            if already_shown && !same_source {
+                self.clear_pre_frames();
+            }
             return;
         }
-        crate::mlog!(
-            "[analysis] {} frames received{}",
-            frames.len(),
-            if stereo.is_some() { " (with channels)" } else { "" },
-        );
-        self.celebrate = true;
         // The publisher's pin becomes the installed generation's pin: the
         // generation is protected continuously from its commit, through the
         // queued message, to the display.
@@ -3397,10 +3900,24 @@ impl SpectrumAnalyzer {
             }
             _ => None,
         };
+        if already_shown {
+            self.pre_cache = cache;
+            crate::mlog!(
+                "[analysis] cache published and attached ({} frames)",
+                frames.len(),
+            );
+            return;
+        }
+        crate::mlog!(
+            "[analysis] {} frames received{}",
+            frames.len(),
+            if stereo.is_some() { " (with channels)" } else { "" },
+        );
+        self.celebrate = true;
         // Freshly analysed channels are already in memory: installing them as
         // resident avoids reading back a file that was just written.
         let channels = match stereo {
-            Some(p) => PreChannels::Resident(*p),
+            Some(p) => PreChannels::Resident(p),
             None => cache.as_ref().map_or(PreChannels::Missing, CacheRef::channels),
         };
         self.set_pre_frames_with(frames, channels, cache, frame_rate);
@@ -3471,11 +3988,12 @@ impl SpectrumAnalyzer {
     /// this with no channels, which is why it clears them.
     pub fn set_pre_frames_with(
         &mut self,
-        frames: cache::PreFrames,
+        frames: impl Into<std::sync::Arc<cache::PreFrames>>,
         channels: PreChannels,
         cache: Option<CacheRef>,
         frame_rate: f64,
     ) {
+        let frames = frames.into();
         if matches!(self.bar_mapping, BarMappingMode::TrueCqt(_)) {
             // The FFT preview is another producer, not an earlier CQT row.
             // This also covers callers using the analyser without a window.
@@ -3496,7 +4014,7 @@ impl SpectrumAnalyzer {
             }
             other => other,
         };
-        self.pre_frames = std::sync::Arc::new(frames);
+        self.pre_frames = frames;
         // An install that brings channels with it is an arrival too. A fresh
         // analysis lands here rather than through the reader, and the flag was
         // only set on the reader's path — so finishing a stereo analysis while
@@ -3518,6 +4036,7 @@ impl SpectrumAnalyzer {
 
     /// Drop the cached rows, the channels and the cursor into them together.
     pub fn clear_pre_frames(&mut self) {
+        self.cancel_cache_load();
         // Replaced, not emptied: the reader thread may hold a clone of the old
         // one, and `Arc::make_mut` would deep-copy 87 MiB in order to clear it.
         // Dropping this handle releases the allocation as soon as the last
@@ -3696,6 +4215,12 @@ impl SpectrumAnalyzer {
     /// The sidecar stays on disk and the state returns to `OnDisk`, so
     /// selecting a channel view again reads it rather than re-analysing.
     pub fn release_pre_channels(&mut self) {
+        // Without a cache file on disk (memory-only display, or while the
+        // early display handover is waiting for cache publish to attach),
+        // dropping resident channels would make them unrecoverable.
+        if self.pre_cache.is_none() {
+            return;
+        }
         match &mut self.pre_channels {
             PreChannels::Resident(p) => {
                 p.clear();
@@ -3805,9 +4330,9 @@ impl SpectrumAnalyzer {
 
     fn push_waterfall(&mut self, row: Vec<f32>) {
         if !self.waterfall_enabled { return; }
-        self.waterfall.push(row);
+        self.waterfall.push_back(row);
         while self.waterfall.len() > self.waterfall_rows.max(1) {
-            self.waterfall.remove(0);
+            self.waterfall.pop_front();
         }
         self.waterfall_dirty = true;
         // Counts rows ever pushed, so the renderer can tell how many are new
@@ -3874,6 +4399,7 @@ impl SpectrumAnalyzer {
             return;
         }
         self.clear_pre_frames();
+        self.preview = None;
         // Cancel whatever is running and forget whatever was waiting. The job
         // is *not* dropped: it stays owned until its worker has finished and
         // its completion has been consumed (and discarded), so a new analysis
@@ -3953,30 +4479,48 @@ fn home_dir() -> PathBuf {
 /// settings reader seam) still take precedence where they did.
 #[cfg(test)]
 pub(crate) mod test_profile {
+    use std::cell::RefCell;
     use std::path::PathBuf;
+
+    thread_local! {
+        static OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    fn allocate_root() -> PathBuf {
+        // Never reuse a directory from an earlier process, even if Windows
+        // has reused the PID. The test runner owns cleanup after exit.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for attempt in 0..64u32 {
+            let d = std::env::temp_dir()
+                .join(format!("moosik_test_profile_{}_{nanos:x}_{attempt}", std::process::id()));
+            match std::fs::create_dir(&d) {
+                Ok(()) => return d,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("test profile root {}: {e}", d.display()),
+            }
+        }
+        panic!("no fresh test profile root after 64 attempts");
+    }
 
     pub(crate) fn root() -> PathBuf {
         static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        ROOT.get_or_init(|| {
-            // Created exclusively: `create_dir` fails on a path that exists, so
-            // a directory left behind by an earlier process — one whose PID
-            // has been reused, say — is never adopted. Removed by whoever ran
-            // the test process, after it has exited.
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            for attempt in 0..64u32 {
-                let d = std::env::temp_dir()
-                    .join(format!("moosik_test_profile_{}_{nanos:x}_{attempt}", std::process::id()));
-                match std::fs::create_dir(&d) {
-                    Ok(()) => return d,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => panic!("test profile root {}: {e}", d.display()),
-                }
+        OVERRIDE.with(|path| path.borrow().clone())
+            .unwrap_or_else(|| ROOT.get_or_init(allocate_root).clone())
+    }
+
+    /// Isolate a UI test which writes settings, without changing the
+    /// shared profile used by other tests or their background threads.
+    pub(crate) fn with_fresh_root<T>(test: impl FnOnce() -> T) -> T {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OVERRIDE.with(|path| path.replace(self.0.take()));
             }
-            panic!("no fresh test profile root after 64 attempts");
-        })
-        .clone()
+        }
+        let _restore = Restore(OVERRIDE.with(|path| path.replace(Some(allocate_root()))));
+        test()
     }
 
     /// The running user's `~/.moosik`, from the environment only — never
@@ -4048,7 +4592,7 @@ fn settings_for(
             fft_size, pad_factor, overlap, window_fn.clone(), interp_mode.clone(),
             aslt_cfg.scale,
         )),
-        aslt: slt.then(|| (aslt_cfg.clone(), pre_fps)),
+        aslt: slt.then(|| (identity::light_cfg(path, aslt_cfg), pre_fps)),
         numerics: Numerics::Standard,
     }
 }
@@ -4468,6 +5012,131 @@ fn legacy_usage(dir: &Path) -> (usize, u64) {
     out
 }
 
+/// What the cache readout was listed from: the modification times of the
+/// cache folder (legacy files) and of its store, or `None` when either cannot
+/// be read (then the folders are listed).
+fn cache_folder_stamp(dir: &Path) -> Option<(Option<std::time::SystemTime>, Option<std::time::SystemTime>)> {
+    let m = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let (a, b) = (m(dir), m(&identity::store_dir(dir)));
+    (a.is_some() && b.is_some()).then_some((a, b))
+}
+
+/// r5 idle: the stamp that lets the cache readout skip listing must move
+/// whenever an entry is added, renamed or removed (local NTFS temp folder),
+/// and stay put when nothing changed.
+#[cfg(test)]
+mod r5_cache_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn stamp_moves_on_every_entry_change() {
+        let dir = std::env::temp_dir().join(format!("moosik_r5_stamp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v2 = identity::store_dir(&dir);
+        std::fs::create_dir_all(&v2).unwrap();
+        let settle = || std::thread::sleep(Duration::from_millis(20));
+        let s0 = cache_folder_stamp(&dir).expect("stamp");
+        settle();
+        assert_eq!(cache_folder_stamp(&dir), Some(s0), "unchanged folders keep their stamp");
+        std::fs::write(v2.join("a.mix.tmp"), b"x").unwrap();
+        settle();
+        let s1 = cache_folder_stamp(&dir).unwrap();
+        assert_ne!(s1, s0, "an added store entry");
+        std::fs::rename(v2.join("a.mix.tmp"), v2.join("a.mix")).unwrap();
+        settle();
+        let s2 = cache_folder_stamp(&dir).unwrap();
+        assert_ne!(s2, s1, "a rename into place");
+        std::fs::write(dir.join("legacy.spectrumcache"), b"x").unwrap();
+        settle();
+        let s3 = cache_folder_stamp(&dir).unwrap();
+        assert_ne!(s3, s2, "an added legacy file");
+        std::fs::remove_file(v2.join("a.mix")).unwrap();
+        settle();
+        assert_ne!(cache_folder_stamp(&dir).unwrap(), s3, "a removal");
+        assert!(cache_folder_stamp(&dir.join("missing")).is_none(), "no stamp, so it lists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stereo prompt's note, memoised, says what a fresh one says: before
+    /// and after the cache file appears (seen at the next readout refresh or
+    /// invalidation), and after a setting changes.
+    #[test]
+    fn stereo_note_memo_matches_fresh() {
+        let dir = std::env::temp_dir().join(format!("moosik_r5_note_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(identity::store_dir(&dir)).unwrap();
+        let mut w = SpectrumWindow::new_fresh_profile();
+        w.analyzer.cache_dir_override = Some(dir.clone());
+        w.current_path = Some(dir.join("song.flac"));
+        let a = w.stereo_cost_note_memo();
+        assert_eq!(a, w.stereo_cost_note());
+        assert_eq!(w.stereo_cost_note_memo(), a, "unchanged inputs, same note");
+        // The analysis lands: the next readout refresh (or an invalidation) sees it.
+        let unit = w.current_cache_path().unwrap();
+        std::fs::write(&unit, b"x").unwrap();
+        w.cache_stats_at = None;
+        let b = w.stereo_cost_note_memo();
+        assert_eq!(b, w.stereo_cost_note());
+        assert_ne!(a, b, "the note follows the cache appearing");
+        w.bar_count += 8;
+        assert_eq!(w.stereo_cost_note_memo(), w.stereo_cost_note(), "a setting change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What one readout refresh costs on the UI thread, listing vs stamp, for
+    /// a store of `MOOSIK_R5_FILES` entries (default 421, the owner's count).
+    #[test]
+    #[ignore = "Round 5 idle: cache readout refresh cost"]
+    fn r5_cache_scan_cost() {
+        let n: usize = std::env::var("MOOSIK_R5_FILES").ok().and_then(|s| s.parse().ok()).unwrap_or(421);
+        let dir = std::env::temp_dir().join(format!("moosik_r5_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let v2 = identity::store_dir(&dir);
+        std::fs::create_dir_all(&v2).unwrap();
+        for i in 0..n {
+            let ext = ["head", "mix", "lr", "pin", "desc"][i % 5];
+            std::fs::write(v2.join(format!("{i:016x}_{i:016x}.{ext}")), [0u8; 64]).unwrap();
+        }
+        let time = |f: &dyn Fn()| {
+            for _ in 0..5 { f(); }
+            let t = Instant::now();
+            for _ in 0..200 { f(); }
+            t.elapsed().as_secs_f64() * 1e6 / 200.0
+        };
+        let list = time(&|| { std::hint::black_box((cache_usage(&dir), cached_units(&dir))); });
+        let stamp = time(&|| { std::hint::black_box(cache_folder_stamp(&dir)); });
+        println!("R5_SCAN files={n} list={list:.1} us/refresh stamp={stamp:.1} us/refresh (one refresh every 2 s)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// What the stereo prompt's cost note is written from.
+#[derive(Clone, PartialEq, Debug)]
+struct StereoNoteKey {
+    unit: Option<PathBuf>,
+    readout_at: Option<Instant>,
+    busy: bool,
+    frames: usize,
+    frame_rate: u64,
+    mapping: BarMappingMode,
+    sample_rate: u32,
+    bars: usize,
+    lo: u32,
+    hi: u32,
+    hop: usize,
+    cfg: aslt::AsltConfig,
+}
+
+/// What the Superlet lens cost ratio is worked out from.
+#[derive(Clone, PartialEq, Debug)]
+struct LensCostKey {
+    sample_rate: u32,
+    bars: usize,
+    lo: u32,
+    hi: u32,
+    cfg: aslt::AsltConfig,
+}
+
 /// The unit (head) paths of every analysis in the store of `dir`.
 fn cached_units(dir: &Path) -> std::collections::HashSet<PathBuf> {
     std::fs::read_dir(identity::store_dir(dir))
@@ -4573,12 +5242,16 @@ struct AnalysisJob {
     stereo: bool,
     /// An explicit request to add channels, distinct from the standing preference.
     explicit: bool,
-    rx: std::sync::mpsc::Receiver<PreMessage>,
+    rx: WorkerRx,
     /// Cancelled or superseded: its completion is discarded, whatever it is.
     retired: bool,
     /// Its completion has been consumed, or its channel closed without one.
     /// The job stays owned until the thread has also exited.
     done: bool,
+    /// `pre_generation` installed by an early `DisplayReady` handover from this
+    /// job, so `Published` attaches `pre_cache` in place without resetting the
+    /// playback cursor or double-celebrating.
+    displayed_gen: Option<u64>,
     /// The worker thread, polled and never joined. `None` only for a test's
     /// simulated worker.
     thread: Option<std::thread::JoinHandle<()>>,
@@ -5248,8 +5921,287 @@ impl StreamingPreStats {
     }
 }
 
+#[allow(clippy::type_complexity)]
+fn decode_pcm_stream(
+    reader: std::fs::File,
+    decode_pair: bool,
+    progress: &Arc<AtomicUsize>,
+    abort: &Arc<AtomicBool>,
+) -> Result<(Vec<f32>, Option<(Vec<f32>, Vec<f32>)>, u32, [u8; 32], StreamingPreStats), PreMessage> {
+    use rodio::Decoder;
+    use std::io::BufReader;
+
+    let decoder = match Decoder::new(BufReader::with_capacity(64 * 1024, reader)) {
+        Ok(d) => d,
+        Err(e) => return Err(PreMessage::Error(e.to_string())),
+    };
+
+    let sr = decoder.sample_rate();
+    let ch = (decoder.channels() as usize).max(1);
+    let mut digest = store::DecodedDigest::new("pcm-i16", ch, sr);
+
+    // Estimate total mono samples for progress reporting (best-effort).
+    let total_hint = decoder
+        .total_duration()
+        .map(|d| (d.as_secs_f64() * sr as f64) as usize)
+        .unwrap_or(0);
+
+    let want_pair = decode_pair && ch == 2;
+    let mut mono: Vec<f32> = if want_pair { Vec::new() } else { Vec::with_capacity(total_hint.max(1)) };
+    let mut pair = Channels::new(want_pair, total_hint);
+    let mut stats = StreamingPreStats::new(sr, total_hint);
+    let mut next_publish = if total_hint > 0 { 1usize } else { usize::MAX };
+    let mut raw_iter = decoder;
+
+    // Overlap PCM decode, SHA-256 digesting, and streaming loudness/chroma
+    // analysis across up to 3 threads (decoder + digest + stats, strictly
+    // within `gpu_calib::workers()`). Every sample is visited in exact decode
+    // order, keeping PCM buffers, DecodedDigest, and StreamingPreStats
+    // bit-identical to the serial loop.
+    let workers = gpu_calib::workers();
+    if workers >= 2 && (total_hint == 0 || total_hint >= DECODE_CANCEL_FRAMES * 2) {
+        let mut aborted = false;
+        let mut cur_frames = 0usize;
+        let (digest, stats) = std::thread::scope(|scope| {
+            let (ret_raw_tx, ret_raw_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+            let (ret_mono_tx, ret_mono_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+
+            enum Dispatch {
+                Split {
+                    d_tx: std::sync::mpsc::SyncSender<Vec<i16>>,
+                    s_tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+                },
+                Combined {
+                    tx: std::sync::mpsc::SyncSender<(Vec<i16>, Vec<f32>)>,
+                },
+            }
+
+            let (dispatch, d_handle, s_handle, c_handle) = if workers >= 3 {
+                let (d_tx, d_rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(4);
+                let (s_tx, s_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(4);
+                let d_ret = ret_raw_tx.clone();
+                let s_ret = ret_mono_tx.clone();
+                let dh = scope.spawn(move || {
+                    while let Ok(mut buf) = d_rx.recv() {
+                        digest.push_i16_slice(&buf);
+                        buf.clear();
+                        let _ = d_ret.send(buf);
+                    }
+                    digest
+                });
+                let sh = scope.spawn(move || {
+                    while let Ok(mut buf) = s_rx.recv() {
+                        for &m in &buf {
+                            stats.push(m);
+                        }
+                        buf.clear();
+                        let _ = s_ret.send(buf);
+                    }
+                    stats
+                });
+                (Dispatch::Split { d_tx, s_tx }, Some(dh), Some(sh), None)
+            } else {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<i16>, Vec<f32>)>(4);
+                let d_ret = ret_raw_tx.clone();
+                let s_ret = ret_mono_tx.clone();
+                let ch_h = scope.spawn(move || {
+                    while let Ok((mut raw_buf, mut mono_buf)) = rx.recv() {
+                        digest.push_i16_slice(&raw_buf);
+                        for &m in &mono_buf {
+                            stats.push(m);
+                        }
+                        raw_buf.clear();
+                        mono_buf.clear();
+                        let _ = d_ret.send(raw_buf);
+                        let _ = s_ret.send(mono_buf);
+                    }
+                    (digest, stats)
+                });
+                (Dispatch::Combined { tx }, None, None, Some(ch_h))
+            };
+            drop(ret_raw_tx);
+            drop(ret_mono_tx);
+
+            loop {
+                let mut raw_buf = ret_raw_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(DECODE_CANCEL_FRAMES * ch));
+                let mut mono_buf = ret_mono_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(DECODE_CANCEL_FRAMES));
+                raw_buf.clear();
+                mono_buf.clear();
+
+                let mut eof = false;
+                let mut batch_frames = 0usize;
+                while batch_frames < DECODE_CANCEL_FRAMES {
+                    let mut sum = 0.0f32;
+                    let mut got = 0usize;
+                    let mut frame = [0.0f32; 2];
+                    for _ in 0..ch {
+                        match raw_iter.next() {
+                            Some(s) => {
+                                raw_buf.push(s);
+                                let v = s as f32 / 32_768.0;
+                                if let Some(slot) = frame.get_mut(got) {
+                                    *slot = v;
+                                }
+                                sum += v;
+                                got += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if got == 0 {
+                        eof = true;
+                        break;
+                    }
+                    let m = sum / got as f32;
+                    if !want_pair {
+                        mono.push(m);
+                    }
+                    pair.push(&frame, got);
+                    mono_buf.push(m);
+                    batch_frames += 1;
+                    cur_frames += 1;
+                    if cur_frames >= next_publish {
+                        let pct = (cur_frames * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
+                        progress.store(pct, Ordering::Relaxed);
+                        next_publish = next_decode_publish(pct, total_hint);
+                    }
+                }
+
+                if !raw_buf.is_empty() {
+                    match &dispatch {
+                        Dispatch::Split { d_tx, s_tx } => {
+                            let _ = d_tx.send(raw_buf);
+                            let _ = s_tx.send(mono_buf);
+                        }
+                        Dispatch::Combined { tx } => {
+                            let _ = tx.send((raw_buf, mono_buf));
+                        }
+                    }
+                }
+                if eof {
+                    break;
+                }
+                // `batch_frames == DECODE_CANCEL_FRAMES`, so `cur_frames` is an
+                // exact multiple of `DECODE_CANCEL_FRAMES`.
+                #[cfg(test)]
+                cancel_seam::reached(cancel_seam::Phase::PcmDecode, cancel_seam::run_id(abort));
+                if abort.load(Ordering::Relaxed) {
+                    aborted = true;
+                    break;
+                }
+            }
+
+            drop(dispatch);
+            if let Some(ch_h) = c_handle {
+                ch_h.join().expect("pcm decode stats/digest helper panicked")
+            } else {
+                let d = d_handle.unwrap().join().expect("pcm digest helper panicked");
+                let s = s_handle.unwrap().join().expect("pcm stats helper panicked");
+                (d, s)
+            }
+        });
+        if aborted {
+            return Err(PreMessage::Aborted);
+        }
+        return Ok((mono, pair.take(), sr, digest.finish(), stats));
+    }
+
+    loop {
+        let mut sum = 0.0f32;
+        let mut got = 0usize;
+        let mut frame = [0.0f32; 2];
+        for _ in 0..ch {
+            match raw_iter.next() {
+                Some(s) => {
+                    digest.push_i16(s);
+                    let v = s as f32 / 32_768.0;
+                    if let Some(slot) = frame.get_mut(got) {
+                        *slot = v;
+                    }
+                    sum += v;
+                    got += 1;
+                }
+                None => break,
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        let m = sum / got as f32;
+        if !want_pair {
+            mono.push(m);
+        }
+        pair.push(&frame, got);
+        stats.push(m);
+        let cur_frames = stats.total_samples;
+        if cur_frames >= next_publish {
+            let pct = (cur_frames * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
+            progress.store(pct, Ordering::Relaxed);
+            next_publish = next_decode_publish(pct, total_hint);
+        }
+        if cur_frames & (DECODE_CANCEL_FRAMES - 1) == 0 {
+            #[cfg(test)]
+            cancel_seam::reached(cancel_seam::Phase::PcmDecode, cancel_seam::run_id(abort));
+            if abort.load(Ordering::Relaxed) {
+                return Err(PreMessage::Aborted);
+            }
+        }
+    }
+    Ok((mono, pair.take(), sr, digest.finish(), stats))
+}
+
+fn validate_hp_codes(frames: usize, n_bars: usize, mix: &[u16], left: &[u16], right: &[u16]) -> bool {
+    if frames == 0
+        || mix.len() != frames * n_bars
+        || left.len() != mix.len()
+        || right.len() != mix.len()
+    {
+        return false;
+    }
+    gpu_calib::install(|| {
+        use rayon::prelude::*;
+        !(mix.par_chunks(65_536).any(|c| c.iter().any(|&v| v > 4095))
+            || left.par_chunks(65_536).any(|c| c.iter().any(|&v| v > 4095))
+            || right.par_chunks(65_536).any(|c| c.iter().any(|&v| v > 4095)))
+    })
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn preprocess_file_mode(
+    path: &Path, unit: &Path, store: Option<Arc<store::Store>>, fresh: bool,
+    sample_rate_hint: u32, n_bars: usize, progress: &Arc<AtomicUsize>, fft_size: usize,
+    pad_factor: usize, overlap: f32, window_fn: &WindowFn, min_freq: f32, max_freq: f32,
+    interp_mode: &InterpolationMode, bar_mapping: &BarMappingMode, dsd_rate: u32,
+    aslt_cfg: &aslt::AsltConfig, pre_fps: f32, abort: &Arc<AtomicBool>,
+    eta_secs: &Arc<AtomicUsize>, stereo_request: StereoRequest, numerics: Numerics,
+    hp_attempt: &hp::Attempt,
+) -> PreMessage {
+    match preprocess_file_mode_inner(
+        path, unit, store, fresh, sample_rate_hint, n_bars, progress, fft_size,
+        pad_factor, overlap, window_fn, min_freq, max_freq, interp_mode, bar_mapping,
+        dsd_rate, aslt_cfg, pre_fps, abort, eta_secs, stereo_request, numerics,
+        hp_attempt, None,
+    ) {
+        LiveMessage::Final(msg) => msg,
+        LiveMessage::Published { frames, stereo, frame_rate, waveform, analysis, meta } => PreMessage::Done {
+            frames: Arc::try_unwrap(frames).unwrap_or_else(|a| (*a).clone()),
+            stereo: stereo.map(Box::new),
+            frame_rate,
+            waveform,
+            analysis,
+            meta,
+        },
+        LiveMessage::DisplayReady { .. } => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preprocess_file_mode_inner(
     path: &Path, unit: &Path, store: Option<Arc<store::Store>>, fresh: bool,
     _sample_rate_hint: u32, n_bars: usize, progress: &Arc<AtomicUsize>, fft_size: usize,
     pad_factor: usize, overlap: f32, window_fn: &WindowFn, min_freq: f32, max_freq: f32,
@@ -5257,18 +6209,25 @@ fn preprocess_file_mode(
     aslt_cfg: &aslt::AsltConfig, pre_fps: f32, abort: &Arc<AtomicBool>,
     eta_secs: &Arc<AtomicUsize>, stereo_request: StereoRequest, numerics: Numerics,
     hp_attempt: &hp::Attempt,
-) -> PreMessage {
+    display_tx: Option<&std::sync::mpsc::Sender<LiveMessage>>,
+) -> LiveMessage {
     let want_stereo = stereo_request.wants_channels();
     let hp_requested = numerics == Numerics::HighAccuracyGpu;
     let decode_pair = want_stereo || hp_requested;
-    if abort.load(Ordering::Relaxed) { return PreMessage::Aborted; }
+    if abort.load(Ordering::Relaxed) { return LiveMessage::Final(PreMessage::Aborted); }
     if hp_requested {
         let admission = if *bar_mapping == BarMappingMode::Superlet {
             aslt::hp::admits(n_bars, min_freq, max_freq, aslt_cfg, pre_fps)
         } else { Err("High-accuracy GPU requires Superlet".into()) };
         if let Err(reason) = admission {
-            return PreMessage::HpUnavailable { reason, device: false, cancelled: abort.load(Ordering::Relaxed) };
+            return LiveMessage::Final(PreMessage::HpUnavailable { reason, device: false, cancelled: abort.load(Ordering::Relaxed) });
         }
+        if let Err((reason, session_refusal)) = hp_attempt.driver_admission() {
+            return LiveMessage::Final(PreMessage::HpUnavailable {
+                reason, device: session_refusal, cancelled: abort.load(Ordering::Relaxed),
+            });
+        }
+        if abort.load(Ordering::Relaxed) { return LiveMessage::Final(PreMessage::Aborted); }
     }
     let mutant = stereo_request.redundant_mix_transform();
     // ── Phase 1: decode (0–39 %) ────────────────────────────────────────────
@@ -5300,16 +6259,16 @@ fn preprocess_file_mode(
     // decoded-audio digest is accumulated in this same pass.
     let mut source = match store::OpenSource::open(path) {
         Ok(s) => s,
-        Err(e) => return PreMessage::Error(e.to_string()),
+        Err(e) => return LiveMessage::Final(PreMessage::Error(e.to_string())),
     };
     let reader = match source.reader() {
         Ok(f) => f,
-        Err(e) => return PreMessage::Error(e.to_string()),
+        Err(e) => return LiveMessage::Final(PreMessage::Error(e.to_string())),
     };
     let (mut all_mono, lr, sample_rate, decoded, pre_stats) = if crate::dsd::is_dsd_path(path) {
         let mut src = match crate::dsd::decimate::open_pcm_source_file(reader, dsd_rate) {
             Ok(s) => s,
-            Err(e) => return PreMessage::Error(e),
+            Err(e) => return LiveMessage::Final(PreMessage::Error(e)),
         };
         let sr = src.out_rate();
         let ch = src.channels().max(1);
@@ -5359,80 +6318,16 @@ fn preprocess_file_mode(
                 #[cfg(test)]
                 cancel_seam::reached(cancel_seam::Phase::DsdDecode, cancel_seam::run_id(abort));
                 if abort.load(Ordering::Relaxed) {
-                    return PreMessage::Aborted;
+                    return LiveMessage::Final(PreMessage::Aborted);
                 }
             }
         }
         (mono, pair.take(), sr, digest.finish(), stats)
     } else {
-        use rodio::Decoder;
-        use std::io::BufReader;
-
-        let decoder = match Decoder::new(BufReader::new(reader)) {
-            Ok(d) => d,
-            Err(e) => return PreMessage::Error(e.to_string()),
-        };
-
-        let sr = decoder.sample_rate();
-        let ch = (decoder.channels() as usize).max(1);
-        let mut digest = store::DecodedDigest::new("pcm-i16", ch, sr);
-
-        // Estimate total mono samples for progress reporting (best-effort).
-        let total_hint = decoder.total_duration()
-            .map(|d| (d.as_secs_f64() * sr as f64) as usize)
-            .unwrap_or(0);
-
-        let want_pair = decode_pair && ch == 2;
-        let mut mono: Vec<f32> = if want_pair { Vec::new() } else { Vec::with_capacity(total_hint.max(1)) };
-        let mut pair = Channels::new(want_pair, total_hint);
-        let mut stats = StreamingPreStats::new(sr, total_hint);
-        let mut next_publish = if total_hint > 0 { 1usize } else { usize::MAX };
-        let mut raw_iter = decoder;
-        loop {
-            let mut sum = 0.0f32;
-            let mut got = 0usize;
-            let mut frame = [0.0f32; 2];
-            for _ in 0..ch {
-                match raw_iter.next() {
-                    Some(s) => {
-                        digest.push_i16(s);
-                        let v = s as f32 / 32_768.0;
-                        if let Some(slot) = frame.get_mut(got) { *slot = v; }
-                        sum += v; got += 1;
-                    }
-                    None    => break,
-                }
-            }
-            if got == 0 { break; }
-            let m = sum / got as f32;
-            if !want_pair {
-                mono.push(m);
-            }
-            pair.push(&frame, got);
-            stats.push(m);
-            let cur_frames = stats.total_samples;
-            // Published when the value changes, at the frame it changes on —
-            // the same sequence an observer saw before, without recomputing it
-            // for every frame that does not move it.
-            if cur_frames >= next_publish {
-                let pct =
-                    (cur_frames * PROG_DECODE_END / total_hint).min(PROG_DECODE_END);
-                progress.store(pct, Ordering::Relaxed);
-                next_publish = next_decode_publish(pct, total_hint);
-            }
-            // A cancelled run stops here rather than decoding a whole track it
-            // is going to throw away. Nested rather than `&&` only so the test
-            // seam sits on the poll and not on every decoded frame; the
-            // condition is the same one.
-            if cur_frames & (DECODE_CANCEL_FRAMES - 1) == 0 {
-                #[cfg(test)]
-                cancel_seam::reached(cancel_seam::Phase::PcmDecode, cancel_seam::run_id(abort));
-                if abort.load(Ordering::Relaxed) {
-                    return PreMessage::Aborted;
-                }
-            }
+        match decode_pcm_stream(reader, decode_pair, progress, abort) {
+            Ok(decoded) => decoded,
+            Err(msg) => return LiveMessage::Final(msg),
         }
-        (mono, pair.take(), sr, digest.finish(), stats)
     };
 
     // The superlet has no analysis window to derive a frame rate from, so its
@@ -5440,7 +6335,7 @@ fn preprocess_file_mode(
     // window × overlap.
     let is_aslt = *bar_mapping == BarMappingMode::Superlet;
     let hop = if let BarMappingMode::TrueCqt(cfg) = bar_mapping {
-        if let Err(e) = cfg.validate() { return PreMessage::Error(e.to_string()); }
+        if let Err(e) = cfg.validate() { return LiveMessage::Final(PreMessage::Error(e.to_string())); }
         (sample_rate as f64 / cfg.frame_rate as f64).floor().max(1.0) as usize
     } else if is_aslt {
         aslt::hop_for_fps(sample_rate, pre_fps)
@@ -5458,7 +6353,7 @@ fn preprocess_file_mode(
     let total_samples = pre_stats.total_samples;
     let min_len = if is_aslt || matches!(bar_mapping, BarMappingMode::TrueCqt(_)) { PRE_CHROMA_FFT } else { fft_size };
     if total_samples < min_len {
-        return PreMessage::Error("audio too short for analysis".into());
+        return LiveMessage::Final(PreMessage::Error("audio too short for analysis".into()));
     }
     // A wider display must not finish an analysis that the unchanged reader
     // allocation envelope will refuse. Use the producer's exact row clock,
@@ -5466,13 +6361,13 @@ fn preprocess_file_mode(
     let rows = match bar_mapping {
         BarMappingMode::TrueCqt(cfg) => match cqt::frame_count(total_samples, sample_rate, cfg.frame_rate) {
             Ok(rows) => rows,
-            Err(e) => return PreMessage::Error(e.to_string()),
+            Err(e) => return LiveMessage::Final(PreMessage::Error(e.to_string())),
         },
         BarMappingMode::Superlet => aslt::frame_count(total_samples, hop),
         _ => 1 + (total_samples - fft_size) / hop,
     };
     if let Err(error) = validate_preprocess_capacity(rows, n_bars) {
-        return PreMessage::Error(error);
+        return LiveMessage::Final(PreMessage::Error(error));
     }
     progress.store(PROG_DECODE_END + 1, Ordering::Relaxed);
 
@@ -5485,7 +6380,7 @@ fn preprocess_file_mode(
         #[cfg(test)]
         cancel_seam::reached(cancel_seam::Phase::Statistics, cancel_seam::run_id(abort));
         if abort.load(Ordering::Relaxed) {
-            return PreMessage::Aborted;
+            return LiveMessage::Final(PreMessage::Aborted);
         }
         progress.store(
             PROG_DECODE_END + (stat_idx * stat_span / total_samples).min(stat_span),
@@ -5555,10 +6450,7 @@ fn preprocess_file_mode(
             let health = aslt::hp::take_device_failure();
             return match result {
                 Ok(([mix, left, right], frames)) if !abort.load(Ordering::Relaxed) && health.is_none() => {
-                    if frames == 0 || mix.len() != frames * n_bars
-                        || left.len() != mix.len() || right.len() != mix.len()
-                        || mix.iter().chain(&left).chain(&right).any(|&c| c > 4095)
-                    {
+                    if !validate_hp_codes(frames, n_bars, &mix, &left, &right) {
                         return Err(PassFailed::HpUnavailable {
                             reason: "High-accuracy GPU returned invalid dimensions or codes".into(),
                             device: true, cancelled: abort.load(Ordering::Relaxed),
@@ -6035,9 +6927,11 @@ fn preprocess_file_mode(
 
     let got = match run_pass(input, base, span) {
         Ok(p) => p,
-        Err(PassFailed::Aborted) => return PreMessage::Aborted,
-        Err(PassFailed::Failed(e)) => return PreMessage::Error(e),
-        Err(PassFailed::HpUnavailable { reason, device, cancelled }) => return PreMessage::HpUnavailable { reason, device, cancelled },
+        Err(PassFailed::Aborted) => return LiveMessage::Final(PreMessage::Aborted),
+        Err(PassFailed::Failed(e)) => return LiveMessage::Final(PreMessage::Error(e)),
+        Err(PassFailed::HpUnavailable { reason, device, cancelled }) => {
+            return LiveMessage::Final(PreMessage::HpUnavailable { reason, device, cancelled });
+        }
     };
     // The signals are finished with. Dropped explicitly for the reason
     // `drop(mix)` is below — a rebinding would hold 40 MiB per minute of audio
@@ -6067,11 +6961,15 @@ fn preprocess_file_mode(
     // through the encode and the write — which is the peak this was meant to
     // remove.
     let Passes { mix, left, right, work, codes } = got;
-    let (derived, coded_l, coded_r) = match codes {
+    let (mut derived, coded_l, coded_r) = match codes {
         Some((m, l, r)) => (m, l, r),
         None => (cache::PreFrames::from_analysis(&mix), None, None),
     };
     drop(mix);
+    let light = identity::light_of(&settings.track);
+    if let Some((m, _)) = light {
+        derived.coarsen(m);
+    }
 
     // Adding channels to a track that already has a valid Mix republishes that
     // Mix byte for byte rather than re-encoding the fresh one.
@@ -6105,7 +7003,7 @@ fn preprocess_file_mode(
         })
         .filter(|(f, ..)| f.len() == derived.len() && f.bars() == derived.bars());
     let cancelled = || abort.load(Ordering::Relaxed);
-    let (compact, mix_bytes) = match kept {
+    let (compact, kept_mix_bytes) = match kept {
         Some((existing, kept_pin, payload)) => {
             crate::mlog!(
                 "[cache] kept the existing Mix ({} levels a cell) and added only the channels",
@@ -6115,33 +7013,64 @@ fn preprocess_file_mode(
             drop(derived);
             (existing, Some(payload))
         }
-        None => {
-            // A cancelled analysis does not pay for an encode it will throw
-            // away; with no store there is nothing to encode for.
-            let bytes = (store.is_some() && !cancelled() && !derived.is_empty()).then(|| derived.to_bytes_with(record.as_bytes(), None));
-            // Compiles to nothing outside tests: the only trace of an encode.
-            if bytes.is_some() {
-                cache::fault::run(cache::fault::Hook::CacheEncoded);
-            }
-            (derived, bytes.map(store::Payload::from))
-        }
+        None => (derived, None),
     };
 
-    // ── Phase 4: the channels, and one publication of the pair ──────────────
-    // Superlet planes arrive as codes; the FFT route's as `f32` rows.
+    // Build and coarsen the stereo planes BEFORE cache encoding so the display
+    // can receive the exact finished Mix + L/R planes immediately — without
+    // waiting for v5 compression, verification, and disk fsync.
     let has_pair = (coded_l.is_some() && coded_r.is_some()) || (!left.is_empty() && !right.is_empty());
     let stereo = if joint && has_pair {
-        let l = coded_l.unwrap_or_else(|| cache::PreFrames::from_analysis(&left));
+        let mut l = coded_l.unwrap_or_else(|| cache::PreFrames::from_analysis(&left));
         drop(left);
-        let r = coded_r.unwrap_or_else(|| cache::PreFrames::from_analysis(&right));
+        let mut r = coded_r.unwrap_or_else(|| cache::PreFrames::from_analysis(&right));
         drop(right);
+        if let Some((_, c)) = light {
+            l.coarsen(c);
+            r.coarsen(c);
+        }
         let pair = stereo::Stereo::new(l, r);
         if pair.is_none() {
             crate::mlog!("[stereo] the two channels disagreed in shape; mono kept");
         }
-        pair.filter(|p| !p.is_empty()).map(Box::new)
+        pair.filter(|p| !p.is_empty())
     } else {
         None
+    };
+
+    let compact = Arc::new(compact);
+
+    // Hand the finished rows to the display now (zero-copy Arc clones), before
+    // cache encoding and publication run on this worker thread.
+    if let Some(etx) = display_tx
+        && !cancelled()
+        && !compact.is_empty()
+        && source.unchanged().unwrap_or(false)
+    {
+        let _ = etx.send(LiveMessage::DisplayReady {
+            frames: Arc::clone(&compact),
+            stereo: stereo.clone(),
+            frame_rate,
+            waveform: waveform.clone(),
+            analysis: analysis.clone(),
+            source: source.snapshot.clone(),
+        });
+    }
+
+    // ── Phase 4: encode and publish the pair ────────────────────────────────
+    let mix_bytes = match kept_mix_bytes {
+        Some(payload) => Some(payload),
+        None => {
+            // A cancelled analysis does not pay for an encode it will throw
+            // away; with no store there is nothing to encode for.
+            let bytes = (store.is_some() && !cancelled() && !compact.is_empty())
+                .then(|| compact.to_bytes_with(record.as_bytes(), None));
+            // Compiles to nothing outside tests: the only trace of an encode.
+            if bytes.is_some() {
+                cache::fault::run(cache::fault::Hook::CacheEncoded);
+            }
+            bytes.map(store::Payload::from)
+        }
     };
     let lr_bytes = match (&stereo, &mix_bytes) {
         (Some(p), Some(_)) if !cancelled() => {
@@ -6159,16 +7088,16 @@ fn preprocess_file_mode(
         (Some(st), Some(mix)) => match st.publish(&desc, &settings.canonical(), decoded, mix, lr_bytes.as_deref(), &mut source, &cancelled) {
             Ok(p) => Some(p),
             Err(store::PublishError::SourceChanged { cleanup_pending }) => {
-                return PreMessage::Error(format!(
+                return LiveMessage::Final(PreMessage::Error(format!(
                     "the file changed while it was being analysed; nothing was cached or shown{}",
                     if cleanup_pending { " (an uncommitted copy is left for a later cleanup)" } else { "" },
-                ));
+                )));
             }
             Err(store::PublishError::SourceCheck { error, cleanup_pending }) => {
-                return PreMessage::Error(format!(
+                return LiveMessage::Final(PreMessage::Error(format!(
                     "could not confirm the file was unchanged ({error}); nothing was cached or shown{}",
                     if cleanup_pending { " (an uncommitted copy is left for a later cleanup)" } else { "" },
-                ));
+                )));
             }
             Err(store::PublishError::Cancelled { cleanup_pending }) => {
                 crate::mlog!(
@@ -6186,11 +7115,19 @@ fn preprocess_file_mode(
         _ => None,
     };
     drop(mix_bytes);
+    // A YouTube song keeps one analysis: older ones (exact, or other
+    // settings) go once the coarse one is in. Shown or pinned ones stay.
+    if let (Some(_), Some(st), true) = (&published, &store, light.is_some()) {
+        let prefix = format!("{}_", store::path_prefix(&settings.track));
+        for old in st.stems().unwrap_or_default().into_iter().filter(|s| s.starts_with(&prefix) && *s != stem) {
+            st.evict_stem(&old);
+        }
+    }
     drop(lr_bytes);
 
     progress.store(100, Ordering::Relaxed);
     eta_secs.store(0, Ordering::Relaxed);
-    PreMessage::Done {
+    LiveMessage::Published {
         frames: compact,
         stereo,
         frame_rate,
@@ -6871,7 +7808,9 @@ struct Spectrogram {
 impl Spectrogram {
     fn new() -> Self {
         Self {
-            pixels: vec![Color32::BLACK; SPEC_W * SPEC_H],
+            // Allocated lazily on first push_frame so Bars/Line/Waterfall modes
+            // do not hold a 600 KiB ring buffer they never draw.
+            pixels: Vec::new(),
             col_head: 0,
             dirty: false,
         }
@@ -6879,6 +7818,9 @@ impl Spectrogram {
 
     /// Add one time-column from raw half-spectrum norms.
     fn push_frame(&mut self, norms: &[f32], sr: u32, geometry: LiveFftGeometry, min_freq: f32, max_freq: f32, pal: &Palette) {
+        if self.pixels.len() != SPEC_W * SPEC_H {
+            self.pixels = vec![Color32::BLACK; SPEC_W * SPEC_H];
+        }
         let half  = norms.len();
         let fft_size = geometry.padded;
         let scale = geometry.level_reference as f32;
@@ -6899,18 +7841,21 @@ impl Spectrogram {
 
     /// Reorder ring buffer into a linear image (oldest column → left).
     fn to_color_image(&self) -> egui::ColorImage {
-        let mut ordered = vec![Color32::BLACK; SPEC_W * SPEC_H];
-        for row in 0..SPEC_H {
-            for ci in 0..SPEC_W {
-                let src = (self.col_head + ci) % SPEC_W;
-                ordered[row * SPEC_W + ci] = self.pixels[row * SPEC_W + src];
-            }
+        if self.pixels.len() != SPEC_W * SPEC_H {
+            return egui::ColorImage { size: [SPEC_W, SPEC_H], pixels: vec![Color32::BLACK; SPEC_W * SPEC_H] };
+        }
+        // Each row rotated so the oldest column comes first: two copies a row.
+        let head = self.col_head % SPEC_W;
+        let mut ordered = Vec::with_capacity(SPEC_W * SPEC_H);
+        for row in self.pixels.chunks_exact(SPEC_W).take(SPEC_H) {
+            ordered.extend_from_slice(&row[head..]);
+            ordered.extend_from_slice(&row[..head]);
         }
         egui::ColorImage { size: [SPEC_W, SPEC_H], pixels: ordered }
     }
 
     fn clear(&mut self) {
-        self.pixels.fill(Color32::BLACK);
+        self.pixels = Vec::new();
         self.col_head = 0;
         self.dirty = true;
     }
@@ -7276,6 +8221,46 @@ fn eq_node_pos(
     egui::Pos2::new(x, y)
 }
 
+/// Whether the plot's shared frequency labels go under this style. The
+/// spectrogram has its axis baked in, octave bands label their own bars
+/// (both sets at once collided at 50, 100, … 20k) and the phasescope has none.
+fn draws_shared_freq_labels(style: &VizStyle) -> bool {
+    !matches!(style, VizStyle::Spectrogram | VizStyle::OctaveBands | VizStyle::Phasescope)
+}
+
+/// The enabled node nearest `ptr` within 14 px. On a tie the later band
+/// wins: it is painted on top, so it is the one under the pointer.
+fn nearest_eq_node(
+    bands: &[EqBand], ptr: Pos2, plot_rect: Rect, min_freq: f32, max_freq: f32,
+    scale: freq_scale::FreqScale,
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, band) in bands.iter().enumerate() {
+        if !band.enabled { continue; }
+        let d = (eq_node_pos(band, plot_rect, min_freq, max_freq, scale) - ptr).length();
+        if d < 14.0 && best.is_none_or(|(_, b)| d <= b) { best = Some((i, d)); }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Move a dragged node by `delta` px: across is frequency, along the axis on
+/// screen so the node tracks the pointer; up and down is gain. A drag with
+/// no horizontal part leaves the frequency alone, so a node pinned at the
+/// plot's edge (or an imported 10 Hz band) keeps its frequency.
+fn drag_eq_band(
+    band: &mut EqBand, delta: egui::Vec2, plot_rect: Rect, min_freq: f32, max_freq: f32,
+    scale: freq_scale::FreqScale,
+) {
+    if delta.x != 0.0 {
+        let t = scale.position_of(band.freq, min_freq, max_freq) + delta.x / plot_rect.width();
+        band.freq = scale.freq_at(t.clamp(0.0, 1.0), min_freq, max_freq).clamp(20.0, 20_000.0);
+    }
+    if delta.y != 0.0 && band.kind.has_gain() {
+        let db_per_px = EQ_DB_RANGE / (plot_rect.height() * 0.5);
+        band.gain_db = (band.gain_db - delta.y * db_per_px).clamp(-EQ_DB_RANGE, EQ_DB_RANGE);
+    }
+}
+
 /// Where a grid of the EQ's gains is worked out: the rate, how many pixel
 /// columns or bars, the range and the axis.
 type EqAt = (u32, usize, f32, f32, freq_scale::FreqScale);
@@ -7304,7 +8289,13 @@ struct EqGrid {
     /// Each enabled band, in order, and its gain at each frequency.
     each: Vec<(EqBand, Vec<f32>)>,
     total: Vec<f32>,
+    /// Changes whenever `at`, `each` or `total` does; never repeats, across
+    /// grids too (`EQ_GRID_GEN`).
+    generation: u64,
 }
+
+/// Hands out `EqGrid::gen`s.
+static EQ_GRID_GEN: AtomicU64 = AtomicU64::new(1);
 
 impl EqGrid {
     fn update(&mut self, bands: &[EqBand], at: EqAt, freqs: fn(EqAt) -> Vec<f32>) {
@@ -7331,6 +8322,7 @@ impl EqGrid {
         }
         if changed {
             self.total = (0..f.len()).map(|i| self.each.iter().map(|(_, g)| g[i]).sum()).collect();
+            self.generation = EQ_GRID_GEN.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -7355,6 +8347,10 @@ struct EqGains {
     columns: EqGrid,
     bars: EqGrid,
     curves: Vec<EqCurve>,
+    /// What `eq_curves` last returned and everything it read to get it: the
+    /// columns' `gen`, which bands are enabled (their colours), the preamp's
+    /// and the plot's bits. The same key gives the same points and strokes.
+    points: Option<(EqCurvesKey, Vec<(Vec<egui::Pos2>, egui::Stroke)>)>,
     /// Set when the app paints with OpenGL that has vertex array objects
     /// (`gl_curves_for`): the curves' triangles then stay on the graphics
     /// card between frames (`paint_gl_curves`).
@@ -7469,6 +8465,15 @@ fn paint_gl_curves(gl_curves: &Mutex<GlCurves>, meshes: &[Arc<egui::Mesh>], cull
     }
 }
 
+/// See `EqGains::points`.
+#[derive(PartialEq)]
+struct EqCurvesKey {
+    generation: u64,
+    on: Vec<usize>,
+    preamp: u32,
+    rect: [u32; 4],
+}
+
 impl EqGains {
     /// The gains at the overlay's pixel columns.
     fn columns(&mut self, bands: &[EqBand], at: EqAt) -> &EqGrid {
@@ -7494,9 +8499,20 @@ impl EqGains {
     /// card (`paint_gl_curves`); handed to egui, the frame still copied them
     /// and sent them to the card every frame.
     fn draw_curves(&mut self, painter: &egui::Painter, plain: bool, bands: &[EqBand], at: EqAt, preamp_db: f32, plot_rect: Rect) {
-        let curves = eq_curves(bands, self.columns(bands, at), preamp_db, plot_rect);
+        let grid = self.columns(bands, at);
+        let key = EqCurvesKey {
+            generation: grid.generation,
+            on: bands.iter().enumerate().filter(|(_, b)| b.enabled).map(|(i, _)| i).collect(),
+            preamp: preamp_db.to_bits(),
+            rect: [plot_rect.min.x, plot_rect.min.y, plot_rect.max.x, plot_rect.max.y].map(f32::to_bits),
+        };
+        if self.points.as_ref().is_none_or(|(k, _)| *k != key) {
+            let curves = eq_curves(bands, &self.columns, preamp_db, plot_rect);
+            self.points = Some((key, curves));
+        }
+        let curves = &self.points.as_ref().unwrap().1;
         if !plain {
-            for (pts, stroke) in &curves {
+            for (pts, stroke) in curves {
                 for seg in pts.windows(2) {
                     painter.line_segment([seg[0], seg[1]], *stroke);
                 }
@@ -7506,15 +8522,16 @@ impl EqGains {
         let ctx = painter.ctx();
         let look = (ctx.pixels_per_point(), painter.clip_rect(), ctx.tessellation_options(|o| *o));
         self.curves.truncate(curves.len());
-        for (k, (pts, stroke)) in curves.into_iter().enumerate() {
-            if self.curves.get(k).is_none_or(|c| c.pts != pts || c.stroke != stroke || c.look != look) {
+        for (k, (pts, stroke)) in curves.iter().enumerate() {
+            let (pts, stroke) = (pts, *stroke);
+            if self.curves.get(k).is_none_or(|c| c.pts != *pts || c.stroke != stroke || c.look != look) {
                 let mut t = egui::epaint::Tessellator::new(look.0, look.2, ctx.fonts(|f| f.font_image_size()), Vec::new());
                 t.set_clip_rect(look.1);
                 let mut mesh = egui::Mesh::default();
                 for seg in pts.windows(2) {
                     t.tessellate_shape(egui::Shape::line_segment([seg[0], seg[1]], stroke), &mut mesh);
                 }
-                let c = EqCurve { pts, stroke, look, mesh: Arc::new(mesh) };
+                let c = EqCurve { pts: pts.clone(), stroke, look, mesh: Arc::new(mesh) };
                 if k < self.curves.len() { self.curves[k] = c } else { self.curves.push(c) }
             }
         }
@@ -7601,6 +8618,33 @@ fn draw_eq_overlay(
     }
 }
 
+/// Reuse an owned `Arc<egui::Mesh>` once the previous frame's `Shape::Mesh` has
+/// been consumed by `Context::tessellate`. Bounded to 8 slots so Split L/R,
+/// peak hold, and a detached spectrum window share the pool without contending.
+fn build_reusable_mesh(fill: impl FnOnce(&mut egui::Mesh)) -> std::sync::Arc<egui::Mesh> {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    thread_local! {
+        static POOL: RefCell<Vec<Arc<egui::Mesh>>> = const { RefCell::new(Vec::new()) };
+    }
+    POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(arc) = pool.iter_mut().find(|a| Arc::strong_count(a) == 1) {
+            let mesh = Arc::make_mut(arc);
+            mesh.clear();
+            fill(mesh);
+            return Arc::clone(arc);
+        }
+        let mut mesh = egui::Mesh::default();
+        fill(&mut mesh);
+        let arc = Arc::new(mesh);
+        if pool.len() < 8 {
+            pool.push(Arc::clone(&arc));
+        }
+        arc
+    })
+}
+
 fn draw_bars(painter: &egui::Painter, mags: &[f32], rect: Rect, gap: f32, pal: &Palette) {
     let n = mags.len();
     if n == 0 { return; }
@@ -7617,32 +8661,33 @@ fn draw_bars(painter: &egui::Painter, mags: &[f32], rect: Rect, gap: f32, pal: &
     // draw_n separate rect_filled() calls.  This eliminates the O(N) per-frame
     // CPU cost that was causing periodic audio interruptions proportional to
     // bar count (more bars → longer render → longer audio glitch → lower pitch).
-    let mut mesh = egui::Mesh::default();
-    mesh.reserve_triangles(draw_n * 2);
-    mesh.reserve_vertices(draw_n * 4);
+    let mesh = build_reusable_mesh(|mesh| {
+        mesh.reserve_triangles(draw_n * 2);
+        mesh.reserve_vertices(draw_n * 4);
 
-    for i in 0..draw_n {
-        let src_lo = (i * n) / draw_n;
-        let src_hi = (((i + 1) * n) / draw_n).min(n);
-        let v = mags[src_lo..src_hi].iter().cloned().fold(0.0_f32, f32::max);
+        for i in 0..draw_n {
+            let src_lo = (i * n) / draw_n;
+            let src_hi = (((i + 1) * n) / draw_n).min(n);
+            let v = mags[src_lo..src_hi].iter().cloned().fold(0.0_f32, f32::max);
 
-        let h   = v * rect.height();
-        let px0 = phys_left + (i as i32 * phys_w) / draw_n as i32;
-        let px1 = (phys_left + ((i + 1) as i32 * phys_w) / draw_n as i32 - phys_gap).max(px0 + 1);
+            let h   = v * rect.height();
+            let px0 = phys_left + (i as i32 * phys_w) / draw_n as i32;
+            let px1 = (phys_left + ((i + 1) as i32 * phys_w) / draw_n as i32 - phys_gap).max(px0 + 1);
 
-        let x0 = px0 as f32 / ppp;
-        let x1 = px1 as f32 / ppp;
-        let y0 = rect.bottom() - h;
-        let y1 = rect.bottom();
-        let c  = pal.bar(v);
-        let base = mesh.vertices.len() as u32;
-        mesh.colored_vertex(Pos2::new(x0, y0), c);  // top-left
-        mesh.colored_vertex(Pos2::new(x1, y0), c);  // top-right
-        mesh.colored_vertex(Pos2::new(x1, y1), c);  // bottom-right
-        mesh.colored_vertex(Pos2::new(x0, y1), c);  // bottom-left
-        mesh.indices.extend_from_slice(&[base, base+1, base+2, base, base+2, base+3]);
-    }
-    painter.add(Shape::mesh(mesh));
+            let x0 = px0 as f32 / ppp;
+            let x1 = px1 as f32 / ppp;
+            let y0 = rect.bottom() - h;
+            let y1 = rect.bottom();
+            let c  = pal.bar(v);
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(Pos2::new(x0, y0), c);  // top-left
+            mesh.colored_vertex(Pos2::new(x1, y0), c);  // top-right
+            mesh.colored_vertex(Pos2::new(x1, y1), c);  // bottom-right
+            mesh.colored_vertex(Pos2::new(x0, y1), c);  // bottom-left
+            mesh.indices.extend_from_slice(&[base, base+1, base+2, base, base+2, base+3]);
+        }
+    });
+    painter.add(Shape::Mesh(mesh));
 }
 
 /// Right minus left, per bar, about a centre line.
@@ -7703,76 +8748,77 @@ fn draw_channel_diff(
     // `draw_diff_axes`, which runs after this and therefore draws over the
     // bars — the same order the ordinary plot uses for its gridlines.
 
-    let mut mesh = egui::Mesh::default();
-    mesh.reserve_triangles(draw_n * 2);
-    mesh.reserve_vertices(draw_n * 4);
+    let mesh = build_reusable_mesh(|mesh| {
+        mesh.reserve_triangles(draw_n * 2);
+        mesh.reserve_vertices(draw_n * 4);
 
-    for i in 0..draw_n {
-        // The frequency flip is applied to the *display* position, so the
-        // grouping below still folds neighbouring frequencies together.
-        let slot = layout.source_bar(i, draw_n);
-        let lo = (slot * n) / draw_n;
-        let hi = (((slot + 1) * n) / draw_n).min(n).max(lo + 1);
-        let mut raw = 0.0f32;
-        for b in lo..hi {
-            let f = channels::diff_fraction(left[b], right[b]);
-            if f.abs() > raw.abs() {
-                raw = f;
+        for i in 0..draw_n {
+            // The frequency flip is applied to the *display* position, so the
+            // grouping below still folds neighbouring frequencies together.
+            let slot = layout.source_bar(i, draw_n);
+            let lo = (slot * n) / draw_n;
+            let hi = (((slot + 1) * n) / draw_n).min(n).max(lo + 1);
+            let mut raw = 0.0f32;
+            for b in lo..hi {
+                let f = channels::diff_fraction(left[b], right[b]);
+                if f.abs() > raw.abs() {
+                    raw = f;
+                }
             }
-        }
-        // Colour is decided before the flip and position after it. Swapping the
-        // sides moves a band across the plot; it must not repaint it, or the
-        // key stops meaning anything.
-        let who = channels::louder(raw);
-        let d = layout.placed(raw);
+            // Colour is decided before the flip and position after it. Swapping the
+            // sides moves a band across the plot; it must not repaint it, or the
+            // key stops meaning anything.
+            let who = channels::louder(raw);
+            let d = layout.placed(raw);
 
-        let p0 = phys_start + (i as i32 * phys_span) / draw_n as i32;
-        let p1 = (phys_start + ((i + 1) as i32 * phys_span) / draw_n as i32 - phys_gap)
-            .max(p0 + 1);
-        let a0 = p0 as f32 / ppp;
-        let a1 = p1 as f32 / ppp;
+            let p0 = phys_start + (i as i32 * phys_span) / draw_n as i32;
+            let p1 = (phys_start + ((i + 1) as i32 * phys_span) / draw_n as i32 - phys_gap)
+                .max(p0 + 1);
+            let a0 = p0 as f32 / ppp;
+            let a1 = p1 as f32 / ppp;
 
-        // At least one pixel, so a bar that is nearly zero is still visibly a
-        // bar sitting on the line rather than nothing at all.
-        let ext = (d.abs() * across_half).max(1.0 / ppp);
-        // Positive is up in the horizontal form and right in the vertical one:
-        // screen y grows downward, so the horizontal case subtracts.
-        let (c0, c1) = if d >= 0.0 {
-            if vertical {
-                (across_mid, across_mid + ext)
-            } else {
+            // At least one pixel, so a bar that is nearly zero is still visibly a
+            // bar sitting on the line rather than nothing at all.
+            let ext = (d.abs() * across_half).max(1.0 / ppp);
+            // Positive is up in the horizontal form and right in the vertical one:
+            // screen y grows downward, so the horizontal case subtracts.
+            let (c0, c1) = if d >= 0.0 {
+                if vertical {
+                    (across_mid, across_mid + ext)
+                } else {
+                    (across_mid - ext, across_mid)
+                }
+            } else if vertical {
                 (across_mid - ext, across_mid)
-            }
-        } else if vertical {
-            (across_mid - ext, across_mid)
-        } else {
-            (across_mid, across_mid + ext)
-        };
-        let c = channel_color(who);
+            } else {
+                (across_mid, across_mid + ext)
+            };
+            let c = channel_color(who);
 
-        let quad = if vertical {
-            [
-                Pos2::new(c0, a0),
-                Pos2::new(c1, a0),
-                Pos2::new(c1, a1),
-                Pos2::new(c0, a1),
-            ]
-        } else {
-            [
-                Pos2::new(a0, c0),
-                Pos2::new(a1, c0),
-                Pos2::new(a1, c1),
-                Pos2::new(a0, c1),
-            ]
-        };
-        let base = mesh.vertices.len() as u32;
-        for pos in quad {
-            mesh.colored_vertex(pos, c);
+            let quad = if vertical {
+                [
+                    Pos2::new(c0, a0),
+                    Pos2::new(c1, a0),
+                    Pos2::new(c1, a1),
+                    Pos2::new(c0, a1),
+                ]
+            } else {
+                [
+                    Pos2::new(a0, c0),
+                    Pos2::new(a1, c0),
+                    Pos2::new(a1, c1),
+                    Pos2::new(a0, c1),
+                ]
+            };
+            let base = mesh.vertices.len() as u32;
+            for pos in quad {
+                mesh.colored_vertex(pos, c);
+            }
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
-        mesh.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    painter.add(Shape::mesh(mesh));
+    });
+    painter.add(Shape::Mesh(mesh));
 
 }
 
@@ -7808,15 +8854,15 @@ const FREQ_TICKS: &[f32] = &[
 /// The galley is laid out first and positioned second, rather than picking an
 /// alignment and hoping: the nudge needs the text's real size, which differs
 /// between "0" and "R +20" and between the two fonts in use here.
-fn text_inside(
+fn text_inside_str(
     painter: &egui::Painter,
     at: Pos2,
     align: egui::Align2,
-    text: String,
+    text: &str,
     font: egui::FontId,
     color: Color32,
 ) -> Rect {
-    let galley = painter.layout_no_wrap(text, font, color);
+    let galley = painter.layout_no_wrap_str(text, font, color);
     let size = galley.size();
     let mut pos = align
         .align_size_within_rect(size, Rect::from_min_max(at, at))
@@ -7828,6 +8874,34 @@ fn text_inside(
     pos.y = pos.y.clamp(clip.top(), (clip.bottom() - size.y).max(clip.top()));
     painter.galley(pos, galley, color);
     Rect::from_min_size(pos, size)
+}
+
+fn text_inside(
+    painter: &egui::Painter,
+    at: Pos2,
+    align: egui::Align2,
+    text: String,
+    font: egui::FontId,
+    color: Color32,
+) -> Rect {
+    text_inside_str(painter, at, align, &text, font, color)
+}
+
+fn eligible_ticks_iter(
+    sample_rate: u32,
+    min_freq: f32,
+    max_freq: f32,
+    scale: freq_scale::FreqScale,
+) -> impl Iterator<Item = (f32, f32)> {
+    let nyquist = sample_rate as f32 / 2.0;
+    let ceiling = nyquist.min(max_freq);
+    let valid = min_freq < ceiling;
+    FREQ_TICKS
+        .iter()
+        .copied()
+        .filter(move |&f| valid && f >= min_freq && f <= ceiling)
+        .map(move |f| (f, scale.position_of(f, min_freq, max_freq)))
+        .filter(|&(_, t)| (0.0..=1.0).contains(&t))
 }
 
 /// Ticks eligible for `sample_rate`, in ascending order, as (frequency, position).
@@ -7849,29 +8923,33 @@ fn text_inside(
 /// Ticks below `min_freq` are dropped rather than clamped. Clamping piled them
 /// all onto the left endpoint, which reads as a real tick at a frequency that
 /// is not on the axis.
+#[cfg_attr(not(test), allow(dead_code))]
 fn eligible_ticks(sample_rate: u32, min_freq: f32, max_freq: f32,
                   scale: freq_scale::FreqScale) -> Vec<(f32, f32)> {
-    let nyquist = sample_rate as f32 / 2.0;
-    let ceiling = nyquist.min(max_freq);
-    if !(min_freq < ceiling) {
-        return Vec::new();
+    eligible_ticks_iter(sample_rate, min_freq, max_freq, scale).collect()
+}
+
+/// Zero-allocation label for standard frequency ticks.
+fn tick_label_cow(freq: f32) -> std::borrow::Cow<'static, str> {
+    match freq as u32 {
+        50 => std::borrow::Cow::Borrowed("50"),
+        100 => std::borrow::Cow::Borrowed("100"),
+        200 => std::borrow::Cow::Borrowed("200"),
+        500 => std::borrow::Cow::Borrowed("500"),
+        1000 => std::borrow::Cow::Borrowed("1k"),
+        2000 => std::borrow::Cow::Borrowed("2k"),
+        5000 => std::borrow::Cow::Borrowed("5k"),
+        10000 => std::borrow::Cow::Borrowed("10k"),
+        20000 => std::borrow::Cow::Borrowed("20k"),
+        _ if freq >= 1000.0 => std::borrow::Cow::Owned(format!("{}k", (freq / 1000.0) as u32)),
+        _ => std::borrow::Cow::Owned(format!("{}", freq as u32)),
     }
-    FREQ_TICKS
-        .iter()
-        .copied()
-        .filter(|&f| f >= min_freq && f <= ceiling)
-        .map(|f| (f, scale.position_of(f, min_freq, max_freq)))
-        .filter(|&(_, t)| (0.0..=1.0).contains(&t))
-        .collect()
 }
 
 /// Label for a tick frequency.
+#[cfg_attr(not(test), allow(dead_code))]
 fn tick_label(freq: f32) -> String {
-    if freq >= 1000.0 {
-        format!("{}k", (freq / 1000.0) as u32)
-    } else {
-        format!("{}", freq as u32)
-    }
+    tick_label_cow(freq).into_owned()
 }
 
 /// Whether the plot on screen is a Diff plot, and so needs [`draw_diff_axes`]
@@ -8032,43 +9110,233 @@ fn draw_peak_hold(
     let phys_rect_top = (rect.top()    * ppp).round() as i32;
 
     let base_color = cfg.color;
-    let mut mesh = egui::Mesh::default();
-    mesh.reserve_triangles(draw_n * 2);
-    mesh.reserve_vertices(draw_n * 4);
+    let mesh = build_reusable_mesh(|mesh| {
+        mesh.reserve_triangles(draw_n * 2);
+        mesh.reserve_vertices(draw_n * 4);
 
-    for i in 0..draw_n {
-        let src_lo = (i * n) / draw_n;
-        let src_hi = (((i + 1) * n) / draw_n).min(n);
-        let v     = peaks[src_lo..src_hi].iter().cloned().fold(0.0_f32, f32::max).clamp(0.0, 1.0);
-        let alpha = alphas[src_lo..src_hi].iter().cloned().fold(0.0_f32, f32::max);
-        if v <= 0.0 || alpha <= 0.0 { continue; }
+        for i in 0..draw_n {
+            let src_lo = (i * n) / draw_n;
+            let src_hi = (((i + 1) * n) / draw_n).min(n);
+            let v     = peaks[src_lo..src_hi].iter().cloned().fold(0.0_f32, f32::max).clamp(0.0, 1.0);
+            let alpha = alphas[src_lo..src_hi].iter().cloned().fold(0.0_f32, f32::max);
+            if v <= 0.0 || alpha <= 0.0 { continue; }
 
-        let px0 = phys_left + (i as i32 * phys_w) / draw_n as i32;
-        let px1 = (phys_left + ((i + 1) as i32 * phys_w) / draw_n as i32 - phys_gap).max(px0 + 1);
+            let px0 = phys_left + (i as i32 * phys_w) / draw_n as i32;
+            let px1 = (phys_left + ((i + 1) as i32 * phys_w) / draw_n as i32 - phys_gap).max(px0 + 1);
 
-        // Bottom edge of marker = top of bar; clamp so marker stays inside plot rect
-        let phys_bar_top = ((rect.bottom() * ppp).round() as i32
-            - (v * rect.height() * ppp).round() as i32)
-            .max(phys_rect_top);
-        let py1 = phys_bar_top;
-        let py0 = (py1 - phys_thick).max(phys_rect_top);
-        if py0 >= py1 { continue; }
+            // Bottom edge of marker = top of bar; clamp so marker stays inside plot rect
+            let phys_bar_top = ((rect.bottom() * ppp).round() as i32
+                - (v * rect.height() * ppp).round() as i32)
+                .max(phys_rect_top);
+            let py1 = phys_bar_top;
+            let py0 = (py1 - phys_thick).max(phys_rect_top);
+            if py0 >= py1 { continue; }
 
-        let x0 = px0 as f32 / ppp;
-        let x1 = px1 as f32 / ppp;
-        let y0 = py0 as f32 / ppp;
-        let y1 = py1 as f32 / ppp;
+            let x0 = px0 as f32 / ppp;
+            let x1 = px1 as f32 / ppp;
+            let y0 = py0 as f32 / ppp;
+            let y1 = py1 as f32 / ppp;
 
-        let a = (alpha * base_color.a() as f32) as u8;
-        let color = Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), a);
-        let base = mesh.vertices.len() as u32;
-        mesh.colored_vertex(Pos2::new(x0, y0), color);
-        mesh.colored_vertex(Pos2::new(x1, y0), color);
-        mesh.colored_vertex(Pos2::new(x1, y1), color);
-        mesh.colored_vertex(Pos2::new(x0, y1), color);
-        mesh.indices.extend_from_slice(&[base, base+1, base+2, base, base+2, base+3]);
+            let a = (alpha * base_color.a() as f32) as u8;
+            let color = Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), a);
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(Pos2::new(x0, y0), color);
+            mesh.colored_vertex(Pos2::new(x1, y0), color);
+            mesh.colored_vertex(Pos2::new(x1, y1), color);
+            mesh.colored_vertex(Pos2::new(x0, y1), color);
+            mesh.indices.extend_from_slice(&[base, base+1, base+2, base, base+2, base+3]);
+        }
+    });
+    painter.add(Shape::Mesh(mesh));
+}
+
+/// How the live plot is dressed (1.6.4): drawing only, handed in each frame
+/// from Settings → Visuals → Analyze. All off is the plot as it was.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct PlotLook {
+    /// A vertical gradient under the curve, the curve's colour fading to
+    /// nothing at the floor (Line and Filled).
+    pub fill: bool,
+    /// A soft, wide stroke under the curve.
+    pub glow: bool,
+    /// Bar peak markers drawn soft-edged at sub-pixel heights, with a faint
+    /// halo, lingering and falling slowly.
+    pub soft_caps: bool,
+    /// How fast the soft caps fall, as a multiple of [`SOFT_CAP_FALL`]: 0
+    /// means they follow the markers exactly (animations off).
+    pub cap_speed: f32,
+}
+
+/// How far a soft cap falls per second, in plot heights, once its marker has
+/// dropped below it.
+pub const SOFT_CAP_FALL: f32 = 0.45;
+
+/// Soft caps: each follows its marker up at once and falls slowly after it.
+/// `speed` 0 (or FadeOut, whose marker leaves rather than falls) keeps it on
+/// the marker.
+fn advance_soft_caps(caps: &mut Vec<f32>, peaks: &[f32], dt: f32, speed: f32, fade_mode: bool) {
+    if caps.len() != peaks.len() {
+        caps.clear();
+        caps.extend_from_slice(peaks);
+        return;
     }
-    painter.add(Shape::mesh(mesh));
+    let fall = SOFT_CAP_FALL * speed * dt;
+    for (c, &p) in caps.iter_mut().zip(peaks) {
+        *c = if fade_mode || speed <= 0.0 { p } else { (*c - fall).max(p) };
+    }
+}
+
+/// The colour `c` at `alpha` of its own opacity (premultiplied, as egui is).
+fn faded(c: Color32, alpha: f32) -> Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    Color32::from_rgba_premultiplied(
+        (c.r() as f32 * a) as u8,
+        (c.g() as f32 * a) as u8,
+        (c.b() as f32 * a) as u8,
+        (c.a() as f32 * a) as u8,
+    )
+}
+
+/// The curve's points in screen space, the way [`draw_line`] places them.
+fn curve_x(i: usize, n: usize, rect: Rect) -> f32 {
+    rect.left() + (i as f32 / (n - 1) as f32) * rect.width()
+}
+
+/// A vertical gradient under the curve: `color` at `top_alpha` (0–255) at the
+/// top of the plot, nothing at its floor. Opacity is linear in height, so two
+/// vertices per point give an exact gradient.
+fn draw_gradient_fill(painter: &egui::Painter, mags: &[f32], rect: Rect, color: Color32, top_alpha: f32) {
+    let n = mags.len();
+    if n < 2 { return; }
+    let solid = Color32::from_rgb(color.r(), color.g(), color.b());
+    let mesh = build_reusable_mesh(|mesh| {
+        mesh.reserve_vertices(n * 2);
+        mesh.reserve_triangles((n - 1) * 2);
+        for (i, &v) in mags.iter().enumerate() {
+            let v = v.clamp(0.0, 1.0);
+            let x = curve_x(i, n, rect);
+            mesh.colored_vertex(Pos2::new(x, rect.bottom() - v * rect.height()), faded(solid, top_alpha / 255.0 * v));
+            mesh.colored_vertex(Pos2::new(x, rect.bottom()), Color32::TRANSPARENT);
+            if i > 0 {
+                let b = (i as u32 - 1) * 2;
+                mesh.indices.extend_from_slice(&[b, b + 2, b + 3, b, b + 3, b + 1]);
+            }
+        }
+    });
+    painter.add(Shape::Mesh(mesh));
+}
+
+/// Half-width of the glow under the curve, in points, and its opacity at the
+/// centre.
+const GLOW_HALF_W: f32 = 4.5;
+const GLOW_ALPHA: f32 = 0.30;
+
+/// A soft band along the curve, `color` at its centre fading to nothing
+/// either side, built as one strip (three vertices a point) rather than a
+/// second tessellated stroke.
+fn draw_curve_glow(painter: &egui::Painter, mags: &[f32], rect: Rect, color: Color32) {
+    let n = mags.len();
+    if n < 2 { return; }
+    let p = |i: usize| Pos2::new(curve_x(i, n, rect), rect.bottom() - mags[i] * rect.height());
+    let centre = faded(color, GLOW_ALPHA);
+    let mesh = build_reusable_mesh(|mesh| {
+        mesh.reserve_vertices(n * 3);
+        mesh.reserve_triangles((n - 1) * 4);
+        for i in 0..n {
+            // The normal of the chord through the neighbours, so steep slopes
+            // keep the band's width.
+            let d = p((i + 1).min(n - 1)) - p(i.saturating_sub(1));
+            let len = d.length();
+            let nrm = if len > 1e-6 { egui::vec2(-d.y, d.x) / len * GLOW_HALF_W } else { egui::vec2(0.0, GLOW_HALF_W) };
+            let c = p(i);
+            mesh.colored_vertex(c + nrm, Color32::TRANSPARENT);
+            mesh.colored_vertex(c, centre);
+            mesh.colored_vertex(c - nrm, Color32::TRANSPARENT);
+            if i > 0 {
+                let b = (i as u32 - 1) * 3;
+                mesh.indices.extend_from_slice(&[
+                    b, b + 3, b + 4, b, b + 4, b + 1,
+                    b + 1, b + 4, b + 5, b + 1, b + 5, b + 2,
+                ]);
+            }
+        }
+    });
+    painter.add(Shape::Mesh(mesh));
+}
+
+/// [`draw_line`] dressed by `look`: the fill (unless `fill` is false, as for
+/// an overlay of two channels) and the glow under the stroke.
+fn draw_line_look(painter: &egui::Painter, mags: &[f32], rect: Rect, color: Color32, look: PlotLook, fill: bool) {
+    if fill && look.fill {
+        draw_gradient_fill(painter, mags, rect, color, 110.0);
+    }
+    if look.glow {
+        draw_curve_glow(painter, mags, rect, color);
+    }
+    draw_line(painter, mags, rect, color);
+}
+
+/// Peak markers for the bars, soft: at sub-pixel heights so a falling one
+/// glides rather than steps, a one-pixel feather below, and a faint halo
+/// above. Columns are folded exactly as [`draw_peak_hold`] folds them.
+fn draw_soft_caps(
+    painter: &egui::Painter,
+    caps:    &[f32],
+    alphas:  &[f32],
+    rect:    Rect,
+    gap:     f32,
+    cfg:     &PeakHoldConfig,
+) {
+    let n = caps.len();
+    if n == 0 || alphas.len() != n { return; }
+    let ppp       = painter.ctx().pixels_per_point();
+    let phys_left = (rect.left()  * ppp).round() as i32;
+    let phys_w    = ((rect.right() * ppp).round() as i32 - phys_left).max(1);
+    let phys_gap  = (gap * ppp).round().max(0.0) as i32;
+    let min_col_w = (1 + phys_gap).max(1);
+    let draw_n    = ((phys_w / min_col_w) as usize).min(n).max(1);
+    let px        = 1.0 / ppp;
+    let thick     = (cfg.peak_thickness.max(1) as f32) * px;
+    let halo      = thick * 2.5 + px;
+
+    let mesh = build_reusable_mesh(|mesh| {
+        mesh.reserve_vertices(draw_n * 12);
+        mesh.reserve_triangles(draw_n * 6);
+        for i in 0..draw_n {
+            let src_lo = (i * n) / draw_n;
+            let src_hi = (((i + 1) * n) / draw_n).min(n);
+            let v     = caps[src_lo..src_hi].iter().cloned().fold(0.0_f32, f32::max).clamp(0.0, 1.0);
+            let alpha = alphas[src_lo..src_hi].iter().cloned().fold(0.0_f32, f32::max);
+            if v <= 0.0 || alpha <= 0.0 { continue; }
+
+            let px0 = phys_left + (i as i32 * phys_w) / draw_n as i32;
+            let px1 = (phys_left + ((i + 1) as i32 * phys_w) / draw_n as i32 - phys_gap).max(px0 + 1);
+            let x0 = px0 as f32 / ppp;
+            let x1 = px1 as f32 / ppp;
+
+            // Bottom of the cap = top of the bar, kept inside the plot.
+            let y1 = (rect.bottom() - v * rect.height()).max(rect.top() + thick);
+            let y0 = y1 - thick;
+            let solid = faded(cfg.color, alpha);
+            // Halo (fading up from a faint edge), the cap, then a one-pixel
+            // feather below it: the halo's bottom and the cap's top share a
+            // height but not a colour, so each band has its own vertices.
+            let bands = [
+                ((y0 - halo).max(rect.top()), Color32::TRANSPARENT, y0, faded(solid, 0.35)),
+                (y0, solid, y1, solid),
+                (y1, solid, (y1 + px).min(rect.bottom()), Color32::TRANSPARENT),
+            ];
+            for (ya, ca, yb, cb) in bands {
+                let b = mesh.vertices.len() as u32;
+                mesh.colored_vertex(Pos2::new(x0, ya), ca);
+                mesh.colored_vertex(Pos2::new(x1, ya), ca);
+                mesh.colored_vertex(Pos2::new(x1, yb), cb);
+                mesh.colored_vertex(Pos2::new(x0, yb), cb);
+                mesh.indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+            }
+        }
+    });
+    painter.add(Shape::Mesh(mesh));
 }
 
 fn draw_line(painter: &egui::Painter, mags: &[f32], rect: Rect, color: Color32) {
@@ -8082,29 +9350,45 @@ fn draw_line(painter: &egui::Painter, mags: &[f32], rect: Rect, color: Color32) 
     painter.add(Shape::line(points, Stroke::new(1.5, color)));
 }
 
-fn draw_filled(painter: &egui::Painter, mags: &[f32], rect: Rect, pal: &Palette) {
+fn draw_filled(painter: &egui::Painter, mags: &[f32], rect: Rect, pal: &Palette, look: PlotLook) {
     let n = mags.len();
     if n < 2 { return; }
     let line_color = pal.line();
     let mid        = pal.bar(0.5);
+    if look.fill {
+        // The gradient in place of the flat wash: about as strong halfway up,
+        // stronger above, nothing at the floor.
+        draw_gradient_fill(painter, mags, rect, mid, 210.0);
+        if look.glow {
+            draw_curve_glow(painter, mags, rect, line_color);
+        }
+        draw_line(painter, mags, rect, line_color);
+        return;
+    }
     let fill_color = Color32::from_rgba_unmultiplied(mid.r(), mid.g(), mid.b(), 110);
 
     // Build a quad mesh (two triangles per adjacent pair of spectrum points).
     // This correctly fills non-convex shapes; PathShape tessellation does not.
-    let mut mesh = egui::Mesh::default();
-    for i in 0..n - 1 {
-        let x0 = rect.left() + (i as f32 / (n - 1) as f32) * rect.width();
-        let x1 = rect.left() + ((i + 1) as f32 / (n - 1) as f32) * rect.width();
-        let y0 = rect.bottom() - mags[i] * rect.height();
-        let y1 = rect.bottom() - mags[i + 1] * rect.height();
-        let base = mesh.vertices.len() as u32;
-        mesh.colored_vertex(Pos2::new(x0, y0), fill_color);            // 0 top-left
-        mesh.colored_vertex(Pos2::new(x1, y1), fill_color);            // 1 top-right
-        mesh.colored_vertex(Pos2::new(x1, rect.bottom()), fill_color); // 2 bottom-right
-        mesh.colored_vertex(Pos2::new(x0, rect.bottom()), fill_color); // 3 bottom-left
-        mesh.indices.extend_from_slice(&[base, base+1, base+2, base, base+2, base+3]);
+    let mesh = build_reusable_mesh(|mesh| {
+        mesh.reserve_triangles((n - 1) * 2);
+        mesh.reserve_vertices((n - 1) * 4);
+        for i in 0..n - 1 {
+            let x0 = rect.left() + (i as f32 / (n - 1) as f32) * rect.width();
+            let x1 = rect.left() + ((i + 1) as f32 / (n - 1) as f32) * rect.width();
+            let y0 = rect.bottom() - mags[i] * rect.height();
+            let y1 = rect.bottom() - mags[i + 1] * rect.height();
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(Pos2::new(x0, y0), fill_color);            // 0 top-left
+            mesh.colored_vertex(Pos2::new(x1, y1), fill_color);            // 1 top-right
+            mesh.colored_vertex(Pos2::new(x1, rect.bottom()), fill_color); // 2 bottom-right
+            mesh.colored_vertex(Pos2::new(x0, rect.bottom()), fill_color); // 3 bottom-left
+            mesh.indices.extend_from_slice(&[base, base+1, base+2, base, base+2, base+3]);
+        }
+    });
+    painter.add(Shape::Mesh(mesh));
+    if look.glow {
+        draw_curve_glow(painter, mags, rect, line_color);
     }
-    painter.add(Shape::mesh(mesh));
     draw_line(painter, mags, rect, line_color);
 }
 
@@ -8232,7 +9516,7 @@ impl TopRow {
         const GAP: f32 = 10.0;
         let width = |t: &str, font: egui::FontId| {
             painter
-                .layout_no_wrap(t.to_string(), font, Color32::WHITE)
+                .layout_no_wrap_str(t, font, Color32::WHITE)
                 .size()
                 .x
         };
@@ -8261,18 +9545,27 @@ impl TopRow {
 }
 
 fn draw_db_labels(painter: &egui::Painter, plot_rect: Rect) {
-    let db_levels = [0i32, -10, -20, -30, -40, -50, -60, -70];
-    for db in db_levels {
+    const DB_LEVELS: &[(i32, &str)] = &[
+        (0, "0"),
+        (-10, "-10"),
+        (-20, "-20"),
+        (-30, "-30"),
+        (-40, "-40"),
+        (-50, "-50"),
+        (-60, "-60"),
+        (-70, "-70"),
+    ];
+    for &(db, label) in DB_LEVELS {
         let v = (db as f32 + 80.0) / 80.0;
         let y = plot_rect.bottom() - v * plot_rect.height();
         painter.line_segment(
             [Pos2::new(plot_rect.left(), y), Pos2::new(plot_rect.right(), y)],
             Stroke::new(0.5, Color32::from_gray(40)),
         );
-        painter.text(
+        painter.text_str(
             Pos2::new(plot_rect.left() - 4.0, y),
             egui::Align2::RIGHT_CENTER,
-            format!("{db}"),
+            label,
             egui::FontId::monospace(9.0),
             Color32::from_gray(80),
         );
@@ -8292,17 +9585,18 @@ fn draw_freq_labels(
     max_freq: f32,
     scale: freq_scale::FreqScale,
 ) {
-    for (freq, t) in eligible_ticks(sample_rate, min_freq, max_freq, scale) {
+    for (freq, t) in eligible_ticks_iter(sample_rate, min_freq, max_freq, scale) {
         let x = plot_rect.left() + t * plot_rect.width();
         painter.line_segment(
             [Pos2::new(x, plot_rect.bottom()), Pos2::new(x, plot_rect.bottom() + 4.0)],
             Stroke::new(1.0, Color32::from_gray(60)),
         );
-        text_inside(
+        let label = tick_label_cow(freq);
+        text_inside_str(
             painter,
             Pos2::new(x, plot_rect.bottom() + 5.0),
             egui::Align2::CENTER_TOP,
-            tick_label(freq),
+            label.as_ref(),
             egui::FontId::monospace(9.0),
             Color32::from_gray(90),
         );
@@ -8406,7 +9700,7 @@ struct SpectrumSettings {
     #[serde(default)] high_accuracy_gpu: bool,
     /// New analyses are written in the compact (v5, lossless) cache form.
     /// Missing in older files: off.
-    #[serde(default)] compact_cache: bool,
+    #[serde(default = "def_compact")] compact_cache: bool,
     /// Cores the pre-process may use. 0 = the default (`cores - 2`).
     #[serde(default)] worker_threads: usize,
     #[serde(default = "def_peak_accel")] peak_acceleration: f32,
@@ -8420,6 +9714,7 @@ fn def_rt_pad() -> usize { 2 }
 fn def_dsd_rate() -> u32 { crate::dsd::decimate::LEGACY_ANALYSIS_RATE }
 fn def_pre_fps() -> f32 { DEFAULT_PRE_FPS }
 fn def_cache_budget() -> f32 { DEFAULT_CACHE_BUDGET_GB }
+fn def_compact() -> bool { true }
 fn def_peak_hold() -> f32 { 500.0 }
 fn def_peak_fall() -> f32 { 3.0 }
 fn def_peak_accel() -> f32 { 4.0 }
@@ -8507,28 +9802,31 @@ fn spectrum_settings_path() -> PathBuf {
 }
 
 fn load_spectrum_settings() -> Option<SpectrumSettings> {
-    read_profile_text("spectrum.json", spectrum_settings_path)
-        .and_then(|s| serde_json::from_str(&s).ok())
+    read_profile("spectrum.json", spectrum_settings_path)
 }
 
-/// The text of one settings file in the owner's profile, if it can be read.
-///
-/// The one place the spectrum and album-art settings loaders reach the disk.
-/// A test build never does: it neither resolves `path` nor opens a file, and
-/// returns only what [`profile_read_seam`] supplies, which is nothing unless a
-/// test installs a reader. A test window therefore starts from defaults, not
-/// from whatever preferences the person running the tests has saved.
-fn read_profile_text(name: &'static str, path: fn() -> PathBuf) -> Option<String> {
+/// One settings file in the owner's profile, if there is one: through
+/// `crate::load_settings`, so a file that does not parse is set aside and
+/// its good fields kept. A test build reads only [`read_profile_text`].
+fn read_profile<T: Serialize + serde::de::DeserializeOwned + Default>(name: &'static str, path: fn() -> PathBuf) -> Option<T> {
     #[cfg(test)]
-    {
-        let _ = path;
-        profile_read_seam::read(name)
-    }
+    return read_profile_text(name, path).and_then(|s| serde_json::from_str(&s).ok());
     #[cfg(not(test))]
     {
         let _ = name;
-        std::fs::read_to_string(path()).ok()
+        crate::load_settings(&path())
     }
+}
+
+/// What [`read_profile`] reads in a test build: never the disk. It neither
+/// resolves `path` nor opens a file, and returns only what
+/// [`profile_read_seam`] supplies, which is nothing unless a test installs a
+/// reader. A test window therefore starts from defaults, not from whatever
+/// preferences the person running the tests has saved.
+#[cfg(test)]
+fn read_profile_text(name: &'static str, path: fn() -> PathBuf) -> Option<String> {
+    let _ = path;
+    profile_read_seam::read(name)
 }
 
 /// What [`read_profile_text`] returns in a test build: per thread, a reader a
@@ -8574,7 +9872,7 @@ fn save_spectrum_settings(s: &SpectrumSettings) {
     let path = spectrum_settings_path();
     if let Some(p) = path.parent() { let _ = std::fs::create_dir_all(p); }
     if let Ok(json) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(path, json);
+        let _ = crate::write_atomic(&path, json);
     }
 }
 
@@ -8657,6 +9955,160 @@ struct AltNotice {
     /// Each candidate, with its modelled work relative to `mine`.
     candidates: Vec<(alt_cache::Candidate, f64)>,
     dismissed: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(crate) struct SpectrumMemBreakdown {
+    pub mix_plane_bytes: usize,
+    pub lr_plane_bytes: usize,
+    pub wt_cpu_bytes: usize,
+    pub wt_gpu_bytes: usize,
+    pub spectrogram_buf_bytes: usize,
+    pub spectrogram_tex_bytes: usize,
+    pub waterfall_buf_bytes: usize,
+    pub waterfall_tex_bytes: usize,
+    pub fft_scratch_bytes: usize,
+    pub waveform_bytes: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum FreqScaleBitsKey {
+    Log,
+    Erb,
+    Blend(u32),
+    Lens { tilt: u32, hz: u32, oct: u32, gain: u32 },
+}
+
+impl FreqScaleBitsKey {
+    fn from_scale(s: freq_scale::FreqScale) -> Self {
+        match s {
+            freq_scale::FreqScale::Log => Self::Log,
+            freq_scale::FreqScale::Erb => Self::Erb,
+            freq_scale::FreqScale::Blend(t) => Self::Blend(t.to_bits()),
+            freq_scale::FreqScale::Lens { tilt, hz, oct, gain } => Self::Lens {
+                tilt: tilt.to_bits(),
+                hz: hz.to_bits(),
+                oct: oct.to_bits(),
+                gain: gain.to_bits(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum BarMappingBitsKey {
+    FlatOverlap,
+    Gaussian,
+    Cqt,
+    Superlet,
+    TrueCqt {
+        bins_per_octave: u16,
+        window: cqt::Window,
+        frame_rate_bits: u32,
+        bass_limit_bits: Option<u32>,
+    },
+}
+
+impl BarMappingBitsKey {
+    fn from_mode(m: &BarMappingMode) -> Self {
+        match m {
+            BarMappingMode::FlatOverlap => Self::FlatOverlap,
+            BarMappingMode::Gaussian => Self::Gaussian,
+            BarMappingMode::Cqt => Self::Cqt,
+            BarMappingMode::Superlet => Self::Superlet,
+            BarMappingMode::TrueCqt(c) => Self::TrueCqt {
+                bins_per_octave: c.bins_per_octave,
+                window: c.window,
+                frame_rate_bits: c.frame_rate.to_bits(),
+                bass_limit_bits: c.bass_limit_s.map(f32::to_bits),
+            },
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AsltBitsKey {
+    q_ratio_bits: u32,
+    max_window_s_bits: u32,
+    n_wavelets: usize,
+    spread_bits: u32,
+    scale: FreqScaleBitsKey,
+}
+
+impl AsltBitsKey {
+    fn from_cfg(c: &aslt::AsltConfig) -> Self {
+        Self {
+            q_ratio_bits: c.q_ratio.to_bits(),
+            max_window_s_bits: c.max_window_s.to_bits(),
+            n_wavelets: c.n_wavelets,
+            spread_bits: c.spread.to_bits(),
+            scale: FreqScaleBitsKey::from_scale(c.scale),
+        }
+    }
+}
+
+/// Exact bitwise key for memoising `SpectrumWindow::current_cache_path()` so
+/// `-0.0` vs `+0.0` in any float parameter never collide and cache hits allocate nothing.
+#[derive(Clone, PartialEq)]
+struct CachePathKey {
+    #[cfg(test)]
+    cache_dir_override: Option<PathBuf>,
+    track: PathBuf,
+    bar_count: usize,
+    fft_size: usize,
+    pad_factor: usize,
+    overlap_bits: u32,
+    window_fn: WindowFn,
+    min_freq_bits: u32,
+    max_freq_bits: u32,
+    bar_mapping: BarMappingBitsKey,
+    interp_mode: InterpolationMode,
+    dsd_rate: u32,
+    aslt_cfg: AsltBitsKey,
+    pre_fps_bits: u32,
+}
+
+impl CachePathKey {
+    fn matches(&self, win: &SpectrumWindow, track: &Path) -> bool {
+        #[cfg(test)]
+        if self.cache_dir_override.as_deref() != win.analyzer.cache_dir_override.as_deref() {
+            return false;
+        }
+        self.track.as_path() == track
+            && self.bar_count == win.bar_count
+            && self.fft_size == win.fft_size
+            && self.pad_factor == win.pad_factor
+            && self.overlap_bits == win.overlap.to_bits()
+            && self.window_fn == win.window_fn
+            && self.min_freq_bits == win.min_freq.to_bits()
+            && self.max_freq_bits == win.max_freq.to_bits()
+            && self.bar_mapping == BarMappingBitsKey::from_mode(&win.bar_mapping)
+            && self.interp_mode == win.interp_mode
+            && self.dsd_rate == win.analyzer.dsd_rate
+            && self.aslt_cfg == AsltBitsKey::from_cfg(&win.analyzer.aslt_cfg)
+            && self.pre_fps_bits == win.analyzer.pre_fps.to_bits()
+    }
+
+    fn from_window(win: &SpectrumWindow, track: &Path) -> Self {
+        Self {
+            #[cfg(test)]
+            cache_dir_override: win.analyzer.cache_dir_override.clone(),
+            track: track.to_path_buf(),
+            bar_count: win.bar_count,
+            fft_size: win.fft_size,
+            pad_factor: win.pad_factor,
+            overlap_bits: win.overlap.to_bits(),
+            window_fn: win.window_fn.clone(),
+            min_freq_bits: win.min_freq.to_bits(),
+            max_freq_bits: win.max_freq.to_bits(),
+            bar_mapping: BarMappingBitsKey::from_mode(&win.bar_mapping),
+            interp_mode: win.interp_mode.clone(),
+            dsd_rate: win.analyzer.dsd_rate,
+            aslt_cfg: AsltBitsKey::from_cfg(&win.analyzer.aslt_cfg),
+            pre_fps_bits: win.analyzer.pre_fps.to_bits(),
+        }
+    }
 }
 
 pub struct SpectrumWindow {
@@ -8798,6 +10250,15 @@ pub struct SpectrumWindow {
     last_lufs_time: Option<Instant>,
     /// Reused buffer for the LUFS window snapshot (avoids a ~75 KB alloc per run).
     lufs_scratch: Vec<f32>,
+    /// Cached K-weighting filter coefficients keyed by `live_rate`; state is
+    /// zero-reset before each window pass for bit-exact parity.
+    lufs_filter: Option<(u32, KWeightFilter)>,
+    /// Sample rate that produced the last `lufs_scratch` snapshot (allows skipping
+    /// K-weighting when `sample_buf` tail is bit-identical to the previous pass).
+    lufs_last_rate: Option<u32>,
+    /// Whether any active view reads `momentary_lufs` or `peaks` (false in Modern
+    /// Listen/Library when the detached spectrum window is closed).
+    lufs_and_peaks_needed: bool,
     pub interp_mode: InterpolationMode,
     pub pad_factor: usize,
     pub overlap: f32,
@@ -8840,6 +10301,17 @@ pub struct SpectrumWindow {
     /// Cached (count, bytes) of all .spectrumcache files; refreshed lazily.
     cache_stats: CacheUsage,
     cache_stats_at: Option<Instant>,
+    /// When the cache folder and its store were last listed, their
+    /// modification times: on a validated (local NTFS) store a folder whose
+    /// entries have not changed is not listed again.
+    cache_scan_stamp: Option<(Option<std::time::SystemTime>, Option<std::time::SystemTime>)>,
+    /// The Superlet lens cost ratio last shown, and what it was worked out from.
+    lens_cost_memo: Option<(LensCostKey, f64)>,
+    /// The stereo prompt's cost note and what it was written from (see
+    /// `stereo_cost_note`), plus the `"· {note}"` form used by the inline label.
+    stereo_note_memo: Option<(StereoNoteKey, String, String)>,
+    /// Bit-exact memo for `current_cache_path()` (keyed on exact float `.to_bits()`).
+    cache_path_memo: std::cell::RefCell<Option<(CachePathKey, PathBuf)>>,
     /// Full paths of every .spectrumcache file known to exist (same refresh cadence).
     cache_file_set: std::collections::HashSet<PathBuf>,
 
@@ -8849,6 +10321,10 @@ pub struct SpectrumWindow {
     pub eq_overlay:       EqOverlayMode,
     eq_dragging_node:     Option<usize>,
     eq_hovered_node:      Option<usize>,
+    /// How many times a track start has loaded the EQ, and the EQ (bands,
+    /// preamp, on) it left: a request answered across a track change is
+    /// checked against this, not against the EQ from before the change.
+    pub(crate) eq_track_load: (u64, (Vec<EqBand>, f32, bool)),
     /// The EQ's gains as the overlay and "Apply" draw them.
     eq_gains:             EqGains,
 
@@ -8866,6 +10342,9 @@ pub struct SpectrumWindow {
     eq_rename_state:      Option<(PresetRef, String)>,
     /// Which preset is awaiting delete confirmation.
     eq_confirm_delete:    Option<PresetRef>,
+    /// A preset just deleted: its name, and the library, active preset and
+    /// "modified" flag from before, for the app's Undo (it takes this).
+    pub preset_deleted:   Option<(String, EqPresetLibrary, Option<PresetRef>, bool)>,
     /// Whether the "Save As New" row is expanded.
     eq_save_new_open:     bool,
     /// Why the last AutoEq import failed.
@@ -8921,6 +10400,9 @@ pub struct SpectrumWindow {
     pub video: Option<crate::video::Shown>,
     /// How bright the video shows, 0–1.
     pub video_brightness: f32,
+    /// Analysis progress as a ring filling up instead of a spinner (1.6.4,
+    /// Settings → Visuals → Loading shimmer). Set by the app each frame.
+    pub progress_ring: bool,
 
     // ── Peak hold ──────────────────────────────────────────────────────────
     pub peak_config:     PeakHoldConfig,
@@ -8932,6 +10414,10 @@ pub struct SpectrumWindow {
     peak_velocities:     Vec<f32>,
     /// Current alpha per bar (for FadeOut mode, 0–1).
     peak_alphas:         Vec<f32>,
+    /// How the plot is dressed (from Settings → Visuals), and the soft caps'
+    /// heights, which linger above the markers and fall slowly.
+    pub plot_look:       PlotLook,
+    soft_caps:           Vec<f32>,
 }
 
 /// Start a new row of a wrapped layout unless `label` and a slider after it
@@ -8941,13 +10427,26 @@ pub struct SpectrumWindow {
 /// row after, which then wraps at the widened width.
 fn slider_room(ui: &mut egui::Ui, label: &str) {
     let text = ui.fonts(|f| {
-        f.layout_no_wrap(label.to_owned(), egui::TextStyle::Body.resolve(ui.style()), egui::Color32::WHITE)
+        f.layout_no_wrap_str(label, egui::TextStyle::Body.resolve(ui.style()), egui::Color32::WHITE)
             .size().x
     });
     let need = text + 2.0 * ui.spacing().item_spacing.x + ui.spacing().slider_width + 72.0;
     // What is left of this row; `available_width` would be the whole row.
     if ui.available_size_before_wrap().x < need {
         ui.end_row();
+    }
+}
+
+/// The preset combo's name for the active preset: a song preset is looked
+/// up under the current track (`key`), not whichever track the library
+/// happens to list first.
+fn preset_label(lib: &EqPresetLibrary, active: &Option<PresetRef>, modified: bool, key: Option<&str>) -> String {
+    match active {
+        None => if modified { "(custom) *".into() } else { "(none)".into() },
+        Some(r) => {
+            let name = lib.find(r, key).map(|p| p.name.clone()).unwrap_or_else(|| "?".into());
+            if modified { format!("{} *", name) } else { name }
+        }
     }
 }
 
@@ -8959,7 +10458,7 @@ impl SpectrumWindow {
     /// a single 1024-pixel row changed, at the frame rate.
     fn update_waterfall_texture(&mut self, ctx: &egui::Context, pal: &Palette) {
         let h = self.analyzer.waterfall_rows.max(1);
-        let n = self.analyzer.waterfall.first().map(|r| r.len()).unwrap_or(0);
+        let n = self.analyzer.waterfall.front().map(|r| r.len()).unwrap_or(0);
         if n == 0 {
             // Returning here left the previous texture in place and `draw_waterfall`
             // went on painting it — a rolling history of a track that had ended,
@@ -8997,7 +10496,7 @@ impl SpectrumWindow {
         // Written *backwards* through the texture. The display puts the newest
         // row at the top and scrolls downward, so chronological order has to run
         // up the texture; writing forwards would silently invert the waterfall.
-        for row in &self.analyzer.waterfall[first..] {
+        for row in self.analyzer.waterfall.range(first..) {
             th.set_partial([0, self.waterfall_head], waterfall_row_image(row, n, pal),
                            egui::TextureOptions::NEAREST);
             self.waterfall_head = (self.waterfall_head + h - 1) % h;
@@ -9056,7 +10555,10 @@ impl SpectrumWindow {
 
     fn with_presets(preset_library: EqPresetLibrary, stored: Option<SpectrumSettings>) -> Self {
         let buf = new_sample_buf();
-        let analyzer = SpectrumAnalyzer::new(Arc::clone(&buf));
+        let (init_pad, init_rt_pad) = stored
+            .as_ref()
+            .map_or((16, DEFAULT_REALTIME_PAD), |s| (s.pad_factor, s.rt_pad_factor));
+        let analyzer = SpectrumAnalyzer::new_with_pads(Arc::clone(&buf), init_pad, init_rt_pad);
         let mut w = Self {
             open: false,
             whole_track: wholetrack_ui::WholeTrackView::new(),
@@ -9129,6 +10631,9 @@ impl SpectrumWindow {
             phasescope_frames: Vec::new(),
             last_lufs_time: None,
             lufs_scratch: Vec::new(),
+            lufs_filter: None,
+            lufs_last_rate: None,
+            lufs_and_peaks_needed: true,
             interp_mode: InterpolationMode::None,
             pad_factor: 16,
             overlap: 0.875,
@@ -9151,12 +10656,17 @@ impl SpectrumWindow {
             alt_scans: 0,
             cache_stats: CacheUsage::default(),
             cache_stats_at: None,
+            cache_scan_stamp: None,
+            lens_cost_memo: None,
+            stereo_note_memo: None,
+            cache_path_memo: std::cell::RefCell::new(None),
             cache_file_set: std::collections::HashSet::new(),
             eq_state: Arc::new(Mutex::new(EqState::new())),
             show_eq: false,
             eq_overlay: EqOverlayMode::Both,
             eq_dragging_node: None,
             eq_hovered_node: None,
+            eq_track_load: Default::default(),
             eq_gains: EqGains::default(),
             preset_library,
             active_preset: None,
@@ -9165,6 +10675,7 @@ impl SpectrumWindow {
             eq_save_name_buf: String::new(),
             eq_rename_state: None,
             eq_confirm_delete: None,
+            preset_deleted: None,
             eq_save_new_open: false,
             eq_import_msg: None,
             want_headphone_eq: false,
@@ -9184,11 +10695,14 @@ impl SpectrumWindow {
             current_art: None,
             video: None,
             video_brightness: 0.6,
+            progress_ring: false,
             peak_config: PeakHoldConfig::default(),
             peak_vals: Vec::new(),
             peak_hold_timers: Vec::new(),
             peak_velocities: Vec::new(),
             peak_alphas: Vec::new(),
+            plot_look: PlotLook::default(),
+            soft_caps: Vec::new(),
         };
         // Restore persisted view settings, then record the snapshot so we only
         // rewrite the file when something actually changes.
@@ -9302,7 +10816,7 @@ impl SpectrumWindow {
                 gpu_calib::set_workers(n);
             }
             if ui.small_button("Default")
-                .on_hover_text(format!("{} of {cores}", gpu_calib::default_workers()))
+                .on_hover_ui(|ui| { ui.label(format!("{} of {cores}", gpu_calib::default_workers())); })
                 .clicked()
             {
                 self.worker_threads = 0;
@@ -9546,7 +11060,7 @@ impl SpectrumWindow {
 
     /// Save view settings when they change, throttled so a slider drag doesn't
     /// hammer the disk. Call once per frame at the end of `show`.
-    fn persist_settings_if_changed(&mut self) {
+    pub(crate) fn persist_settings_if_changed(&mut self) {
         let cur = self.snapshot();
         if cur == self.saved_settings { return; }
         let ready = self.settings_save_at
@@ -9696,7 +11210,7 @@ impl SpectrumWindow {
         // What it would cost, from this track's own length and the settings in
         // force — not a constant, and not a promise.
         ui.label(
-            egui::RichText::new(format!("· {}", self.stereo_cost_note()))
+            egui::RichText::new(self.stereo_cost_note_memo_prefixed())
                 .size(11.0)
                 .color(txt_faint(ui.visuals().dark_mode)),
         );
@@ -9759,8 +11273,73 @@ impl SpectrumWindow {
     /// track came out at 2.26x a Mix-only analysis of the same track, and that
     /// is one track on one machine with one preset: it is not a guarantee and is
     /// not quoted as one.
+    /// `stereo_cost_note`, written again only when what it says could change.
+    ///
+    /// It was written every frame while the prompt showed: a file-existence
+    /// check (a file open and close on Windows) and the superlet cost model
+    /// over every bar and wavelet, about a third of the UI thread's time in
+    /// the Analyze view. Its inputs are all in the key; whether the cache
+    /// exists is checked again when the track or settings change, when an
+    /// analysis starts or ends, and at every cache-readout refresh (2 s).
+    fn ensure_stereo_cost_note_memo(&mut self) -> (&str, &str) {
+        let readout_at = self.cache_stats_at;
+        let busy = self.analyzer.analysis_busy();
+        let frames = self.analyzer.pre_frames.len();
+        let frame_rate = self.analyzer.pre_frame_rate.to_bits();
+        let sample_rate = self.analyzer.sample_rate;
+        let bars = self.bar_count;
+        let lo = self.min_freq.to_bits();
+        let hi = self.max_freq.to_bits();
+        let hop = self.analyzer.pre_hop();
+        let hit = readout_at.is_some()
+            && self.stereo_note_memo.as_ref().is_some_and(|(k, _, _)| {
+                k.readout_at == readout_at
+                    && k.busy == busy
+                    && k.frames == frames
+                    && k.frame_rate == frame_rate
+                    && k.sample_rate == sample_rate
+                    && k.bars == bars
+                    && k.lo == lo
+                    && k.hi == hi
+                    && k.hop == hop
+                    && k.mapping == self.bar_mapping
+                    && k.cfg == self.analyzer.aslt_cfg
+                    && self.with_current_cache_path(|p| k.unit.as_deref() == p)
+            });
+        if !hit {
+            let key = StereoNoteKey {
+                unit: self.current_cache_path(),
+                readout_at,
+                busy,
+                frames,
+                frame_rate,
+                mapping: self.bar_mapping.clone(),
+                sample_rate,
+                bars,
+                lo,
+                hi,
+                hop,
+                cfg: self.analyzer.aslt_cfg.clone(),
+            };
+            let note = self.stereo_cost_note();
+            let prefixed = format!("· {note}");
+            self.stereo_note_memo = Some((key, note, prefixed));
+        }
+        let (_, note, prefixed) = self.stereo_note_memo.as_ref().unwrap();
+        (note.as_str(), prefixed.as_str())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn stereo_cost_note_memo(&mut self) -> String {
+        self.ensure_stereo_cost_note_memo().0.to_owned()
+    }
+
+    fn stereo_cost_note_memo_prefixed(&mut self) -> &str {
+        self.ensure_stereo_cost_note_memo().1
+    }
+
     fn stereo_cost_note(&self) -> String {
-        let incremental = self.current_cache_path().is_some_and(|p| p.exists());
+        let incremental = self.with_current_cache_path(|p| p.is_some_and(Path::exists));
         // The track's own length, from the cache that is already describing it.
         let secs = (self.analyzer.pre_frame_rate > 0.0)
             .then(|| self.analyzer.pre_frames.len() as f64 / self.analyzer.pre_frame_rate)
@@ -9810,20 +11389,42 @@ impl SpectrumWindow {
         }
     }
 
+    /// Borrow the memoised mono cache path without allocating on hit.
+    fn with_current_cache_path<R>(&self, f: impl FnOnce(Option<&Path>) -> R) -> R {
+        let Some(track) = self.current_path.as_deref() else {
+            return f(None);
+        };
+        let mut memo = self.cache_path_memo.borrow_mut();
+        let hit = matches!(&*memo, Some((k, _)) if k.matches(self, track));
+        if !hit {
+            let computed = cache_path_for(
+                &self.analyzer.cache_dir(),
+                track,
+                self.bar_count,
+                self.fft_size,
+                self.pad_factor,
+                self.overlap,
+                &self.window_fn,
+                self.min_freq,
+                self.max_freq,
+                &self.bar_mapping,
+                &self.interp_mode,
+                self.analyzer.dsd_rate,
+                &self.analyzer.aslt_cfg,
+                self.analyzer.pre_fps,
+            );
+            *memo = Some((CachePathKey::from_window(self, track), computed));
+        }
+        f(memo.as_ref().map(|(_, p)| p.as_path()))
+    }
+
     /// The mono cache the current track and settings map to, if there is one.
     ///
     /// Extracted because three places now need it — loading, protecting it from
     /// a sweep, and asking whether channels exist on disk — and a fourth copy
     /// of this argument list is a fourth chance to get one of them wrong.
     fn current_cache_path(&self) -> Option<PathBuf> {
-        let path = self.current_path.as_ref()?;
-        Some(cache_path_for(
-            &self.analyzer.cache_dir(),
-            path, self.bar_count, self.fft_size, self.pad_factor, self.overlap,
-            &self.window_fn, self.min_freq, self.max_freq, &self.bar_mapping,
-            &self.interp_mode, self.analyzer.dsd_rate, &self.analyzer.aslt_cfg,
-            self.analyzer.pre_fps,
-        ))
+        self.with_current_cache_path(|p| p.map(Path::to_path_buf))
     }
 
     /// What the FFT-size row describes: the rate of the feed it shapes, the
@@ -10359,6 +11960,14 @@ impl SpectrumWindow {
     /// Look for other analyses of this track. One directory listing, run when
     /// the track or the settings change; never per frame, never a decode.
     fn refresh_alternates(&mut self) {
+        let mut snap = None;
+        self.refresh_alternates_with_snapshot(&mut snap);
+    }
+
+    fn refresh_alternates_with_snapshot(
+        &mut self,
+        cached_snap: &mut Option<Result<store::SourceSnapshot, String>>,
+    ) {
         self.alt_scan_due = None;
         #[cfg(test)]
         {
@@ -10373,21 +11982,43 @@ impl SpectrumWindow {
         let record = self.settings_with(&track, &mine).record(self.analyzer.sample_rate);
         let mut found = Vec::new();
         if let Some(st) = self.analyzer.store() {
-            match store::SourceSnapshot::of_path(&track) {
-                Ok(source) => found.extend(alt_cache::discover_store(
-                    &st, &dir, &track, &source, &record, identity::stem_of_unit(&exact).as_deref(),
-                    mine.scale, &|c| self.key_with(&track, c).1,
-                )),
-                Err(e) => crate::mlog!("[cache] alternates: cannot snapshot {}: {e}", track.display()),
+            let exact_stem = identity::stem_of_unit(&exact);
+            let heads: Vec<_> = st
+                .heads_for(&track)
+                .into_iter()
+                .filter(|f| Some(f.stem.as_str()) != exact_stem.as_deref())
+                .collect();
+            if !heads.is_empty() {
+                let snap_res = cached_snap.get_or_insert_with(|| {
+                    let _p = store::prof::span("source.snapshot");
+                    store::SourceSnapshot::of_path(&track).map_err(|e| e.to_string())
+                });
+                match snap_res {
+                    Ok(source) => found.extend(alt_cache::discover_store_from_heads(
+                        &heads, &dir, source, &record, mine.scale, &|c| self.key_with(&track, c).1,
+                    )),
+                    Err(e) => crate::mlog!("[cache] alternates: cannot snapshot {}: {e}", track.display()),
+                }
             }
         }
-        found.extend(alt_cache::discover_verified(
+        let mut old = alt_cache::discover_verified(
             &dir, &track, &record, mine.scale, &|c| self.legacy_record_key_with(&track, c),
-        ));
-        found.extend(alt_cache::discover_legacy(
+        );
+        old.extend(alt_cache::discover_legacy(
             &dir, &self.legacy_key_with(&track, &mine).1, mine.scale,
             &|c| self.legacy_key_with(&track, c).1,
         ));
+        // Pre-store caches name no decode: for a file whose decode the 1.6.4
+        // presentation trims changed, they hold the untrimmed PCM's analysis
+        // and are not offered at all.
+        if !old.is_empty() {
+            let snap_res = cached_snap.get_or_insert_with(|| {
+                store::SourceSnapshot::of_path(&track).map_err(|e| e.to_string())
+            });
+            if !matches!(snap_res, Ok(s) if s.decode.is_some()) {
+                found.extend(old);
+            }
+        }
         if found.is_empty() { return; }
         let base = self.modelled_work(&mine);
         let candidates = found
@@ -10418,7 +12049,7 @@ impl SpectrumWindow {
             "What was on screen stays."
         } else if let Some(p) = self.current_path.clone() {
             self.analyzer.start_preprocess(p);
-            "Analysing at your settings instead."
+            "Analyzing at your settings instead."
         } else {
             ""
         };
@@ -10445,7 +12076,7 @@ impl SpectrumWindow {
     /// Whether legacy analyses are offered now: only while the exact analysis
     /// at the user's settings is not what is on screen.
     fn legacy_offered(&self) -> bool {
-        self.analyzer.pre_cache_path().map(Path::to_path_buf) != self.current_cache_path()
+        self.with_current_cache_path(|p| self.analyzer.pre_cache_path() != p)
     }
 
     /// Revalidate a candidate in full, then retire whatever is running for this
@@ -10522,7 +12153,7 @@ impl SpectrumWindow {
     /// that has passed its last cancellation check still renames its cache
     /// into place — a clear made before that is undone, and a Re-analyze made
     /// before it reuses that file instead of analysing.
-    fn cache_controls_free(&self) -> bool {
+    pub(crate) fn cache_controls_free(&self) -> bool {
         #[cfg(test)]
         if self.analyzer.lifecycle_probe.is("controls_use_busy") {
             return !self.analyzer.analysis_busy();
@@ -10546,6 +12177,7 @@ impl SpectrumWindow {
         let Some(unit) = self.current_cache_path() else { return false };
         let Some(stem) = identity::stem_of_unit(&unit) else { return false };
         self.cache_stats_at = None;
+        self.cache_scan_stamp = None;
         let Some(st) = self.analyzer.store() else {
             self.status_msg = "The cache folder is unavailable; nothing was deleted.".into();
             return false;
@@ -10581,6 +12213,7 @@ impl SpectrumWindow {
         }
         let (Some(path), Some(_)) = (self.current_path.clone(), self.current_cache_path()) else { return false };
         self.cache_stats_at = None;
+        self.cache_scan_stamp = None;
         // The user's own analysis replaces whatever was chosen for the track.
         self.alt_in_use = None;
         self.alt_message = None;
@@ -10605,11 +12238,12 @@ impl SpectrumWindow {
     /// Returns whether all of them are gone. The analysis on screen is
     /// released first if it is a store analysis. Legacy files from older
     /// versions are kept (L1) and counted in the message.
-    fn clear_all_caches(&mut self) -> bool {
+    pub(crate) fn clear_all_caches(&mut self) -> bool {
         if !self.cache_controls_free() {
             return false;
         }
         self.cache_stats_at = None;
+        self.cache_scan_stamp = None;
         let dir = self.analyzer.cache_dir();
         let Some(st) = self.analyzer.store() else {
             self.status_msg = "The cache folder is unavailable; nothing was deleted.".into();
@@ -10658,9 +12292,10 @@ impl SpectrumWindow {
     /// first, then whole analyses, oldest first. What is pinned (on screen,
     /// being read) is kept and reported (D8); nothing is deleted where
     /// deletion is disabled (D6); legacy files are not counted or touched.
-    fn trim_now(&mut self) -> String {
+    pub(crate) fn trim_now(&mut self) -> String {
         let budget = (self.analyzer.cache_budget_gb as f64 * 1e9) as u64;
         self.cache_stats_at = None;
+        self.cache_scan_stamp = None;
         let Some(st) = self.analyzer.store() else {
             return "The cache folder is unavailable; nothing was deleted.".into();
         };
@@ -10747,10 +12382,12 @@ impl SpectrumWindow {
         // Settings or the track moved without passing through a refresh:
         // look again, once, rather than describe a key that is no longer on
         // screen.
-        let exact = self.current_cache_path();
-        if self.alt_notice.as_ref().is_some_and(|n| {
-            Some(&n.track) != self.current_path.as_ref() || Some(&n.exact) != exact.as_ref()
-        }) {
+        let stale_notice = self.with_current_cache_path(|exact| {
+            self.alt_notice.as_ref().is_some_and(|n| {
+                Some(&n.track) != self.current_path.as_ref() || Some(n.exact.as_path()) != exact
+            })
+        });
+        if stale_notice {
             self.alt_notice = None;
             if self.alt_scan_due.is_none() {
                 self.alt_scan_due = Some(self.alt_now() + ALT_SCAN_DEBOUNCE);
@@ -10911,13 +12548,84 @@ impl SpectrumWindow {
     pub fn apply_correction(&mut self, name: String, preamp: f32, bands: Vec<EqBand>) {
         {
             let mut eq = self.eq_state.lock().unwrap();
-            eq.bands = bands;
+            eq.bands = bands.clone();
             eq.preamp_db = preamp;
             eq.enabled = true;
             eq.bump();
         }
-        self.save_as_new_preset(name, PresetScope::Global);
+        // The same headphones again: their preset is updated, not repeated.
+        let r = match self.preset_library.global.iter_mut().find(|p| p.name == name) {
+            Some(p) => {
+                (p.bands, p.preamp_db) = (bands, preamp);
+                let r = PresetRef { scope: PresetScope::Global, id: p.id };
+                self.active_preset = Some(r.clone());
+                self.preset_modified = false;
+                r
+            }
+            None => self.save_as_new_preset(name, PresetScope::Global),
+        };
+        self.preset_library.note_used(r.id);
+        self.preset_library.save();
         self.eq_import_msg = None;
+    }
+
+    /// The header's EQ menu: recently used global presets, newest first.
+    pub fn recent_presets(&self) -> Vec<(u64, String)> {
+        let lib = &self.preset_library;
+        lib.recent.iter()
+            .filter_map(|id| lib.global.iter().find(|p| p.id == *id).map(|p| (p.id, p.name.clone())))
+            .collect()
+    }
+
+    /// Put a global preset in and switch the EQ on (the header's EQ menu).
+    pub fn use_global_preset(&mut self, id: u64) {
+        self.apply_preset_ref(PresetRef { scope: PresetScope::Global, id });
+        {
+            let mut eq = self.eq_state.lock().unwrap();
+            eq.enabled = true;
+            eq.bump();
+        }
+        self.preset_library.note_used(id);
+        self.preset_library.save();
+    }
+
+    /// Fast check of whether the EQ is enabled without looking up preset names.
+    pub fn eq_enabled(&self) -> bool {
+        self.eq_state.lock().map(|e| e.enabled).unwrap_or(false)
+    }
+
+    /// Name of the active EQ preset, avoiding `track_key()` allocation unless a
+    /// per-track (`Local`) preset is active.
+    pub fn eq_preset_name(&self) -> Option<&str> {
+        let r = self.active_preset.as_ref()?;
+        let key = match r.scope {
+            PresetScope::Global => None,
+            PresetScope::Local => self.track_key(),
+        };
+        self.preset_library.find(r, key.as_deref()).map(|p| p.name.as_str())
+    }
+
+    /// Whether the EQ is switched on, and the name of the preset in it.
+    pub fn eq_summary(&self) -> (bool, Option<String>) {
+        (self.eq_enabled(), self.eq_preset_name().map(str::to_owned))
+    }
+
+    /// Control whether live momentary LUFS and peak hold need to advance
+    /// (true in Classic layout and Modern Analyze; false in Modern Listen/Library
+    /// where neither readout is displayed). Resets the LUFS timer on enable so
+    /// the first Analyze frame computes the exact meter value immediately.
+    pub fn set_lufs_and_peaks_needed(&mut self, needed: bool) {
+        if needed && !self.lufs_and_peaks_needed {
+            self.last_lufs_time = None;
+        }
+        self.lufs_and_peaks_needed = needed;
+    }
+
+    pub fn set_eq_enabled(&mut self, on: bool) {
+        if let Ok(mut eq) = self.eq_state.lock() {
+            eq.enabled = on;
+            eq.bump();
+        }
     }
 
     fn save_as_new_preset(&mut self, name: String, scope: PresetScope) -> PresetRef {
@@ -10940,7 +12648,7 @@ impl SpectrumWindow {
     }
 
     /// Call when loading a new track — tries to auto-load the right preset.
-    fn auto_load_preset_for(&mut self, path: &Path) {
+    pub(crate) fn auto_load_preset_for(&mut self, path: &Path) {
         let key = path.to_string_lossy().into_owned();
         let pref = self.preset_library.last_used.get(&key).cloned()
             .or_else(|| self.preset_library.default_id.map(|id| PresetRef { scope: PresetScope::Global, id }));
@@ -10951,16 +12659,33 @@ impl SpectrumWindow {
                 if exists { self.apply_preset_ref(r); }
                 else {
                     // Preset was deleted — fall through to empty
-                    let mut eq = self.eq_state.lock().unwrap();
-                    eq.bands.clear(); eq.bump();
+                    self.flatten_eq();
                     self.active_preset = None; self.preset_modified = false;
                 }
             }
             None => {
-                let mut eq = self.eq_state.lock().unwrap();
-                eq.bands.clear(); eq.bump();
+                self.flatten_eq();
                 self.active_preset = None; self.preset_modified = false;
             }
+        }
+        let now = { let eq = self.eq_state.lock().unwrap(); (eq.bands.clone(), eq.preamp_db, eq.enabled) };
+        self.eq_track_load = (self.eq_track_load.0 + 1, now);
+    }
+
+    /// No bands and no preamp: a flat EQ. The preamp goes too, or an
+    /// imported correction's -6 dB would outlive its bands.
+    fn flatten_eq(&self) {
+        let mut eq = self.eq_state.lock().unwrap();
+        eq.bands.clear();
+        eq.preamp_db = 0.0;
+        eq.bump();
+    }
+
+    /// The panel's "Discard": back to the active preset, or flat.
+    fn discard_eq_edits(&mut self) {
+        match self.active_preset.clone() {
+            Some(r) => self.apply_preset_ref(r),
+            None => { self.flatten_eq(); self.preset_modified = false; }
         }
     }
 
@@ -10980,6 +12705,77 @@ impl SpectrumWindow {
     pub fn on_play(&mut self, path: &Path, sample_rate: u32) {
         let live = (!crate::dsd::is_dsd_path(path)).then_some(sample_rate);
         self.on_play_live(path, sample_rate, live);
+    }
+
+    /// Reuse an available loudness result for a repeat or a restart of
+    /// this track. Another queued track must wait for its own measurement.
+    pub(crate) fn track_analysis_for(&self, path: &Path) -> Option<&TrackAnalysis> {
+        self.track_analysis.as_ref().filter(|_| self.current_path.as_deref() == Some(path))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_current_path_for_test(&mut self) {
+        self.current_path = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_alternates_for_test(&mut self) {
+        self.refresh_alternates();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fps_for_test(&mut self, fps: f32) {
+        self.current_fps = fps;
+        self.last_fft_time = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_breakdown_for_test(&self) -> SpectrumMemBreakdown {
+        let mix_plane_bytes = self.analyzer.pre_frames.capacity_bytes();
+        let lr_plane_bytes = self.analyzer.pre_channels.resident().map_or(0, |st| {
+            st.left().capacity_bytes() + st.right().capacity_bytes()
+        });
+        let wt_cpu_bytes = self.whole_track.usage.cpu_bytes;
+        let wt_gpu_bytes = self.whole_track.usage.gpu_bytes;
+        let spectrogram_buf_bytes = self.spectrogram.pixels.capacity() * std::mem::size_of::<Color32>();
+        let spectrogram_tex_bytes = self.spectrogram_texture.as_ref().map_or(0, |t| {
+            let [w, h] = t.size();
+            w * h * 4
+        });
+        let waterfall_buf_bytes: usize = self.analyzer.waterfall.iter().map(|v| v.capacity() * 4).sum();
+        let waterfall_tex_bytes = self.waterfall_texture.as_ref().map_or(0, |t| {
+            let [w, h] = t.size();
+            w * h * 4
+        });
+        let fft_scratch_bytes =
+            (self.analyzer.rt_work.capacity()
+                + self.analyzer.rt_scratch.capacity()
+                + self.analyzer.ch_scratch.capacity())
+                * std::mem::size_of::<Complex<f32>>()
+                + (self.analyzer.rt_samples.capacity()
+                    + self.analyzer.window_coeffs.capacity()
+                    + self.analyzer.last_fft_norms.capacity()
+                    + self.ch_left_pcm.capacity()
+                    + self.ch_right_pcm.capacity())
+                    * std::mem::size_of::<f32>();
+        let waveform_bytes = self.waveform.as_ref().map_or(0, |w| w.capacity() * 4);
+        SpectrumMemBreakdown {
+            mix_plane_bytes,
+            lr_plane_bytes,
+            wt_cpu_bytes,
+            wt_gpu_bytes,
+            spectrogram_buf_bytes,
+            spectrogram_tex_bytes,
+            waterfall_buf_bytes,
+            waterfall_tex_bytes,
+            fft_scratch_bytes,
+            waveform_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_analysis_for_test(&mut self) {
+        self.analyzer.retire_job();
     }
 
     /// Call when a new track starts. `sample_rate` is the rate the engine
@@ -11045,6 +12841,9 @@ impl SpectrumWindow {
         self.analyzer.min_freq = self.min_freq;
         self.analyzer.max_freq = self.max_freq;
         let resuming = self.analyzer.owns_live_job_for(path, sample_rate);
+        // Share at most one 1 MiB SHA-256 SourceSnapshot across retention,
+        // cache lookup, and alternate discovery for this track start.
+        let mut cached_snap = None;
         // The same track again with its finished analysis still installed and
         // still exactly what an exact lookup would install: playback restarts,
         // the analysis does not. Keeping it keeps the planes, the store pin and
@@ -11052,7 +12851,7 @@ impl SpectrumWindow {
         // zoom, its rasters, the waveform) is rebuilt for a transport event.
         // A chosen alternate takes its own path below (it is re-adopted).
         let mut retained = !resuming && !changed && chosen.is_none()
-            && self.analyzer.installed_matches(path, sample_rate);
+            && self.analyzer.installed_matches_with_snapshot(path, sample_rate, &mut cached_snap);
         if resuming || retained {
             self.analyzer.reset_keeping_analysis();
         } else {
@@ -11067,7 +12866,7 @@ impl SpectrumWindow {
         // Checked again with every setting now applied: anything `sync_params`
         // changed that the installed analysis does not match ends the
         // retention, and the ordinary request below replaces it.
-        if retained && !self.analyzer.installed_matches(path, sample_rate) {
+        if retained && !self.analyzer.installed_matches_with_snapshot(path, sample_rate, &mut cached_snap) {
             retained = false;
             self.analyzer.clear_pre_frames();
         }
@@ -11108,10 +12907,13 @@ impl SpectrumWindow {
             let track = path.to_path_buf();
             let kept = chosen.is_some_and(|c| self.adopt(&track, c).is_ok());
             if !kept {
-                self.analyzer.start_preprocess(track);
+                self.analyzer.start_preprocess_with_snapshot(track, &mut cached_snap);
             }
+        } else if !resuming && !retained {
+            // Meanwhile it is shown as it arrives, when it can be.
+            self.analyzer.start_preview(path);
         }
-        self.refresh_alternates();
+        self.refresh_alternates_with_snapshot(&mut cached_snap);
         self.waveform_rx = None;
     }
 
@@ -11189,7 +12991,7 @@ impl SpectrumWindow {
         // An analysis that finishes for the settings now selected answers the
         // "no cache for current settings" banner; nothing else does.
         if self.needs_reanalysis && self.analyzer.pre_cache_path().is_some()
-            && self.analyzer.pre_cache_path() == self.current_cache_path().as_deref()
+            && self.with_current_cache_path(|p| self.analyzer.pre_cache_path() == p)
         {
             self.needs_reanalysis = false;
         }
@@ -11411,25 +13213,49 @@ impl SpectrumWindow {
         }
 
         // Momentary LUFS (400 ms window from live sample buffer).
-        // Throttled by wall clock to ~15 Hz — plenty for a meter display, and
-        // independent of the repaint rate (was every other tick, which at high
-        // max-fps settings ran the K-weight filter over 19k samples 100+ times
-        // a second). LUFS is also used by the main-window readout so we keep
-        // it running even when the spectrum panel is not in phasescope mode.
-        let lufs_due = self.last_lufs_time.map(|t| t.elapsed().as_millis() >= 66).unwrap_or(true);
+        // Throttled by wall clock to ~15 Hz. Skipped in Modern Listen/Library
+        // where no UI element displays `momentary_lufs` (re-armed immediately
+        // when switching back to Analyze), and skipped when `sample_buf`'s tail
+        // is bit-identical to the previous pass. When computed, reuses cached
+        // K-weighting coefficients with zeroed filter state for bit-exact parity.
+        let lufs_due = self.lufs_and_peaks_needed
+            && self.last_lufs_time.map(|t| t.elapsed().as_millis() >= 66).unwrap_or(true);
         if lufs_due {
             self.last_lufs_time = Some(Instant::now());
-            let window = (self.analyzer.live_rate as f64 * 0.4) as usize;
-            self.lufs_scratch.clear();
+            let live_rate = self.analyzer.live_rate;
+            let window = (live_rate as f64 * 0.4) as usize;
+            let mut changed = false;
             {
                 let guard = self.sample_buf.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.len() >= window {
+                if guard.len() >= window && window > 0 {
                     let start = guard.len() - window;
-                    self.lufs_scratch.extend_from_slice(&guard[start..]);
+                    let slice = &guard[start..];
+                    let same = self.lufs_last_rate == Some(live_rate)
+                        && self.lufs_scratch.len() == slice.len()
+                        && bytemuck::cast_slice::<f32, u32>(&self.lufs_scratch)
+                            == bytemuck::cast_slice::<f32, u32>(slice);
+                    if !same {
+                        self.lufs_scratch.clear();
+                        self.lufs_scratch.extend_from_slice(slice);
+                        self.lufs_last_rate = Some(live_rate);
+                        changed = true;
+                    }
+                } else {
+                    self.lufs_scratch.clear();
+                    self.lufs_last_rate = None;
                 }
             } // lock released here
-            if !self.lufs_scratch.is_empty() {
-                let mut kw = KWeightFilter::new(self.analyzer.live_rate);
+            if changed && !self.lufs_scratch.is_empty() {
+                let kw = match &mut self.lufs_filter {
+                    Some((sr, f)) if *sr == live_rate => {
+                        f.reset_state();
+                        f
+                    }
+                    slot => {
+                        let (_, f) = slot.insert((live_rate, KWeightFilter::new(live_rate)));
+                        f
+                    }
+                };
                 let mean_sq: f64 = self.lufs_scratch.iter()
                     .map(|&s| { let y = kw.process(s) as f64; y * y })
                     .sum::<f64>() / self.lufs_scratch.len() as f64;
@@ -11463,9 +13289,12 @@ impl SpectrumWindow {
             }
         }
 
-        // Advance peak hold state; cap dt to avoid huge jumps after hiccups
-        let peak_dt = elapsed_since_last.min(0.1) as f32;
-        self.update_peaks(peak_dt);
+        // Advance peak hold state only when a spectrum plot can display it;
+        // cap dt to avoid huge jumps after hiccups.
+        if self.lufs_and_peaks_needed {
+            let peak_dt = elapsed_since_last.min(0.1) as f32;
+            self.update_peaks(peak_dt);
+        }
     }
 
     /// Call after the user seeks to a new position. Flushes stale audio state
@@ -11504,10 +13333,11 @@ impl SpectrumWindow {
             // An overlay of filled areas or bars hides whichever channel is
             // drawn second. Two lines is the only form that shows both, so an
             // overlay is always lines whatever the style selector says.
-            (_, Some(c)) => draw_line(painter, mags, rect, c),
+            // No fill there either: two washes would muddy each other.
+            (_, Some(c)) => draw_line_look(painter, mags, rect, c, self.plot_look, false),
             (VizStyle::Bars, None) => draw_bars(painter, mags, rect, self.bar_gap, pal),
-            (VizStyle::FilledArea, None) => draw_filled(painter, mags, rect, pal),
-            (_, None) => draw_line(painter, mags, rect, pal.line()),
+            (VizStyle::FilledArea, None) => draw_filled(painter, mags, rect, pal, self.plot_look),
+            (_, None) => draw_line_look(painter, mags, rect, pal.line(), self.plot_look, true),
         }
     }
 
@@ -11708,6 +13538,7 @@ impl SpectrumWindow {
         self.correlation = 1.0;
         self.momentary_lufs = f32::NEG_INFINITY;
         self.lufs_scratch.clear();
+        self.lufs_last_rate = None;
 
         self.reset_peaks();
         // Whatever revision is installed now is the one this state describes.
@@ -11774,7 +13605,7 @@ impl SpectrumWindow {
         // texture: its height is wrong now, and the upload path diffs against a
         // watermark that assumes the image it already sent is still valid.
         while self.analyzer.waterfall.len() > rows.max(1) {
-            self.analyzer.waterfall.remove(0);
+            self.analyzer.waterfall.pop_front();
         }
         self.discard_waterfall_texture();
     }
@@ -11810,6 +13641,7 @@ impl SpectrumWindow {
             || self.alt_scan_due.is_some()
             || self.recalibrating.is_some()
             || self.analyzer.sidecar_outstanding.is_some()
+            || self.analyzer.cache_load_rx.is_some()
             || (self.whole_track_shown() && self.whole_track.has_pending_work())
             || (self.settings_save_at.is_some() && self.snapshot() != self.saved_settings)
     }
@@ -12008,6 +13840,7 @@ impl SpectrumWindow {
         self.peak_hold_timers = vec![0.0; n];
         self.peak_velocities  = vec![0.0; n];
         self.peak_alphas      = vec![1.0; n];
+        self.soft_caps        = vec![0.0; n];
     }
 
     /// Advance peak hold state by `dt` seconds using the current smoothed magnitudes.
@@ -12029,6 +13862,8 @@ impl SpectrumWindow {
         }
 
         let hold_secs = self.peak_config.hold_ms / 1000.0;
+        // Same value for every bar this frame (FadeOut's per-frame factor).
+        let fade = (-(self.peak_config.fall_speed * 4.6) * dt).exp();
 
         for i in 0..n {
             let v = mags[i];
@@ -12058,8 +13893,7 @@ impl SpectrumWindow {
                             // drops quickly at first then eases off naturally.
                             // Scaled by ln(100)≈4.6 so fall_speed produces the same
                             // rough fade duration as Linear mode.
-                            let rate = self.peak_config.fall_speed * 4.6;
-                            self.peak_alphas[i] *= (-rate * dt).exp();
+                            self.peak_alphas[i] *= fade;
                             if self.peak_alphas[i] < 0.01 {
                                 self.peak_alphas[i] = 0.0;
                                 self.peak_vals[i]   = 0.0;
@@ -12068,6 +13902,14 @@ impl SpectrumWindow {
                     }
                 }
             }
+        }
+        if self.plot_look.soft_caps {
+            advance_soft_caps(
+                &mut self.soft_caps, &self.peak_vals, dt, self.plot_look.cap_speed,
+                self.peak_config.decay_mode == PeakDecayMode::FadeOut,
+            );
+        } else {
+            self.soft_caps.clear();
         }
     }
 
@@ -12279,17 +14121,17 @@ impl SpectrumWindow {
             // the absence of. The reason was reachable only by hovering
             // a greyed-out button, which is not a thing anyone does.
             if let Some(ref why) = ch_reason {
-                let short = match self.channel_availability {
-                    channels::ChannelAvailability::PreProcessMono => "no channels cached",
-                    channels::ChannelAvailability::UnsupportedStyle => "Bars/Line/Filled only",
-                    channels::ChannelAvailability::Mono => "mono track",
+                let short: std::borrow::Cow<'static, str> = match self.channel_availability {
+                    channels::ChannelAvailability::PreProcessMono => std::borrow::Cow::Borrowed("(no channels cached)"),
+                    channels::ChannelAvailability::UnsupportedStyle => std::borrow::Cow::Borrowed("(Bars/Line/Filled only)"),
+                    channels::ChannelAvailability::Mono => std::borrow::Cow::Borrowed("(mono track)"),
                     channels::ChannelAvailability::Multichannel(n) => {
-                        &*format!("{n}-channel track")
+                        std::borrow::Cow::Owned(format!("({n}-channel track)"))
                     }
-                    _ => "no live PCM",
+                    _ => std::borrow::Cow::Borrowed("(no live PCM)"),
                 };
                 ui.label(
-                    egui::RichText::new(format!("({short})"))
+                    egui::RichText::new(short.as_ref())
                         .size(11.0)
                         .color(txt_faint(ui.visuals().dark_mode)),
                 )
@@ -12309,12 +14151,15 @@ impl SpectrumWindow {
                         .color(txt_faint(ui.visuals().dark_mode)),
                 );
                 if let PreChannels::Refused(why) = self.analyzer.pre_channels() {
-                    label.on_hover_text(format!(
-                        "The channel file beside this track's cache could                                  not be read:
+                    let why = why.clone();
+                    label.on_hover_ui(move |ui| {
+                        ui.label(format!(
+                            "The channel file beside this track's cache could                                  not be read:
 {why}
 
 The Mix is unaffected.                                  Analysing the track again will rewrite it."
-                    ));
+                        ));
+                    });
                 }
             }
             // Only in Pre-process, and next to the buttons it governs:
@@ -12331,15 +14176,23 @@ The Mix is unaffected.                                  Analysing the track agai
             if self.loudness_mode != prev_loudness {
                 self.sync_params();
             }
-            ui.checkbox(&mut self.normalize_level, "Normalized level").on_hover_text(format!(
-                "Draw every song as tall as one mastered at {LEVEL_TARGET_LUFS:.0} LUFS, from the \
-                 song's loudness measured as it starts: a quiet song or an off-vocal mix no longer \
-                 draws short bars. Display only; the sound is not changed.\n\nWhere the EQ is drawn \
-                 on the bars, the top also leaves room for its largest boost (not in bit-perfect, \
-                 where the EQ is not in the sound)."));
-            ui.separator();
+            ui.checkbox(&mut self.normalize_level, "Normalized level").on_hover_ui(|ui| {
+                ui.label(format!(
+                    "Draw every song as tall as one mastered at {LEVEL_TARGET_LUFS:.0} LUFS, from the \
+                     song's loudness measured as it starts: a quiet song or an off-vocal mix no longer \
+                     draws short bars. Display only; the sound is not changed.\n\nWhere the EQ is drawn \
+                     on the bars, the top also leaves room for its largest boost (not in bit-perfect, \
+                     where the EQ is not in the sound)."
+                ));
+            });
+            if ui.available_size_before_wrap().x < 190.0 {
+                ui.end_row();
+            } else {
+                ui.separator();
+            }
             ui.label("Palette:");
             egui::ComboBox::from_id_salt("spectrum_palette")
+                .width(105.0)
                 .selected_text(self.palette_kind.label())
                 .show_ui(ui, |ui| {
                     for p in SpectrumPalette::ALL {
@@ -12412,7 +14265,9 @@ The Mix is unaffected.                                  Analysing the track agai
             // Bar gap lives here (only meaningful for Bars), so it no
             // longer needs a row of its own.
             if self.style == VizStyle::Bars {
-                ui.separator();
+                if ui.available_size_before_wrap().x >= 185.0 {
+                    ui.separator();
+                }
                 slider_room(ui, "Gap:");
                 ui.label("Gap:");
                 ui.add(egui::Slider::new(&mut self.bar_gap, 0.0..=12.0)
@@ -12551,21 +14406,20 @@ The Mix is unaffected.                                  Analysing the track agai
                         ui.selectable_value(&mut self.bar_mapping, BarMappingMode::TrueCqt(self.last_true_cqt), lbl_true_cqt)
                             .on_hover_text("A genuine constant-Q filterbank: each frequency has its own full centred window. Pre-process only. While it is not ready, live PCM can supply a clearly labelled FFT preview, never stored or described as CQT. Display bars and support Q are independent.");
                         ui.selectable_value(&mut self.bar_mapping, BarMappingMode::Superlet, lbl_slt)
-                            .on_hover_text(format!(
-                                "Adaptive Superlet Transform — a direct wavelet analysis, not an FFT mapping.\n\
-                                 Pre-processing takes much longer than an FFT; how long depends on these\n\
-                                 settings and the track's length.\n\
-                                 Pre-process only; live view keeps using the FFT.\n\n\
-                                 Current: {} — bass window {:.2} s, grid Q {:.0} @ {:.0} fps",
-                                self.analyzer.aslt_preset.map(|p| p.label()).unwrap_or("Custom"),
-                                aslt::window_seconds_at(
-                                    self.min_freq,
-                                    aslt::grid_q(self.bar_count, self.min_freq, self.max_freq),
-                                    &self.analyzer.aslt_cfg,
-                                ),
-                                aslt::grid_q(self.bar_count, self.min_freq, self.max_freq),
-                                self.analyzer.pre_fps,
-                            ));
+                            .on_hover_ui(|ui| {
+                                let gq = aslt::grid_q(self.bar_count, self.min_freq, self.max_freq);
+                                ui.label(format!(
+                                    "Adaptive Superlet Transform — a direct wavelet analysis, not an FFT mapping.\n\
+                                     Pre-processing takes much longer than an FFT; how long depends on these\n\
+                                     settings and the track's length.\n\
+                                     Pre-process only; live view keeps using the FFT.\n\n\
+                                     Current: {} — bass window {:.2} s, grid Q {:.0} @ {:.0} fps",
+                                    self.analyzer.aslt_preset.map(|p| p.label()).unwrap_or("Custom"),
+                                    aslt::window_seconds_at(self.min_freq, gq, &self.analyzer.aslt_cfg),
+                                    gq,
+                                    self.analyzer.pre_fps,
+                                ));
+                            });
                         if self.bar_mapping != prev {
                             if let BarMappingMode::TrueCqt(cfg) = prev { self.last_true_cqt = cfg; }
                             if matches!(self.bar_mapping, BarMappingMode::TrueCqt(_)) {
@@ -12625,24 +14479,27 @@ The Mix is unaffected.                                  Analysing the track agai
                                 aslt::AsltPreset::High, aslt::AsltPreset::Ultra,
                                 aslt::AsltPreset::Extreme,
                             ] {
-                                let cfg = p.config();
                                 let selected = self.analyzer.aslt_preset == Some(p);
-                                let beats_fft = 60.0 / aslt::effective_q_at(60.0, grid_at_hz(cfg.scale, 60.0), &cfg)
-                                    < fft_sigma;
                                 if ui.selectable_label(selected, p.label())
-                                    .on_hover_text(format!(
-                                        "Bass window {:.2} s, Q {:.0} at 60 Hz.\n{}",
-                                        aslt::window_seconds_at(60.0, grid_at_hz(cfg.scale, 60.0), &cfg),
-                                        aslt::effective_q_at(60.0, grid_at_hz(cfg.scale, 60.0), &cfg),
-                                        if beats_fft {
-                                            "Resolves bass detail the FFT cannot reach."
-                                        } else {
-                                            "Below FFT resolution in the bass; still much faster in the treble."
-                                        },
-                                    ))
+                                    .on_hover_ui(|ui| {
+                                        let cfg = p.config();
+                                        let gq60 = grid_at_hz(cfg.scale, 60.0);
+                                        let eq60 = aslt::effective_q_at(60.0, gq60, &cfg);
+                                        let beats_fft = 60.0 / eq60 < fft_sigma;
+                                        ui.label(format!(
+                                            "Bass window {:.2} s, Q {:.0} at 60 Hz.\n{}",
+                                            aslt::window_seconds_at(60.0, gq60, &cfg),
+                                            eq60,
+                                            if beats_fft {
+                                                "Resolves bass detail the FFT cannot reach."
+                                            } else {
+                                                "Below FFT resolution in the bass; still much faster in the treble."
+                                            },
+                                        ));
+                                    })
                                     .clicked() && !selected
                                 {
-                                    retune = Some((Some(p), cfg));
+                                    retune = Some((Some(p), p.config()));
                                 }
                             }
                             let custom = self.analyzer.aslt_preset.is_none();
@@ -12713,7 +14570,9 @@ The Mix is unaffected.                                  Analysing the track agai
                                     .on_hover_text(
                                         "Members per superlet. 1 is a plain wavelet transform \
                                          — sharpest peak, no cross-checking. More suppress \
-                                         energy the set disagrees about.");
+                                         energy the set disagrees about.\n\nYouTube songs use \
+                                         at most 4 (twice as fast on the GPU, no visible \
+                                         difference at their bitrate).");
                                 slider_room(ui, "Spread:");
                                 ui.label("Spread:");
                                 ui.add(egui::Slider::new(&mut cfg.spread, aslt::SPREAD_RANGE))
@@ -12821,8 +14680,26 @@ The Mix is unaffected.                                  Analysing the track agai
                                         self.min_freq, self.max_freq, c,
                                     ).iter().sum()
                                 };
-                                let (a, b) = (cost(&cfg), cost(&flat));
-                                let ratio = if b > 0.0 { a / b } else { 1.0 };
+                                // The model walks every bar and wavelet twice
+                                // (~16 % of the UI thread's time per frame while
+                                // this panel was open): worked out again only
+                                // when one of its inputs changes.
+                                let key = LensCostKey {
+                                    sample_rate: self.analyzer.sample_rate,
+                                    bars: self.bar_count,
+                                    lo: self.min_freq.to_bits(),
+                                    hi: self.max_freq.to_bits(),
+                                    cfg: cfg.clone(),
+                                };
+                                let ratio = match &self.lens_cost_memo {
+                                    Some((k, r)) if *k == key => *r,
+                                    _ => {
+                                        let (a, b) = (cost(&cfg), cost(&flat));
+                                        let r = if b > 0.0 { a / b } else { 1.0 };
+                                        self.lens_cost_memo = Some((key, r));
+                                        r
+                                    }
+                                };
                                 let msg = format!("zoom costs {ratio:.2}x the analysis time");
                                 let col = if ratio > 1.5 {
                                     txt_warn(ui.visuals().dark_mode)
@@ -12963,20 +14840,23 @@ The Mix is unaffected.                                  Analysing the track agai
                             );
                         }
                         ui.separator();
-                        let (pos, neg) = self.diff_layout.end_labels();
-                        let swap = if self.diff_layout.orientation
-                            == channels::DiffOrientation::Vertical
-                        {
-                            format!("{neg} ◀ ▶ {pos}")
-                        } else {
-                            format!("{pos} ▲ ▼ {neg}")
-                        };
+                        let diff_layout = self.diff_layout;
                         ui.checkbox(&mut self.diff_layout.flip_channels, "Swap L/R")
-                            .on_hover_text(format!(
-                                "Which channel sits on which side. Currently {swap}. \
-                                 Convention, not fact — the label moves with it, so the \
-                                 plot cannot end up saying the opposite of what it shows."
-                            ));
+                            .on_hover_ui(|ui| {
+                                let (pos, neg) = diff_layout.end_labels();
+                                let swap = if diff_layout.orientation
+                                    == channels::DiffOrientation::Vertical
+                                {
+                                    format!("{neg} ◀ ▶ {pos}")
+                                } else {
+                                    format!("{pos} ▲ ▼ {neg}")
+                                };
+                                ui.label(format!(
+                                    "Which channel sits on which side. Currently {swap}. \
+                                     Convention, not fact — the label moves with it, so the \
+                                     plot cannot end up saying the opposite of what it shows."
+                                ));
+                            });
                         ui.checkbox(&mut self.diff_layout.flip_frequency, "Flip freq")
                             .on_hover_text(
                                 "Run the frequency axis the other way — high to low \
@@ -13109,12 +14989,25 @@ The Mix is unaffected.                                  Analysing the track agai
                 .unwrap_or(true);
             if stale {
                 let dir = self.analyzer.cache_dir();
-                self.cache_stats = cache_usage(&dir);
-                // Unit (head) paths: this set answers "is there an
-                // analysis of this track at those settings", a hint for
-                // the settings buttons. Whether it is an exact hit for
-                // the file as it is now is decided when it is used.
-                self.cache_file_set = cached_units(&dir);
+                // Listing both folders (every entry, every two seconds, on
+                // the UI thread) is skipped when neither folder's entries
+                // changed. Only on the validated store (local NTFS), where
+                // adding, removing or renaming an entry always moves its
+                // folder's modification time — and the store only ever
+                // writes by renaming a finished file into place.
+                let validated = self.analyzer.store.as_ref().is_some_and(|(d, s)| {
+                    *d == identity::store_dir(&dir) && s.capability.deletes()
+                });
+                let stamp = validated.then(|| cache_folder_stamp(&dir)).flatten();
+                if stamp.is_none() || stamp != self.cache_scan_stamp {
+                    self.cache_stats = cache_usage(&dir);
+                    // Unit (head) paths: this set answers "is there an
+                    // analysis of this track at those settings", a hint for
+                    // the settings buttons. Whether it is an exact hit for
+                    // the file as it is now is decided when it is used.
+                    self.cache_file_set = cached_units(&dir);
+                }
+                self.cache_scan_stamp = stamp;
                 self.cache_stats_at = Some(Instant::now());
             }
 
@@ -13134,7 +15027,14 @@ The Mix is unaffected.                                  Analysing the track agai
                     if analyzing {
                         let pct = self.analyzer.analysis_progress.load(Ordering::Relaxed);
                         let eta = self.analyzer.eta_secs.load(Ordering::Relaxed);
-                        ui.spinner();
+                        if self.progress_ring {
+                            progress_ring(ui, pct as f32 / 100.0, self.palette_accent);
+                            // The spinner drew every frame; the ring needs a look
+                            // only as often as the percentage can move.
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                        } else {
+                            ui.spinner();
+                        }
                         // The ETA lives here rather than only on the plot
                         // overlay: that overlay is gated on the plot being
                         // silent, so during normal PCM playback — the live
@@ -13158,9 +15058,9 @@ The Mix is unaffected.                                  Analysing the track agai
                     }
                 });
                 let mut compact = cache::compact();
-                if ui.checkbox(&mut compact, "Smaller cache files (experimental)")
+                if ui.checkbox(&mut compact, "Smaller cache files")
                     .on_hover_text(
-                        "Writes new analyses in a compact form: the same picture, bit for                          bit, in about two thirds of the space. Off by default.
+                        "Writes new analyses in a compact form: the same picture, bit for                          bit, in about two thirds of the space. On by default.
 
                          What it costs:
                          • Analyses already in the cache stay as they are until they are                          analysed again.
@@ -13538,17 +15438,9 @@ The Mix is unaffected.                                  Analysing the track agai
                         }
 
                         // Helper: display name for active preset
+                        let track_key = self.track_key();
                         let active_label = |lib: &EqPresetLibrary, active: &Option<PresetRef>, modified: bool| -> String {
-                            match active {
-                                None => if modified { "(custom) *".into() } else { "(none)".into() },
-                                Some(r) => {
-                                    let key_str = lib.per_track.keys().next().map(|s| s.as_str()).unwrap_or("");
-                                    let name = lib.find(r, Some(key_str))
-                                        .map(|p| p.name.clone())
-                                        .unwrap_or_else(|| "?".into());
-                                    if modified { format!("{} *", name) } else { name }
-                                }
-                            }
+                            preset_label(lib, active, modified, track_key.as_deref())
                         };
 
                         ui.horizontal_wrapped(|ui| {
@@ -13565,7 +15457,7 @@ The Mix is unaffected.                                  Analysing the track agai
                             };
                             egui::ComboBox::from_id_salt("eq_preset_global")
                                 .selected_text(global_label)
-                                .width(130.0)
+                                .width(108.0)
                                 .show_ui(ui, |ui| {
                                     for (id, name, is_default) in &global_presets {
                                         let display = if *is_default { format!("★ {}", name) } else { name.clone() };
@@ -13595,7 +15487,7 @@ The Mix is unaffected.                                  Analysing the track agai
                                 };
                                 egui::ComboBox::from_id_salt("eq_preset_local")
                                     .selected_text(local_label)
-                                    .width(120.0)
+                                    .width(100.0)
                                     .show_ui(ui, |ui| {
                                         for (id, name) in &local_presets {
                                             let is_active = self.active_preset.as_ref()
@@ -13620,17 +15512,14 @@ The Mix is unaffected.                                  Analysing the track agai
                                     self.overwrite_active_preset();
                                 }
                                 if ui.small_button("Discard").on_hover_text("Revert bands to saved preset").clicked() {
-                                    if let Some(r) = self.active_preset.clone() {
-                                        self.apply_preset_ref(r);
-                                    } else {
-                                        let mut eq = self.eq_state.lock().unwrap();
-                                        eq.bands.clear(); eq.bump();
-                                        self.preset_modified = false;
-                                    }
+                                    self.discard_eq_edits();
                                 }
                             }
 
                             // ── Save As New toggle ──
+                            if ui.available_size_before_wrap().x < 110.0 {
+                                ui.end_row();
+                            }
                             let save_new_label = if self.eq_save_new_open { "▾ Save As New" } else { "▸ Save As New" };
                             if ui.small_button(save_new_label).clicked() {
                                 if !self.eq_save_new_open {
@@ -13687,9 +15576,12 @@ The Mix is unaffected.                                  Analysing the track agai
                                     Err(e) => self.eq_import_msg = Some(format!("Could not import it: {e}")),
                                 }
                             }
+                            if ui.available_size_before_wrap().x < 115.0 {
+                                ui.end_row();
+                            }
                             let mut preamp = self.eq_state.lock().unwrap().preamp_db;
                             ui.label(egui::RichText::new("Preamp").size(11.0));
-                            if ui.add(egui::DragValue::new(&mut preamp).range(-24.0..=12.0).speed(0.1).suffix(" dB"))
+                            if ui.add(egui::DragValue::new(&mut preamp).range(-24.0..=12.0).clamp_existing_to_range(false).speed(0.1).suffix(" dB"))
                                 .on_hover_text("Gain before the bands, so boosts do not clip")
                                 .changed()
                             {
@@ -13783,6 +15675,8 @@ The Mix is unaffected.                                  Analysing the track agai
                                     ui.label(egui::RichText::new("Delete?").color(Color32::from_rgb(240, 80, 80)));
                                     if ui.small_button("Yes").clicked() {
                                         let key = self.track_key();
+                                        let name = self.preset_library.find(&active_ref, key.as_deref()).map(|p| p.name.clone()).unwrap_or_default();
+                                        self.preset_deleted = Some((name, self.preset_library.clone(), self.active_preset.clone(), self.preset_modified));
                                         self.preset_library.delete(&active_ref, key.as_deref());
                                         self.preset_library.save();
                                         self.active_preset = None;
@@ -13841,20 +15735,21 @@ The Mix is unaffected.                                  Analysing the track agai
 
                                 // Freq
                                 let freq_changed = ui.add(egui::DragValue::new(&mut eq.bands[i].freq)
-                                    .range(20.0..=20_000.0).speed(1.0).suffix(" Hz")).changed();
+                                    .range(20.0..=20_000.0).clamp_existing_to_range(false).speed(1.0).suffix(" Hz")).changed();
                                 if freq_changed { eq.bump(); }
 
                                 // Gain (only for band types that have gain)
                                 if eq.bands[i].kind.has_gain() {
                                     let g_changed = ui.add(egui::DragValue::new(&mut eq.bands[i].gain_db)
-                                        .range(-EQ_DB_RANGE..=EQ_DB_RANGE).speed(0.1).suffix(" dB")).changed();
+                                        .range(-EQ_DB_RANGE..=EQ_DB_RANGE).clamp_existing_to_range(false).speed(0.1).suffix(" dB")).changed();
                                     if g_changed { eq.bump(); }
                                 } else {
                                     ui.label("—");
                                 }
 
                                 // Q, or a shelf's slope S. An imported value outside
-                                // the drag range is shown as it is, not clamped.
+                                // the drag range is shown as it is, not clamped (so
+                                // are the preamp, frequency and gain above).
                                 let shelf = matches!(eq.bands[i].kind, BandKind::LowShelf | BandKind::HighShelf);
                                 let q = ui.add(egui::DragValue::new(&mut eq.bands[i].q)
                                     .range(0.1..=10.0).clamp_existing_to_range(false).speed(0.01));
@@ -14017,24 +15912,53 @@ The Mix is unaffected.                                  Analysing the track agai
                         self.analyzer.analysis_progress.load(Ordering::Relaxed);
                     let eta = self.analyzer.eta_secs.load(Ordering::Relaxed);
                     if eta == usize::MAX {
-                        format!("analysing {pct}%")
+                        format!("analyzing {pct}%")
                     } else {
-                        format!("analysing {pct}%  ~{}", fmt_eta(eta))
+                        format!("analyzing {pct}%  ~{}", fmt_eta(eta))
                     }
                 });
-            let lufs_text = (self.style != VizStyle::Phasescope).then(|| {
+            struct StackBuf<const N: usize> {
+                buf: [u8; N],
+                len: usize,
+            }
+            impl<const N: usize> StackBuf<N> {
+                fn new() -> Self { Self { buf: [0u8; N], len: 0 } }
+                fn as_str(&self) -> &str {
+                    std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+                }
+            }
+            impl<const N: usize> std::fmt::Write for StackBuf<N> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    let b = s.as_bytes();
+                    if self.len + b.len() > N {
+                        return Err(std::fmt::Error);
+                    }
+                    self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+                    self.len += b.len();
+                    Ok(())
+                }
+            }
+            let mut lufs_buf = StackBuf::<64>::new();
+            let lufs_text: Option<&str> = (self.style != VizStyle::Phasescope).then(|| {
                 if self.momentary_lufs.is_finite() {
-                    format!("{:.1} LUFS", self.momentary_lufs)
+                    use std::fmt::Write as _;
+                    let _ = write!(lufs_buf, "{:.1} LUFS", self.momentary_lufs);
+                    lufs_buf.as_str()
                 } else {
-                    "— LUFS".to_string()
+                    "— LUFS"
                 }
             });
-            let fps_text = format!("{:.0} fps", self.current_fps);
+            let mut fps_buf = StackBuf::<64>::new();
+            {
+                use std::fmt::Write as _;
+                let _ = write!(fps_buf, "{:.0} fps", self.current_fps);
+            }
+            let fps_text = fps_buf.as_str();
             let top_row = TopRow::plan(
                 &painter,
                 plot_rect,
-                lufs_text.as_deref(),
-                &fps_text,
+                lufs_text,
+                fps_text,
                 analysis_text.as_deref(),
             );
 
@@ -14068,15 +15992,22 @@ The Mix is unaffected.                                  Analysing the track agai
                     } else {
                         draw_bars(&painter, mags, plot_rect, self.bar_gap, &pal);
                     }
-                    if self.peak_config.enabled && !self.peak_vals.is_empty() {
+                    if self.peak_config.enabled && self.plot_look.soft_caps
+                        && self.soft_caps.len() == self.peak_vals.len() && !self.peak_vals.is_empty()
+                    {
+                        draw_soft_caps(
+                            &painter, &self.soft_caps, &self.peak_alphas,
+                            plot_rect, self.bar_gap, &self.peak_config,
+                        );
+                    } else if self.peak_config.enabled && !self.peak_vals.is_empty() {
                         draw_peak_hold(
                             &painter, &self.peak_vals, &self.peak_alphas,
                             plot_rect, self.bar_gap, &self.peak_config,
                         );
                     }
                 }
-                VizStyle::Line       => draw_line(&painter, mags, plot_rect, pal.line()),
-                VizStyle::FilledArea => draw_filled(&painter, mags, plot_rect, &pal),
+                VizStyle::Line       => draw_line_look(&painter, mags, plot_rect, pal.line(), self.plot_look, true),
+                VizStyle::FilledArea => draw_filled(&painter, mags, plot_rect, &pal, self.plot_look),
                 VizStyle::Waterfall  => {
                     self.update_waterfall_texture(vp_ctx, &pal);
                     self.draw_waterfall(&painter, plot_rect);
@@ -14211,7 +16142,7 @@ The Mix is unaffected.                                  Analysing the track agai
                 if !matches!(self.style, VizStyle::Spectrogram | VizStyle::OctaveBands | VizStyle::Phasescope) {
                     draw_db_labels(&painter, plot_rect);
                 }
-                if !matches!(self.style, VizStyle::Spectrogram | VizStyle::Phasescope) {
+                if draws_shared_freq_labels(&self.style) {
                     draw_freq_labels(
                         &painter, plot_rect, self.display_sample_rate(),
                         self.min_freq, self.analysis_max_freq(),
@@ -14255,19 +16186,8 @@ The Mix is unaffected.                                  Analysing the track agai
                 self.draw_smile(&painter, &bands, plot_rect, lo, hi, scale);
 
                 // Mouse hit-test: find nearest node within 14px
-
-                if let Some(ptr) = spec_response.hover_pos() {
-                    self.eq_hovered_node = None;
-                    for (i, band) in bands.iter().enumerate() {
-                        if !band.enabled { continue; }
-                        let np = eq_node_pos(band, plot_rect, self.min_freq, self.analysis_max_freq(),
-                                             self.analysis_scale());
-                        if (np - ptr).length() < 14.0 {
-                            self.eq_hovered_node = Some(i);
-                            break;
-                        }
-                    }
-                }
+                self.eq_hovered_node = spec_response.hover_pos()
+                    .and_then(|ptr| nearest_eq_node(&bands, ptr, plot_rect, lo, hi, scale));
 
                 if spec_response.drag_started() {
                     self.eq_dragging_node = self.eq_hovered_node;
@@ -14281,22 +16201,7 @@ The Mix is unaffected.                                  Analysing the track agai
                     if delta != egui::Vec2::ZERO {
                         let mut eq = self.eq_state.lock().unwrap();
                         if let Some(band) = eq.bands.get_mut(drag_idx) {
-                            // Horizontal → frequency (log scale)
-                            // Along whichever axis is on screen, so the
-                            // node tracks the pointer instead of
-                            // sliding away from it.
-                            let fscale = self.analysis_scale();
-                            let t = fscale.position_of(
-                                band.freq, self.min_freq, self.analysis_max_freq(),
-                            ) + delta.x / plot_rect.width();
-                            band.freq = fscale
-                                .freq_at(t.clamp(0.0, 1.0), self.min_freq, self.analysis_max_freq())
-                                .clamp(20.0, 20_000.0);
-                            // Vertical → gain
-                            if band.kind.has_gain() {
-                                let db_per_px = EQ_DB_RANGE / (plot_rect.height() * 0.5);
-                                band.gain_db = (band.gain_db - delta.y * db_per_px).clamp(-EQ_DB_RANGE, EQ_DB_RANGE);
-                            }
+                            drag_eq_band(band, delta, plot_rect, lo, hi, scale);
                             eq.bump();
                         }
                     }
@@ -14308,6 +16213,8 @@ The Mix is unaffected.                                  Analysing the track agai
                     let mut eq = self.eq_state.lock().unwrap();
                     if idx < eq.bands.len() { eq.bands.remove(idx); eq.bump(); }
                     self.eq_hovered_node = None;
+                    // The indices after it shift: a drag in progress stops.
+                    self.eq_dragging_node = None;
                 }
 
                 // Left-click on empty space → add band (up to MAX_BANDS)
@@ -14334,15 +16241,15 @@ The Mix is unaffected.                                  Analysing the track agai
             // drawn last so they sit over the bars. Both are inside the
             // plot rather than in the dB margin, which a Diff plot uses
             // for its own axis labels.
-            painter.text(
+            painter.text_str(
                 Pos2::new(top_row.fps_x, top_row.y),
                 egui::Align2::RIGHT_TOP,
-                &fps_text,
+                fps_text,
                 readout_font(),
                 Color32::from_rgba_unmultiplied(180, 180, 180, 120),
             );
-            if let Some(lufs) = &lufs_text {
-                painter.text(
+            if let Some(lufs) = lufs_text {
+                painter.text_str(
                     Pos2::new(top_row.lufs_x, top_row.y),
                     egui::Align2::LEFT_TOP,
                     lufs,
@@ -14593,6 +16500,29 @@ mod source_time_smoothing_tests {
         a.waterfall_enabled = true;
         a.set_pre_frames(frames, RATE);
         a
+    }
+
+    /// A preview's rows are smoothed at the preview's rate, whatever the
+    /// analysis installed before it (another song, another rate) ran at.
+    #[test]
+    fn preview_rows_are_smoothed_at_the_previews_own_rate() {
+        let run = |stale_rate: f64| {
+            let mut a = SpectrumAnalyzer::new(new_sample_buf());
+            a.bar_count = 2;
+            a.magnitudes = vec![0.0; 2];
+            a.smoothed = vec![0.0; 2];
+            a.peak_input = vec![0.0; 2];
+            a.pre_smoothing = 0.5;
+            a.pre_frame_rate = stale_rate;
+            a.preview = Some(progressive::test_preview(2, RATE, vec![0, 0, 3_000, 3_000, 1_500, 1_500, 0, 0]));
+            tick(&mut a, 0.0, 60.0);
+            tick(&mut a, 1.5 / RATE, 60.0);
+            a.magnitudes.clone()
+        };
+        let right = run(RATE);
+        assert!(right[0] > 0.0, "the second row was consumed");
+        assert_eq!(run(48_000.0 / 1024.0), right);
+        assert_eq!(run(0.0), right);
     }
 
     /// Wall time per tick is irrelevant to the pre-process path, which filters
@@ -15601,7 +17531,7 @@ mod stereo_tap_tests {
             g.frames.capacity(), cap_before,
             "the flush reallocated the stereo buffer"
         );
-        assert!(g.frames.len() <= STEREO_CAP, "the cap was exceeded");
+        assert!(g.frames.len() <= STEREO_CAP * LIVE_ROOM, "the cap was exceeded");
         assert!(g.frames.len() >= MAX_ANALYSIS_WINDOW, "not enough history kept");
     }
 }
@@ -23138,7 +25068,7 @@ mod preprocess_stereo_tests {
         assert!(!analysing(&w));
         w.choose_alternate(&a5);
         let m = w.alt_message.clone().expect("no explanation");
-        assert!(m.contains("Analysing at your settings"), "{m}");
+        assert!(m.contains("Analyzing at your settings"), "{m}");
         assert!(analysing(&w), "the user's analysis was not resumed");
         assert_eq!(w.analyzer.analyzing_path(), Some(b.wav.as_path()));
         // Abort before release: the parked worker cancels at its first check
@@ -23242,15 +25172,40 @@ mod preprocess_stereo_tests {
         let job = w.analyzer.analysis_job.as_mut().expect("setup: no analysis running");
         assert!(!job.done, "setup: the completion was already consumed");
         hold.store(false, Ordering::Relaxed);
-        let msg = job.rx
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("setup: the analysis never finished");
-        let PreMessage::Done { meta, .. } = &msg else { panic!("setup: not a Done") };
-        let cache = meta.unit.clone();
-        assert!(meta.published.is_some() && cache.is_file(), "setup: the worker published nothing");
-        let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(msg).unwrap();
-        job.rx = rx;
+        let timeout = std::time::Duration::from_secs(60);
+        let (cache, new_rx) = match &job.rx {
+            WorkerRx::Live(rx) => {
+                let mut queued = Vec::new();
+                let cache = loop {
+                    let msg = rx.recv_timeout(timeout).expect("setup: the analysis never finished");
+                    match &msg {
+                        LiveMessage::DisplayReady { .. } => queued.push(msg),
+                        LiveMessage::Published { meta, .. } | LiveMessage::Final(PreMessage::Done { meta, .. }) => {
+                            let c = meta.unit.clone();
+                            assert!(meta.published.is_some() && c.is_file(), "setup: the worker published nothing");
+                            queued.push(msg);
+                            break c;
+                        }
+                        _ => panic!("setup: not a Done"),
+                    }
+                };
+                let (tx, rx2) = std::sync::mpsc::channel();
+                for m in queued {
+                    tx.send(m).unwrap();
+                }
+                (cache, WorkerRx::Live(rx2))
+            }
+            WorkerRx::Test(rx) => {
+                let msg = rx.recv_timeout(timeout).expect("setup: the analysis never finished");
+                let PreMessage::Done { meta, .. } = &msg else { panic!("setup: not a Done") };
+                let c = meta.unit.clone();
+                assert!(meta.published.is_some() && c.is_file(), "setup: the worker published nothing");
+                let (tx, rx2) = std::sync::mpsc::channel();
+                tx.send(msg).unwrap();
+                (c, WorkerRx::Test(rx2))
+            }
+        };
+        job.rx = new_rx;
         hold.store(true, Ordering::Relaxed);
         cache
     }
@@ -23664,7 +25619,7 @@ mod preprocess_stereo_tests {
         w.analyzer.retire_analysis();
         w.analyzer.clear_pre_frames();
         w.choose_alternate(&legacy);
-        assert!(w.alt_message.as_ref().unwrap().contains("Analysing at your settings"));
+        assert!(w.alt_message.as_ref().unwrap().contains("Analyzing at your settings"));
         assert!(analysing(&w), "the user's analysis was not resumed");
         w.analyzer.retire_analysis();
         hold.store(false, Ordering::Relaxed);
@@ -25814,4 +27769,771 @@ mod v163_preprocess_fft_bench {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+#[cfg(test)]
+mod r2_item1_study {
+    use super::*;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "Item 1 real-song non-HP step-by-step profiling harness (run with --exact --ignored)"]
+    fn r2_item1_non_hp_profile() {
+        use rodio::{Decoder, Source};
+        use std::io::BufReader;
+
+        let songs_dir = PathBuf::from(
+            r"C:\Users\PC\.gemini\antigravity\brain\06849ea9-5f81-422e-b395-7e4699fc69fe\scratch\r2_item1_songs",
+        );
+        let store_dir = PathBuf::from(
+            r"C:\Users\PC\.gemini\antigravity\brain\06849ea9-5f81-422e-b395-7e4699fc69fe\scratch\r2_item1_store",
+        );
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let st = Arc::new(store::Store::open(&store_dir).expect("open scratch store"));
+
+        let cases: [(&str, &str, Option<(u8, u8)>, usize); 3] = [
+            ("flac_44k", "flac_44k.flac", None, 4),
+            ("flac_96k", "flac_96k.flac", None, 4),
+            ("yt_webm", "RkcI7ase0H0.webm", Some((6, 7)), identity::YT_WAVELETS),
+        ];
+
+        let mut report_rows = Vec::new();
+        for (label, fname, light, n_wavelets) in cases {
+            let path = songs_dir.join(fname);
+            assert!(path.is_file(), "missing test song {}", path.display());
+
+            // A. Pure rodio decode (baseline to separate decode vs StreamingPreStats/Digest)
+            let t_raw = Instant::now();
+            let (raw_sr, raw_ch, raw_samples) = {
+                let f = std::fs::File::open(&path).unwrap();
+                let dec = Decoder::new(BufReader::new(f)).unwrap();
+                let sr = dec.sample_rate();
+                let ch = (dec.channels() as usize).max(1);
+                let mut n = 0usize;
+                let mut acc = 0i64;
+                for s in dec {
+                    acc = acc.wrapping_add(s as i64);
+                    n += 1;
+                }
+                std::hint::black_box(acc);
+                (sr, ch, n)
+            };
+            let raw_decode_ms = t_raw.elapsed().as_secs_f64() * 1e3;
+
+            // B. Exact production Phase 1: OpenSource + decode_pcm_stream + StreamingPreStats
+            let t_total = Instant::now();
+            let t_open = Instant::now();
+            let mut source = store::OpenSource::open(&path).unwrap();
+            let reader = source.reader().unwrap();
+            let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+
+            let progress = Arc::new(AtomicUsize::new(0));
+            let abort = Arc::new(AtomicBool::new(false));
+            let t_dec = Instant::now();
+            let (_mono_unused, lr_opt, sr, decoded, stats) = match decode_pcm_stream(reader, true, &progress, &abort) {
+                Ok(v) => v,
+                Err(_) => panic!("decode_pcm_stream failed"),
+            };
+            assert_eq!((sr, 2), (raw_sr, raw_ch));
+            let lr = lr_opt.expect("stereo");
+            let prod_decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+
+            let t_fin = Instant::now();
+            let (_waveform, _analysis) = stats.finalize();
+            let stats_fin_ms = t_fin.elapsed().as_secs_f64() * 1e3;
+
+            // C. Exact production Phase 2: HP GPU (1024 bars @ 180 fps, Stereo)
+            let mut aslt_cfg = aslt::AsltPreset::Standard.config();
+            aslt_cfg.n_wavelets = n_wavelets;
+            let n_bars = 1024usize;
+            let pre_fps = DEFAULT_PRE_FPS;
+            let hp_attempt = hp::Attempt::default();
+
+            let t_hp = Instant::now();
+            let ([mix_codes, left_codes, right_codes], frames) = hp_attempt
+                .run(&lr.0, &lr.1, sr, n_bars, DEFAULT_MIN_FREQ, DEFAULT_MAX_FREQ, &aslt_cfg, pre_fps, &abort, &|_| {})
+                .expect("HP GPU run failed");
+            let hp_ms = t_hp.elapsed().as_secs_f64() * 1e3;
+
+            // D. Code validation + wrap + drop PCM
+            let t_val = Instant::now();
+            assert!(validate_hp_codes(frames, n_bars, &mix_codes, &left_codes, &right_codes));
+            let mut mix_pf = cache::PreFrames::from_v4_codes(mix_codes, frames, n_bars);
+            let mut l_pf = cache::PreFrames::from_v4_codes(left_codes, frames, n_bars);
+            let mut r_pf = cache::PreFrames::from_v4_codes(right_codes, frames, n_bars);
+            drop(lr);
+            let val_wrap_ms = t_val.elapsed().as_secs_f64() * 1e3;
+
+            // E. Coarsening (YouTube light mode) + early display handover checkpoint
+            let t_coarse = Instant::now();
+            if let Some((m_sh, c_sh)) = light {
+                mix_pf.coarsen(m_sh);
+                l_pf.coarsen(c_sh);
+                r_pf.coarsen(c_sh);
+            }
+            let pair = stereo::Stereo::new(l_pf, r_pf).expect("stereo pair");
+            assert!(source.unchanged().unwrap_or(false));
+            let coarsen_ms = t_coarse.elapsed().as_secs_f64() * 1e3;
+            let display_ready_after_hp_ms = val_wrap_ms + coarsen_ms;
+
+            // Record exact displayed-row hashes!
+            let disp_mix_sha = mix_pf.r2_codes_sha256_hex();
+            let disp_left_sha = pair.left().r2_codes_sha256_hex();
+            let disp_right_sha = pair.right().r2_codes_sha256_hex();
+
+            let settings = settings_for(
+                &path, n_bars, 8192, 2, 0.75, &WindowFn::Hann, DEFAULT_MIN_FREQ, DEFAULT_MAX_FREQ,
+                &BarMappingMode::Superlet, &InterpolationMode::None, 176_400, &aslt_cfg, pre_fps,
+            )
+            .with_numerics(Numerics::HighAccuracyGpu);
+            let identity = settings.identity();
+            let record = settings.record(sr);
+            let desc = store::Descriptor { record: record.clone(), source: source.snapshot.clone() };
+
+            // F. Exact production Mix encode (to_bytes_as compact=true)
+            let t_mix_enc = Instant::now();
+            let mix_bytes = mix_pf.to_bytes_as(record.as_bytes(), None, true);
+            let mix_enc_ms = t_mix_enc.elapsed().as_secs_f64() * 1e3;
+
+            // G. Exact production L/R sidecar encode (stereo::encode_as compact=true)
+            let t_lr_enc = Instant::now();
+            let lr_bytes = stereo::encode_as(identity, &mix_pf, &pair, true);
+            let lr_enc_ms = t_lr_enc.elapsed().as_secs_f64() * 1e3;
+
+            // H. Exact production store::publish (envelope + sha256 + write_atomic + sync_all + read-back verify + head)
+            let t_pub = Instant::now();
+            let published = st
+                .publish(&desc, &settings.canonical(), decoded, &mix_bytes, Some(&lr_bytes), &mut source, &|| false)
+                .expect("store::publish");
+            let publish_ms = t_pub.elapsed().as_secs_f64() * 1e3;
+            let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
+            let non_hp_ms = total_ms - hp_ms;
+
+            // Payload hashes (stored bytes, excluding random generation ID in envelope)
+            let mix_payload_sha = sha256_hex(&mix_bytes);
+            let lr_payload_sha = sha256_hex(&lr_bytes);
+
+            // Verify reloading from published disk files produces byte-identical rows!
+            let t_reload = Instant::now();
+            let (reloaded_mix, reloaded_inst, _) =
+                lookup_generation(&st, &settings.stem(), &desc, n_bars).expect("reload published mix");
+            assert_eq!(reloaded_mix.r2_codes_sha256_hex(), disp_mix_sha, "{label}: reloaded mix differs!");
+            let reloaded_lr_raw = st
+                .read_lr(&reloaded_inst)
+                .expect("read_lr");
+            let reloaded_pair = stereo::decode_with(
+                &reloaded_lr_raw,
+                identity,
+                &reloaded_mix,
+                MAX_BAR_COUNT,
+                cache::Limits::default(),
+            )
+            .expect("decode reloaded lr");
+            assert_eq!(reloaded_pair.left().r2_codes_sha256_hex(), disp_left_sha, "{label}: reloaded left differs!");
+            assert_eq!(reloaded_pair.right().r2_codes_sha256_hex(), disp_right_sha, "{label}: reloaded right differs!");
+            let reload_ms = t_reload.elapsed().as_secs_f64() * 1e3;
+            drop(reloaded_inst);
+
+            // I. Sub-step breakdown of Mix / Left / Right encode (v4 wasted vs down vs v5::encode vs v5::verify)
+            let (m_v4, m_down, m_v5e, m_v5d, m_v4b, m_v5b) = mix_pf.r2_profile_encode_parts(record.as_bytes(), None);
+            let (l_v4, l_down, l_v5e, l_v5d, l_v4b, l_v5b) = pair.left().r2_profile_encode_parts(&[], Some(&mix_pf));
+            let (r_v4, r_down, r_v5e, r_v5d, r_v4b, r_v5b) = pair.right().r2_profile_encode_parts(&[], Some(&mix_pf));
+
+            let mix_file_path = store_dir.join(format!("{}.g{:032x}.mix", published.stem, published.generation));
+            let lr_file_path = store_dir.join(format!("{}.g{:032x}.lr", published.stem, published.generation));
+            let mix_disk_bytes = std::fs::metadata(&mix_file_path).map(|m| m.len()).unwrap_or(0);
+            let lr_disk_bytes = std::fs::metadata(&lr_file_path).map(|m| m.len()).unwrap_or(0);
+            drop(published);
+
+            println!("\n================ ITEM 1 PROFILE: {label} ({fname}) ================");
+            println!("  sr={sr} Hz, ch={raw_ch}, raw_samples={raw_samples}, frames={frames}x{n_bars}, light={light:?}");
+            println!("  TOTAL={total_ms:.1} ms | HP={hp_ms:.1} ms | NON-HP={non_hp_ms:.1} ms | display_after_hp={display_ready_after_hp_ms:.1} ms | reload(M+LR)={reload_ms:.1} ms");
+            println!("    1. open_source:        {open_ms:7.1} ms");
+            println!("    2. prod_decode:        {prod_decode_ms:7.1} ms  (pure rodio={raw_decode_ms:.1} ms, overhead={:.1} ms)", prod_decode_ms - raw_decode_ms);
+            println!("    3. stats_finalize:     {stats_fin_ms:7.1} ms");
+            println!("    4. hp_gpu:             {hp_ms:7.1} ms");
+            println!("    5. validate+wrap+drop: {val_wrap_ms:7.1} ms");
+            println!("    6. coarsen (M+L+R):    {coarsen_ms:7.1} ms");
+            println!("    7. mix_encode:         {mix_enc_ms:7.1} ms  (len={} B -> disk={} B)", mix_bytes.len(), mix_disk_bytes);
+            println!("         breakdown: v4={m_v4:.1} ms ({m_v4b} B), down={m_down:.1} ms, v5_enc={m_v5e:.1} ms ({m_v5b} B), v5_verify={m_v5d:.1} ms");
+            println!("    8. lr_encode:          {lr_enc_ms:7.1} ms  (len={} B -> disk={} B)", lr_bytes.len(), lr_disk_bytes);
+            println!("         left:      v4={l_v4:.1} ms ({l_v4b} B), down={l_down:.1} ms, v5_enc={l_v5e:.1} ms ({l_v5b} B), v5_verify={l_v5d:.1} ms");
+            println!("         right:     v4={r_v4:.1} ms ({r_v4b} B), down={r_down:.1} ms, v5_enc={r_v5e:.1} ms ({r_v5b} B), v5_verify={r_v5d:.1} ms");
+            println!("    9. store::publish:     {publish_ms:7.1} ms");
+            println!("   post-HP total (5..9):   {:.1} ms", val_wrap_ms + coarsen_ms + mix_enc_ms + lr_enc_ms + publish_ms);
+            println!("   SHA256 disp_mix={disp_mix_sha}");
+            println!("   SHA256 disp_l  ={disp_left_sha}");
+            println!("   SHA256 disp_r  ={disp_right_sha}");
+            println!("   SHA256 mix_pay ={mix_payload_sha}");
+            println!("   SHA256 lr_pay  ={lr_payload_sha}");
+
+            report_rows.push(serde_json::json!({
+                "label": label,
+                "file": fname,
+                "sr": sr,
+                "frames": frames,
+                "light": light.map(|(a, b)| [a, b]),
+                "total_ms": total_ms,
+                "hp_ms": hp_ms,
+                "non_hp_ms": non_hp_ms,
+                "display_ready_after_hp_ms": display_ready_after_hp_ms,
+                "reload_ms": reload_ms,
+                "open_ms": open_ms,
+                "raw_decode_ms": raw_decode_ms,
+                "prod_decode_ms": prod_decode_ms,
+                "stats_fin_ms": stats_fin_ms,
+                "val_wrap_ms": val_wrap_ms,
+                "coarsen_ms": coarsen_ms,
+                "mix_enc_ms": mix_enc_ms,
+                "lr_enc_ms": lr_enc_ms,
+                "publish_ms": publish_ms,
+                "post_hp_ms": val_wrap_ms + coarsen_ms + mix_enc_ms + lr_enc_ms + publish_ms,
+                "mix_bytes": mix_bytes.len(),
+                "lr_bytes": lr_bytes.len(),
+                "mix_parts_ms": { "v4": m_v4, "down": m_down, "v5_enc": m_v5e, "v5_dec": m_v5d, "v4_bytes": m_v4b, "v5_body_bytes": m_v5b },
+                "left_parts_ms": { "v4": l_v4, "down": l_down, "v5_enc": l_v5e, "v5_dec": l_v5d, "v4_bytes": l_v4b, "v5_body_bytes": l_v5b },
+                "right_parts_ms": { "v4": r_v4, "down": r_down, "v5_enc": r_v5e, "v5_dec": r_v5d, "v4_bytes": r_v4b, "v5_body_bytes": r_v5b },
+                "sha256": {
+                    "disp_mix": disp_mix_sha,
+                    "disp_left": disp_left_sha,
+                    "disp_right": disp_right_sha,
+                    "mix_payload": mix_payload_sha,
+                    "lr_payload": lr_payload_sha,
+                }
+            }));
+        }
+
+        let out_tag = std::env::var("R2_ITEM1_TAG").unwrap_or_else(|_| "baseline".to_string());
+        if out_tag == "after" {
+            let base_path = PathBuf::from(
+                r"C:\Users\PC\.gemini\antigravity\brain\06849ea9-5f81-422e-b395-7e4699fc69fe\scratch\r2_item1_baseline.json",
+            );
+            let base_rows: Vec<serde_json::Value> =
+                serde_json::from_str(&std::fs::read_to_string(&base_path).expect("read baseline json"))
+                    .expect("parse baseline json");
+            assert_eq!(base_rows.len(), report_rows.len(), "row count mismatch vs baseline");
+            for (b, a) in base_rows.iter().zip(report_rows.iter()) {
+                let lbl = b["label"].as_str().unwrap();
+                for k in ["disp_mix", "disp_left", "disp_right", "mix_payload", "lr_payload"] {
+                    assert_eq!(
+                        a["sha256"][k], b["sha256"][k],
+                        "BYTE-IDENTITY MISMATCH on {lbl}.{k}: before={} after={}",
+                        b["sha256"][k], a["sha256"][k]
+                    );
+                }
+                println!("  [OK] SHA-256 byte-identity verified (5/5 hashes match) for {lbl}");
+            }
+        }
+        let out_path = PathBuf::from(format!(
+            r"C:\Users\PC\.gemini\antigravity\brain\06849ea9-5f81-422e-b395-7e4699fc69fe\scratch\r2_item1_{out_tag}.json"
+        ));
+        std::fs::write(&out_path, serde_json::to_string_pretty(&report_rows).unwrap()).unwrap();
+        println!("\nWrote Item 1 profile JSON to {}", out_path.display());
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn r2_item1_display_ready_arrives_before_cache_publish() {
+        let _calib = super::gpu_calib::isolated_test_env("r2_early_disp");
+        let tmp = std::env::temp_dir().join(format!("moosik_r2_early_disp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wav = tmp.join("tone.wav");
+        let cache_dir = tmp.join("cache");
+        // 1.5 s stereo 44.1 kHz WAV
+        let n = 66_150usize;
+        let mut bytes = Vec::new();
+        let data_bytes = (n * 4) as u32;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&44_100u32.to_le_bytes());
+        bytes.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..n {
+            let t = i as f32 / 44_100.0;
+            let l = ((std::f32::consts::TAU * 440.0 * t).sin() * 16_000.0) as i16;
+            let r = ((std::f32::consts::TAU * 880.0 * t).sin() * 12_000.0) as i16;
+            bytes.extend_from_slice(&l.to_le_bytes());
+            bytes.extend_from_slice(&r.to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+
+        let mut a = SpectrumAnalyzer::new(new_sample_buf());
+        a.cache_dir_override = Some(cache_dir.clone());
+        a.sample_rate = 44_100;
+        a.bar_count = 32;
+        a.pre_fft_size = 2048;
+        a.pad_factor = 1;
+        a.overlap = 0.5;
+        a.bar_mapping = BarMappingMode::FlatOverlap;
+        a.pre_stereo_enabled = true;
+
+        let gate = Gate::closed();
+        a.lifecycle_probe.publish_gate = Some(gate.clone());
+        a.start_preprocess(wav.clone());
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while !gate.reached() {
+            assert!(Instant::now() < deadline, "worker never reached publish_gate");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // While publish is still blocked at publish_gate, service_preprocess
+        // receives DisplayReady and installs the exact rows + stereo pair!
+        a.service_preprocess();
+        assert!(!a.pre_frames.is_empty(), "DisplayReady did not install frames before publish");
+        assert!(a.pre_channels_resident(), "DisplayReady did not install stereo pair before publish");
+        assert!(a.pre_cache_path().is_none(), "pre_cache attached before publish finished");
+        assert!(a.celebrate, "DisplayReady did not trigger celebrate");
+        a.celebrate = false;
+        let gen_before_publish = a.pre_generation;
+        let rev_before_publish = a.pre_revision;
+        let early_mix_sha = a.pre_frames.r2_codes_sha256_hex();
+
+        // Mixing view calling release_pre_channels before publish must NOT lose
+        // the resident stereo pair while pre_cache is None.
+        a.release_pre_channels();
+        assert!(a.pre_channels_resident(), "release_pre_channels dropped memory-only stereo");
+
+        // Now release publish_gate and wait for the job to finish cleanly.
+        gate.open();
+        while a.analysis_active() {
+            assert!(Instant::now() < deadline, "worker never exited after gate.open");
+            a.service_preprocess();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(a.pre_cache_path().is_some(), "Published did not attach CacheRef");
+        assert_eq!(a.pre_generation, gen_before_publish, "Published reset pre_generation");
+        assert_eq!(a.pre_revision, rev_before_publish, "Published reset pre_revision");
+        assert!(!a.celebrate, "Published double-celebrated after DisplayReady");
+        assert_eq!(a.pre_frames.r2_codes_sha256_hex(), early_mix_sha);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r2_item1_pipelined_pcm_decode_bit_identical() {
+        let tmp = std::env::temp_dir().join(format!("moosik_r2_pipe_dec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wav = tmp.join("stereo.wav");
+        // > 2 * DECODE_CANCEL_FRAMES (32,768) so pipelined mode engages!
+        let n = DECODE_CANCEL_FRAMES * 3 + 123;
+        let mut bytes = Vec::with_capacity(44 + n * 4);
+        let data_bytes = (n * 4) as u32;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&44_100u32.to_le_bytes());
+        bytes.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..n {
+            let t = i as f32 / 44_100.0;
+            let l = ((std::f32::consts::TAU * 330.0 * t).sin() * 20_000.0) as i16;
+            let r = ((std::f32::consts::TAU * 660.0 * t).cos() * 18_000.0) as i16;
+            bytes.extend_from_slice(&l.to_le_bytes());
+            bytes.extend_from_slice(&r.to_le_bytes());
+        }
+        std::fs::write(&wav, &bytes).unwrap();
+
+        // Serial reference decode
+        let f_ref = std::fs::File::open(&wav).unwrap();
+        let dec = rodio::Decoder::new(std::io::BufReader::new(f_ref)).unwrap();
+        let sr = dec.sample_rate();
+        let mut ref_digest = store::DecodedDigest::new("pcm-i16", 2, sr);
+        let mut ref_pair = Channels::new(true, n);
+        let mut ref_stats = StreamingPreStats::new(sr, n);
+        let mut it = dec;
+        loop {
+            let Some(s0) = it.next() else { break };
+            let Some(s1) = it.next() else { break };
+            ref_digest.push_i16(s0);
+            ref_digest.push_i16(s1);
+            let l = s0 as f32 / 32_768.0;
+            let r = s1 as f32 / 32_768.0;
+            ref_pair.push(&[l, r], 2);
+            ref_stats.push((l + r) / 2.0);
+        }
+        let ref_lr = ref_pair.take().unwrap();
+        let ref_dig = ref_digest.finish();
+        let (ref_wf, ref_an) = ref_stats.finalize();
+
+        // Pipelined decode (production helper)
+        let f_pipe = std::fs::File::open(&wav).unwrap();
+        let prog = Arc::new(AtomicUsize::new(0));
+        let abort = Arc::new(AtomicBool::new(false));
+        let (_mono, pipe_lr, pipe_sr, pipe_dig, pipe_stats) =
+            match decode_pcm_stream(f_pipe, true, &prog, &abort) {
+                Ok(v) => v,
+                Err(_) => panic!("decode_pcm_stream failed"),
+            };
+        let pipe_lr = pipe_lr.unwrap();
+        let (pipe_wf, pipe_an) = pipe_stats.finalize();
+
+        assert_eq!(pipe_sr, sr);
+        assert_eq!(pipe_dig, ref_dig, "DecodedDigest mismatch");
+        assert_eq!(pipe_lr.0.len(), ref_lr.0.len());
+        assert_eq!(pipe_lr.1.len(), ref_lr.1.len());
+        for (a, b) in pipe_lr.0.iter().zip(ref_lr.0.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "left sample mismatch");
+        }
+        for (a, b) in pipe_lr.1.iter().zip(ref_lr.1.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "right sample mismatch");
+        }
+        for (a, b) in pipe_wf.iter().zip(ref_wf.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "waveform mismatch");
+        }
+        assert_eq!(pipe_an.integrated_lufs.to_bits(), ref_an.integrated_lufs.to_bits());
+        assert_eq!(pipe_an.dr_score, ref_an.dr_score);
+        assert_eq!(pipe_an.peak_dbfs.to_bits(), ref_an.peak_dbfs.to_bits());
+        assert_eq!(pipe_an.clip_count, ref_an.clip_count);
+        assert_eq!(pipe_an.bpm.to_bits(), ref_an.bpm.to_bits());
+        assert_eq!(pipe_an.key_name, ref_an.key_name);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod r6_item3_tests {
+    use super::*;
+
+    fn uncached_path(w: &SpectrumWindow) -> Option<PathBuf> {
+        let track = w.current_path.as_ref()?;
+        Some(cache_path_for(
+            &w.analyzer.cache_dir(),
+            track,
+            w.bar_count,
+            w.fft_size,
+            w.pad_factor,
+            w.overlap,
+            &w.window_fn,
+            w.min_freq,
+            w.max_freq,
+            &w.bar_mapping,
+            &w.interp_mode,
+            w.analyzer.dsd_rate,
+            &w.analyzer.aslt_cfg,
+            w.analyzer.pre_fps,
+        ))
+    }
+
+    #[test]
+    fn r6_item3_cache_path_memo_distinguishes_neg_zero() {
+        let mut w = SpectrumWindow::new();
+        w.analyzer.cache_dir_override = Some(PathBuf::from("C:\\tmp\\r6_memo_test"));
+        w.current_path = Some(PathBuf::from("C:\\tmp\\song.flac"));
+        w.bar_mapping = BarMappingMode::Superlet;
+
+        // 1. min_freq: +0.0 vs -0.0
+        w.min_freq = 0.0;
+        let pos = w.current_cache_path().unwrap();
+        assert_eq!(Some(pos.clone()), uncached_path(&w));
+        w.min_freq = -0.0;
+        let neg = w.current_cache_path().unwrap();
+        assert_eq!(Some(neg.clone()), uncached_path(&w));
+        assert_ne!(pos, neg, "min_freq +0.0 and -0.0 must yield distinct cache stems");
+
+        // 2. max_freq: +0.0 vs -0.0
+        w.min_freq = 20.0;
+        w.max_freq = 0.0;
+        let pos = w.current_cache_path().unwrap();
+        w.max_freq = -0.0;
+        let neg = w.current_cache_path().unwrap();
+        assert_eq!(Some(neg.clone()), uncached_path(&w));
+        assert_ne!(pos, neg, "max_freq +0.0 and -0.0 must yield distinct cache stems");
+        w.max_freq = 20_000.0;
+
+        // 3. aslt_cfg floats & FreqScale::Blend / Lens
+        w.analyzer.aslt_cfg.q_ratio = 0.0;
+        let pos = w.current_cache_path().unwrap();
+        w.analyzer.aslt_cfg.q_ratio = -0.0;
+        let neg = w.current_cache_path().unwrap();
+        assert_eq!(Some(neg.clone()), uncached_path(&w));
+        assert_ne!(pos, neg, "q_ratio +0.0 and -0.0 must yield distinct cache stems");
+
+        w.analyzer.aslt_cfg.scale = freq_scale::FreqScale::Blend(0.0);
+        let pos = w.current_cache_path().unwrap();
+        w.analyzer.aslt_cfg.scale = freq_scale::FreqScale::Blend(-0.0);
+        let neg = w.current_cache_path().unwrap();
+        assert_eq!(Some(neg.clone()), uncached_path(&w));
+        assert_ne!(pos, neg, "FreqScale::Blend +0.0 and -0.0 must yield distinct cache stems");
+
+        w.analyzer.aslt_cfg.scale = freq_scale::FreqScale::Lens { tilt: 0.0, hz: 100.0, oct: 1.0, gain: 0.0 };
+        let pos = w.current_cache_path().unwrap();
+        w.analyzer.aslt_cfg.scale = freq_scale::FreqScale::Lens { tilt: -0.0, hz: 100.0, oct: 1.0, gain: 0.0 };
+        let neg = w.current_cache_path().unwrap();
+        assert_eq!(Some(neg.clone()), uncached_path(&w));
+        assert_ne!(pos, neg, "FreqScale::Lens +0.0 and -0.0 must yield distinct cache stems");
+
+        // 4. FFT overlap: +0.0 vs -0.0
+        w.bar_mapping = BarMappingMode::Cqt;
+        w.overlap = 0.0;
+        let pos = w.current_cache_path().unwrap();
+        w.overlap = -0.0;
+        let neg = w.current_cache_path().unwrap();
+        assert_eq!(Some(neg.clone()), uncached_path(&w));
+        assert_ne!(pos, neg, "overlap +0.0 and -0.0 must yield distinct cache stems");
+
+        // 5. TrueCqt frame_rate & bass_limit_s: +0.0 vs -0.0
+        let mut tc = cqt::Config::default();
+        tc.frame_rate = 0.0;
+        tc.bass_limit_s = Some(0.0);
+        w.bar_mapping = BarMappingMode::TrueCqt(tc);
+        let pos = w.current_cache_path().unwrap();
+        tc.bass_limit_s = Some(-0.0);
+        w.bar_mapping = BarMappingMode::TrueCqt(tc);
+        let neg = w.current_cache_path().unwrap();
+        assert_eq!(Some(neg.clone()), uncached_path(&w));
+        assert_ne!(pos, neg, "TrueCqt bass_limit_s +0.0 and -0.0 must yield distinct cache stems");
+    }
+
+    #[test]
+    fn r6_item3_lufs_cached_filter_bit_exact_and_streaming_differs() {
+        let sr = 48_000u32;
+        let w = (sr as f64 * 0.4) as usize; // 19,200 samples
+        // 1.2 s of 50 Hz bass sine + 1 kHz tone with amplitude step before window boundary
+        let total = w * 3;
+        let signal: Vec<f32> = (0..total)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                (0.7 * (2.0 * std::f64::consts::PI * 50.0 * t).sin()
+                    + 0.2 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()) as f32
+            })
+            .collect();
+
+        // A. Cached filter + reset_state() vs fresh KWeightFilter::new(sr): bit-identical.
+        let mut cached = KWeightFilter::new(sr);
+        let _ = cached.process(0.99); // dirty filter state before reset
+        cached.reset_state();
+        let mut fresh = KWeightFilter::new(sr);
+        let tail = &signal[total - w..];
+        let mean_sq_fresh: f64 = tail.iter().map(|&s| { let y = fresh.process(s) as f64; y * y }).sum::<f64>() / w as f64;
+        let mean_sq_cached: f64 = tail.iter().map(|&s| { let y = cached.process(s) as f64; y * y }).sum::<f64>() / w as f64;
+        let lufs_fresh = (-0.691 + 10.0 * mean_sq_fresh.log10()) as f32;
+        let lufs_cached = (-0.691 + 10.0 * mean_sq_cached.log10()) as f32;
+        assert_eq!(lufs_fresh.to_bits(), lufs_cached.to_bits(), "reset_state must match KWeightFilter::new bit-for-bit");
+
+        // B. Continuous streaming KWeightFilter vs zero-init window: prove they diverge
+        // due to non-zero IIR state z(t - W) entering the 400 ms window.
+        let mut stream = KWeightFilter::new(sr);
+        let mut streamed_tail = Vec::with_capacity(w);
+        for (idx, &s) in signal.iter().enumerate() {
+            let y = stream.process(s);
+            if idx >= total - w {
+                streamed_tail.push(y);
+            }
+        }
+        let mean_sq_stream: f64 = streamed_tail.iter().map(|&y| { let y = y as f64; y * y }).sum::<f64>() / w as f64;
+        let lufs_stream = (-0.691 + 10.0 * mean_sq_stream.log10()) as f32;
+        assert_ne!(
+            lufs_fresh.to_bits(),
+            lufs_stream.to_bits(),
+            "streaming K-weighting carries non-zero state across window boundary and is not bit-identical to zero-init"
+        );
+    }
+}
+
+#[cfg(test)]
+mod plot_look_tests {
+    use super::*;
+
+    /// The shapes one call paints, in order.
+    fn painted(f: impl Fn(&egui::Painter)) -> Vec<Shape> {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            f(&ctx.layer_painter(egui::LayerId::background()));
+        });
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn mags() -> Vec<f32> {
+        (0..64).map(|i| 0.1 + 0.8 * ((i as f32) * 0.3).sin().abs()).collect()
+    }
+
+    const RECT: Rect = Rect { min: Pos2::new(10.0, 20.0), max: Pos2::new(410.0, 220.0) };
+
+    #[test]
+    fn all_off_paints_exactly_what_the_plain_renderers_paint() {
+        let m = mags();
+        let pal = Palette::new(SpectrumPalette::Classic, Color32::WHITE);
+        let off = PlotLook::default();
+        let a = painted(|p| draw_line_look(p, &m, RECT, pal.line(), off, true));
+        let b = painted(|p| draw_line(p, &m, RECT, pal.line()));
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "Line with the look off");
+        // Filled, off: the flat wash and the stroke, nothing else.
+        let f = painted(|p| draw_filled(p, &m, RECT, &pal, off));
+        assert_eq!(f.len(), 2, "Filled with the look off: {} shapes", f.len());
+    }
+
+    #[test]
+    fn the_fill_is_a_gradient_to_nothing_at_the_floor_and_the_glow_sits_under_the_line() {
+        let m = mags();
+        let pal = Palette::new(SpectrumPalette::Classic, Color32::WHITE);
+        let on = PlotLook { fill: true, glow: true, soft_caps: true, cap_speed: 1.0 };
+        let s = painted(|p| draw_line_look(p, &m, RECT, pal.line(), on, true));
+        assert_eq!(s.len(), 3, "fill, glow, line");
+        let Shape::Mesh(fill) = &s[0] else { panic!("fill is not a mesh") };
+        assert_eq!(fill.vertices.len(), m.len() * 2);
+        for (k, v) in fill.vertices.iter().enumerate() {
+            if k % 2 == 1 {
+                assert_eq!(v.pos.y, RECT.bottom());
+                assert_eq!(v.color, Color32::TRANSPARENT, "the floor must be clear");
+            } else {
+                // Opacity in proportion to height: stronger the higher it is.
+                let h = (RECT.bottom() - v.pos.y) / RECT.height();
+                assert!((v.color.a() as f32 - 110.0 * h).abs() <= 1.0, "alpha {} at height {h}", v.color.a());
+            }
+        }
+        let Shape::Mesh(glow) = &s[1] else { panic!("glow is not a mesh") };
+        assert_eq!(glow.vertices.len(), m.len() * 3);
+        assert!(glow.vertices.iter().step_by(3).all(|v| v.color == Color32::TRANSPARENT), "glow edges must fade out");
+        assert!(matches!(s[2], Shape::Path(_)), "the line is drawn last, over the glow");
+        // An overlay of two channels keeps the glow but not the wash.
+        let o = painted(|p| draw_line_look(p, &m, RECT, Color32::RED, on, false));
+        assert_eq!(o.len(), 2);
+    }
+
+    #[test]
+    fn soft_caps_rise_at_once_and_fall_slowly_never_below_the_marker() {
+        let mut caps = Vec::new();
+        advance_soft_caps(&mut caps, &[0.2, 0.9], 0.016, 1.0, false);
+        assert_eq!(caps, vec![0.2, 0.9], "first frame copies the markers");
+        // Markers drop: caps fall at SOFT_CAP_FALL a second, not with them.
+        advance_soft_caps(&mut caps, &[0.0, 0.1], 0.1, 1.0, false);
+        assert!((caps[1] - (0.9 - SOFT_CAP_FALL * 0.1)).abs() < 1e-6, "cap {}", caps[1]);
+        assert!((caps[0] - (0.2 - SOFT_CAP_FALL * 0.1)).abs() < 1e-6);
+        // A marker above the cap takes it straight up.
+        advance_soft_caps(&mut caps, &[0.95, 0.1], 0.1, 1.0, false);
+        assert_eq!(caps[0], 0.95);
+        // Long enough and they rest on the markers, not under them.
+        for _ in 0..100 { advance_soft_caps(&mut caps, &[0.3, 0.1], 0.1, 1.0, false); }
+        assert_eq!(caps, vec![0.3, 0.1]);
+        // Animations off, or a marker that fades rather than falls: on the marker.
+        let mut c = vec![0.9];
+        advance_soft_caps(&mut c, &[0.2], 0.1, 0.0, false);
+        assert_eq!(c, vec![0.2]);
+        let mut c = vec![0.9];
+        advance_soft_caps(&mut c, &[0.2], 0.1, 1.0, true);
+        assert_eq!(c, vec![0.2]);
+    }
+
+    #[test]
+    fn soft_caps_glide_between_pixels() {
+        let cfg = PeakHoldConfig::default();
+        let at = |v: f32| -> f32 {
+            let s = painted(|p| draw_soft_caps(p, &[v], &[1.0], RECT, 0.0, &cfg));
+            let Shape::Mesh(m) = &s[0] else { panic!("caps are not a mesh") };
+            // The cap's bottom edge: the second band's lower vertices.
+            m.vertices[6].pos.y
+        };
+        let (a, b) = (at(0.5), at(0.5 + 0.25 / RECT.height()));
+        assert!((a - b - 0.25).abs() < 1e-3, "a quarter-point move must show as one: {a} → {b}");
+    }
+
+    #[test]
+    fn the_look_is_on_by_default_and_follows_the_animation_switch() {
+        let mut v = crate::shell::VisualSettings::default();
+        let l = v.plot_look();
+        assert!(l.fill && l.glow && l.soft_caps);
+        assert_eq!(l.cap_speed, 1.0);
+        v.duration_scale = 2.0;
+        assert_eq!(v.plot_look().cap_speed, 0.5, "twice the duration, half the speed");
+        v.animations = false;
+        assert_eq!(v.plot_look().cap_speed, 0.0);
+    }
+}
+
+/// Before/after pictures of the plot's look (1.6.4 r7): each style with the
+/// look off and on, headless wgpu, saved as PNG to `MOOSIK_PLOT_SHOTS`.
+#[cfg(test)]
+#[test]
+#[ignore = "writes PNG screenshots; run by exact name"]
+fn plot_look_shots() {
+    let Ok(dir) = std::env::var("MOOSIK_PLOT_SHOTS") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = 512;
+    // A music-like shape: a falling slope with a few peaks.
+    let mags: Vec<f32> = (0..n).map(|i| {
+        let x = i as f32 / n as f32;
+        let bumps = 0.18 * (x * 40.0).sin().abs() * (1.0 - x) + 0.12 * (x * 9.0 + 1.0).sin().max(0.0);
+        (0.85 - 0.6 * x + bumps).clamp(0.02, 0.98)
+    }).collect();
+    let caps: Vec<f32> = mags.iter().enumerate().map(|(i, &v)| (v + 0.06 + 0.04 * ((i as f32) * 0.7).sin()).min(1.0)).collect();
+    let alphas = vec![1.0; n];
+    let pal = Palette::new(SpectrumPalette::Classic, Color32::WHITE);
+    let cfg = PeakHoldConfig::default();
+    for (name, look) in [("off", PlotLook::default()), ("on", PlotLook { fill: true, glow: true, soft_caps: true, cap_speed: 1.0 })] {
+        for style in ["line", "filled", "bars"] {
+            let (m, c, a, cfg) = (mags.clone(), caps.clone(), alphas.clone(), cfg.clone());
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(900.0, 360.0))
+                .wgpu()
+                .build(move |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(14, 14, 18))).show(ctx, |ui| {
+                        let rect = ui.max_rect().shrink(16.0);
+                        let p = ui.painter();
+                        match style {
+                            "line" => draw_line_look(p, &m, rect, pal.line(), look, true),
+                            "filled" => draw_filled(p, &m, rect, &pal, look),
+                            _ => {
+                                draw_bars(p, &m, rect, 1.0, &pal);
+                                if look.soft_caps { draw_soft_caps(p, &c, &a, rect, 1.0, &cfg) } else { draw_peak_hold(p, &c, &a, rect, 1.0, &cfg) }
+                            }
+                        }
+                    });
+                });
+            h.run();
+            let img = h.render().expect("render");
+            img.save(dir.join(format!("{style}_{name}.png"))).unwrap();
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn replaygain_reuses_a_measurement_only_for_its_own_track() {
+    let mut w = SpectrumWindow::new_fresh_profile();
+    let a = crate::Track::stub(PathBuf::from("replaygain-a.flac"));
+    let b = crate::Track::stub(PathBuf::from("replaygain-b.flac"));
+    w.current_path = Some(a.path.clone());
+    w.track_analysis = Some(TrackAnalysis {
+        integrated_lufs: -12.0,
+        dr_score: 0,
+        peak_dbfs: -3.0,
+        clip_count: 0,
+        clip_positions: Default::default(),
+        bpm: 0.0,
+        key_name: String::new(),
+        loudness_history: Default::default(),
+    });
+    let rg = crate::RgSettings { mode: crate::RgMode::Track, prevent_clip: true };
+    let previous = rg.gain_for(&a, w.track_analysis.as_ref());
+    let repeated = rg.gain_for(&a, w.track_analysis_for(&a.path));
+    assert_ne!(previous, 1.0, "the fixture must exercise a measured adjustment");
+    assert_eq!(repeated.to_bits(), previous.to_bits());
+    assert_eq!(rg.gain_for(&b, w.track_analysis_for(&b.path)), 1.0);
 }

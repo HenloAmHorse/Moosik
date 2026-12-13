@@ -39,16 +39,29 @@ pub(super) struct Fetch {
     /// It is on the playlist; it is all in.
     listed: bool,
     audio_in: bool,
+    /// How fast it arrives (bytes a second, audio and video together).
+    rate: youtube::direct::Rate,
+    speed: Option<f64>,
 }
 
 /// How much of a song must be in before it plays while the rest arrives:
-/// about 45 s of YouTube's Opus, which a slow line still outruns.
-const START_BYTES: u64 = 768 << 10;
+/// about 8 s of YouTube's Opus. The rest comes at over a megabyte a second
+/// on a slow line (1.6.4, measured), some 60 times faster than it plays.
+const START_BYTES: u64 = 128 << 10;
+
+/// A result under the pointer this long is looked at ahead (1.6.4), so Play
+/// starts without yt-dlp's few seconds.
+const LOOK_AHEAD: std::time::Duration = std::time::Duration::from_millis(350);
 
 #[derive(Default)]
 pub(super) struct Yt {
     /// Library shows YouTube in place of the playlist.
     pub(super) open: bool,
+    /// A song came in: prune once at the end of this frame's tick, not once
+    /// per song (Queue all can bring many cached ones in one frame).
+    pub(super) prune_due: bool,
+    /// The result under the pointer, and since when.
+    hover: Option<(String, Instant)>,
     music: bool,
     query: String,
     searching: Option<Chan<Result<Vec<Hit>, String>>>,
@@ -95,8 +108,19 @@ pub(super) struct Yt {
     pub(super) current: Option<Info>,
     /// Cached songs kept with Save this session.
     saved: std::collections::HashSet<PathBuf>,
+    /// A Save in flight: the song, where it came from, and the copy's
+    /// result from its thread (the copies never run on the UI thread).
+    saving: Option<(PathBuf, Info, Chan<Result<PathBuf, String>>)>,
     /// Results whose audio is cached (they play at once), as of when.
     cached: Option<(std::collections::HashSet<String>, Instant)>,
+}
+
+#[cfg(test)]
+impl Yt {
+    pub(super) fn clear_video_for_test(&mut self) {
+        self.video = None;
+        self.video_checked = Some(None);
+    }
 }
 
 
@@ -208,7 +232,10 @@ impl MoosikApp {
             }
             for (b, name) in youtube::BROWSERS.iter().zip(["Firefox", "Edge", "Chrome", "Brave"]) {
                 let on = self.appearance.youtube_sign_in.as_deref() == Some(*b);
-                if ui.selectable_label(on, name).on_hover_text(format!("Use the YouTube account you are signed in to in {name}")).clicked() {
+                if ui.selectable_label(on, name)
+                    .on_hover_ui(|ui| { ui.label(format!("Use the YouTube account you are signed in to in {name}")); })
+                    .clicked()
+                {
                     pick = Some(Some(b.to_string()));
                 }
             }
@@ -240,14 +267,23 @@ impl MoosikApp {
                 }
             }
             ui.end_row();
-            changed |= ui.checkbox(&mut self.appearance.video_listen, "Behind Listen").changed();
-            changed |= ui.checkbox(&mut self.appearance.video_spectrum, "Behind the spectrum").changed();
+            ui.label("Keep the last");
+            let k = ui.add(egui::DragValue::new(&mut self.appearance.youtube_videos_kept).range(1..=200))
+                .on_hover_text("Videos played from YouTube kept on this computer, the latest first; an older one comes back with Get video. Videos you download are not counted.");
+            ui.label("videos");
+            if k.drag_stopped() || k.lost_focus() || (k.changed() && !k.dragged()) {
+                changed = true;
+                self.youtube_prune();
+            }
+            ui.end_row();
+            changed |= crate::panels::toggle(ui, &mut self.appearance.video_listen, "Behind Listen").changed();
+            changed |= crate::panels::toggle(ui, &mut self.appearance.video_spectrum, "Behind the spectrum").changed();
             ui.end_row();
             let b = ui.add(egui::Slider::new(&mut self.appearance.video_brightness, 0.1..=1.0).text("Brightness").show_value(false));
             // Saved when let go, not on every step of a drag.
             changed |= b.drag_stopped() || (b.changed() && !b.dragged());
             ui.end_row();
-            if ui.checkbox(&mut self.appearance.video_software, "Decode on the processor")
+            if crate::panels::toggle(ui, &mut self.appearance.video_software, "Decode on the processor")
                 .on_hover_text("Leave the graphics card out of it, if videos look wrong; it costs more of the processor")
                 .changed()
             {
@@ -284,7 +320,9 @@ impl MoosikApp {
     }
 
     pub(super) fn tick_youtube(&mut self, ctx: &egui::Context) {
-        let tools = self.yt_tools();
+        self.tick_save(ctx);
+        // Worked out only when asked for: this runs every frame.
+        let tools = || youtube::install::dir(&moosik_dir());
         let yt = &mut self.shell.yt;
         // An idle window does not redraw, so work in flight asks to be looked
         // at again: a fetch can finish while another mode is on screen.
@@ -297,11 +335,11 @@ impl MoosikApp {
         let eager_versions = false;
         let check_tools = eager_versions || yt.want_versions || yt.open || yt.install.is_some();
         if check_tools && yt.installed.is_none() {
-            yt.installed = Some(youtube::install::installed(&tools));
+            yt.installed = Some(youtube::install::installed(&tools()));
         }
         if check_tools && yt.installed == Some(true) && yt.version_line.is_none() && yt.versions.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
-            let t = tools.clone();
+            let t = tools();
             let _ = std::thread::Builder::new().name("yt-versions".into()).spawn(move || {
                 let _ = tx.send(youtube::install::versions(&t));
             });
@@ -319,8 +357,9 @@ impl MoosikApp {
             yt.install = None;
             yt.installed = None;
             yt.version_line = None;
-            if let Err(e) = r {
-                yt.error = Some(e);
+            match r {
+                Ok(()) => youtube::OUTDATED.store(false, Ordering::Relaxed),
+                Err(e) => yt.error = Some(e),
             }
         }
         if let Some((_, rx)) = &yt.signing
@@ -392,11 +431,22 @@ impl MoosikApp {
                 }
             }
         }
+        for f in &mut self.shell.yt.fetches {
+            let bytes = f.progress.iter().map(|p| p.done.load(Ordering::Relaxed)).sum();
+            f.speed = f.rate.note(bytes);
+        }
+        // The next song waiting is looked at while this one arrives.
+        if let Some(next) = self.shell.yt.waiting.front().cloned() {
+            self.youtube_look_ahead(&next);
+        }
         // Queue all: the next song once the last one's audio is in (cached
         // ones come at once, so several may go in one frame).
         while !self.shell.yt.fetches.iter().any(|f| f.then == Then::Queue && f.video_for.is_none() && !f.audio_in) {
             let Some(hit) = self.shell.yt.waiting.pop_front() else { break };
             self.youtube_fetch(&hit, Then::Queue);
+        }
+        if std::mem::take(&mut self.shell.yt.prune_due) {
+            self.youtube_prune();
         }
     }
 
@@ -452,6 +502,7 @@ impl MoosikApp {
                     self.youtube_note_video(&song, asked);
                 }
                 self.shell.yt.video_checked = None;
+                self.youtube_prune();
             }
         }
     }
@@ -462,6 +513,9 @@ impl MoosikApp {
         for t in self.playlist.iter_mut().filter(|t| t.path == file) {
             *t = crate::Track::load(file.to_path_buf());
         }
+        // Chords, beats and lanes tried before it was all in start again.
+        self.shell.chord_ai.forget(file);
+        self.spectrum_window.whole_track.forget_lanes(file);
         self.spectrum_window.track_ready(file);
     }
 
@@ -508,7 +562,7 @@ impl MoosikApp {
                 if let Some(dest) = self.youtube_arrived(audio, got.info.clone(), Then::Download)
                     && let Some(v) = &got.video
                 {
-                    match std::fs::copy(v, dest.with_extension("video.webm")) {
+                    match link_or_copy(v, &dest.with_extension("video.webm")) {
                         Ok(_) => self.youtube_note_video(&dest, f.height),
                         Err(e) => self.set_transient(format!("Could not keep the video: {e}")),
                     }
@@ -525,13 +579,15 @@ impl MoosikApp {
     }
 
     /// Play the current song's video along with it, if it has one, and
-    /// hand over its latest picture.
-    pub(crate) fn video_frame(&mut self, ctx: &egui::Context) -> Option<crate::video::Shown> {
-        self.shell.yt.shown = self.video_picture(ctx);
+    /// hand over its latest picture. When `occluded` is true, decoding and
+    /// frame uploads pause so covered windows spend 0% GPU VideoDecode while
+    /// keeping the last uploaded texture intact for taskbar previews.
+    pub(crate) fn video_frame(&mut self, ctx: &egui::Context, occluded: bool) -> Option<crate::video::Shown> {
+        self.shell.yt.shown = self.video_picture(ctx, occluded);
         self.shell.yt.shown
     }
 
-    fn video_picture(&mut self, ctx: &egui::Context) -> Option<crate::video::Shown> {
+    fn video_picture(&mut self, ctx: &egui::Context, occluded: bool) -> Option<crate::video::Shown> {
         let song = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
         if self.shell.yt.video_checked.as_ref() != Some(&song) {
             let file = song.as_deref().and_then(crate::video::beside);
@@ -549,16 +605,6 @@ impl MoosikApp {
                 self.youtube_cover_for(p);
             }
             self.shell.yt.current = song.as_deref().and_then(|p| youtube::store::lookup(&youtube::store::file(&moosik_dir()), p));
-            // Lyrics are looked for unasked (a setting, on at first): Listen
-            // shows them and theater has them as subtitles. A song with no
-            // artist to go by is left to the button.
-            if self.appearance.lyrics_auto
-                && let Some(t) = self.current_index.and_then(|i| self.playlist.get(i))
-                && t.artist != "Unknown Artist"
-            {
-                let tref = lyrics::ui::TrackRef { path: &t.path, title: &t.title, artist: &t.artist, album: &t.album, duration: t.duration };
-                self.lyrics_window.find_if_missing(tref);
-            }
             self.shell.yt.video_checked = Some(song);
         }
         if let Some((p, rx)) = &self.shell.yt.cover_job
@@ -577,25 +623,29 @@ impl MoosikApp {
             self.set_transient(format!("The music video cannot be shown: {e}"));
             self.shell.yt.video = None;
         }
-        // Decoding only while the picture shows: the Library, say, hides it,
-        // and a fifth of a core for nothing adds up.
+        // Decoding only while the picture shows: the Library or a fully
+        // occluded window hides it, and a fifth of a core + GPU decode for
+        // nothing adds up.
         let v = &self.appearance.visual;
         let listen = v.modern && v.mode == UiMode::Listen && (self.shell.theater || self.appearance.video_listen);
-        let seen = listen || (self.spectrum_window.open && self.appearance.video_spectrum);
+        let seen = !occluded && (listen || (self.spectrum_window.open && self.appearance.video_spectrum));
         let (v, tex) = self.shell.yt.video.as_mut()?;
         if seen {
             v.follow(pos);
-        }
-        if let Some(f) = v.take() {
-            self.shell.yt.video_content = f.content;
-            let img = f.image;
-            match tex {
-                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                None => {
-                    *tex = Some(ctx.load_texture("music-video", img, egui::TextureOptions::LINEAR));
-                    self.shell.yt.video_since = Some(Instant::now());
+            if let Some(f) = v.take() {
+                self.shell.yt.video_content = f.content;
+                let img = v.hand_over(f.image);
+                match tex {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => {
+                        *tex = Some(ctx.load_texture("music-video", img, egui::TextureOptions::LINEAR));
+                        self.shell.yt.video_since = Some(Instant::now());
+                    }
                 }
             }
+        }
+        if (!playing && tex.is_some()) || !seen {
+            v.trim_idle_buffers();
         }
         if playing && seen {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
@@ -636,28 +686,72 @@ impl MoosikApp {
         Some(if t > 0 { d as f32 / t as f32 } else { 0.0 })
     }
 
-    /// The current song came from YouTube and is only in the cache.
+    /// The current song came from YouTube and is only in the cache, and is
+    /// all in: not while it (or its video) still downloads, which would save
+    /// a part file or leave the video out, nor while a Save runs.
     pub(super) fn can_save_current(&self) -> bool {
         let Some(song) = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| &t.path) else { return false };
-        self.shell.yt.current.is_some() && !self.shell.yt.saved.contains(song) && song.starts_with(youtube::cache_dir(&moosik_dir()))
+        self.shell.yt.current.is_some()
+            && self.shell.yt.saving.is_none()
+            && !self.shell.yt.saved.contains(song)
+            && song.starts_with(youtube::cache_dir(&moosik_dir()))
+            && !youtube::stream::downloading(song)
+            && self.current_video_fetch().is_none()
+    }
+
+    /// A Save of the current song is copying.
+    pub(super) fn saving_current(&self) -> bool {
+        let song = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| &t.path);
+        self.shell.yt.saving.as_ref().is_some_and(|(s, _, _)| Some(s) == song)
     }
 
     /// Keep the current cached YouTube song in the downloads folder, with
-    /// its video and cover, as Download would have.
+    /// its video and cover, as Download would have. The copies (a music
+    /// video can be hundreds of MB) run on a thread; `tick_save` collects.
     pub(super) fn save_current(&mut self) {
+        if !self.can_save_current() {
+            return;
+        }
         let Some(song) = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone()) else { return };
         let Some(info) = self.shell.yt.current.clone() else { return };
         let folder = self.yt_downloads();
-        match youtube::keep(&song, &info, &folder) {
-            Ok(dest) => {
-                let _ = youtube::store::record(&youtube::store::file(&moosik_dir()), &dest, &info);
-                if let Some(v) = crate::video::beside(&song)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s, i) = (song.clone(), info.clone());
+        let spawned = std::thread::Builder::new().name("yt-save".into()).spawn(move || {
+            crate::background_thread();
+            let r = youtube::keep(&s, &i, &folder).inspect(|dest| {
+                if let Some(v) = crate::video::beside(&s)
                     && let Some(ext) = v.extension().and_then(|e| e.to_str())
                 {
                     let _ = std::fs::copy(&v, dest.with_extension(format!("video.{ext}")));
                 }
+            });
+            let _ = tx.send(r);
+        });
+        match spawned {
+            Ok(_) => self.shell.yt.saving = Some((song, info, rx)),
+            Err(e) => self.set_transient(format!("Could not save {}: {e}", info.title)),
+        }
+    }
+
+    /// Collect a finished Save.
+    fn tick_save(&mut self, ctx: &egui::Context) {
+        let Some((_, _, rx)) = &self.shell.yt.saving else { return };
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the copy stopped".into()),
+        };
+        let Some((song, info, _)) = self.shell.yt.saving.take() else { return };
+        match r {
+            Ok(dest) => {
+                let _ = youtube::store::record(&youtube::store::file(&moosik_dir()), &dest, &info);
                 self.shell.yt.saved.insert(song);
-                self.set_transient(format!("Saved {} to {}", info.title, folder.display()));
+                let folder = dest.parent().map(|f| f.display().to_string()).unwrap_or_default();
+                self.set_transient(format!("Saved {} to {folder}", info.title));
             }
             Err(e) => self.set_transient(format!("Could not save {}: {e}", info.title)),
         }
@@ -676,6 +770,40 @@ impl MoosikApp {
 
     /// The cached files to keep: the playlist's songs, their videos, covers
     /// and saved lyrics.
+    /// Trim the cache: audio to its budget, videos to the latest few (the
+    /// playing song's spared).
+    fn youtube_prune(&mut self) {
+        let dir = youtube::cache_dir(&moosik_dir());
+        let gone = youtube::prune(&dir, &self.youtube_keep(), youtube::CACHE_BYTES);
+        // Their records go too (downloads live outside the cache and stay).
+        if let Err(e) = youtube::store::forget(&youtube::store::file(&moosik_dir()), &gone) {
+            crate::mlog!("yt      records not saved: {e}");
+        }
+        let n = self.appearance.youtube_videos_kept as usize;
+        let song = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
+        let playing: Vec<PathBuf> = song.iter().map(|p| p.with_extension("video.webm")).collect();
+        youtube::prune_videos(&dir, &playing, n);
+        // Analyses keep to the same count as videos, and go with their song.
+        let forget: Vec<PathBuf> = gone.into_iter().chain(youtube::songs_past(&dir, n)).filter(|p| Some(p) != song.as_ref()).collect();
+        self.youtube_forget_analyses(&forget);
+    }
+
+    /// Let go every analysis of these YouTube songs. Shown or pinned ones stay.
+    pub(super) fn youtube_forget_analyses(&mut self, songs: &[PathBuf]) {
+        if songs.is_empty() {
+            return;
+        }
+        let Some(st) = self.spectrum_window.analyzer.store() else { return };
+        let Ok(stems) = st.stems() else { return };
+        let prefixes: Vec<String> = songs.iter().map(|p| format!("{}_", crate::spectrum::store::path_prefix(p))).collect();
+        for stem in stems.iter().filter(|s| prefixes.iter().any(|p| s.starts_with(p))) {
+            let r = st.evict_stem(stem);
+            if r.heads_removed > 0 {
+                crate::mlog!("yt      analysis {stem} let go");
+            }
+        }
+    }
+
     pub(super) fn youtube_keep(&self) -> Vec<PathBuf> {
         self.playlist.iter().flat_map(|t| [t.path.clone(), t.path.with_extension("video.webm"), youtube::cover_path(&t.path), t.path.with_extension("lrc")]).collect()
     }
@@ -705,13 +833,14 @@ impl MoosikApp {
                 if t.duration.is_none() {
                     t.duration = info.duration.map(std::time::Duration::from_secs_f32);
                 }
+                self.forget_queue_undo();
                 self.playlist.push(t);
                 if then == Then::Play {
                     self.play_index(self.playlist.len() - 1);
                 }
             }
         }
-        youtube::prune(&youtube::cache_dir(&moosik_dir()), &self.youtube_keep(), youtube::CACHE_BYTES);
+        self.shell.yt.prune_due = true;
         Some(path)
     }
 
@@ -803,7 +932,7 @@ impl MoosikApp {
         let want = self.appearance.video_height;
         if cached.is_file() && crate::video::webm_height(&cached).is_some_and(|h| h >= want) {
             // Copied: the cached song it belongs to may still want it.
-            match std::fs::copy(&cached, song.with_extension("video.webm")) {
+            match link_or_copy(&cached, &song.with_extension("video.webm")) {
                 Ok(_) => self.shell.yt.video_checked = None,
                 Err(e) => self.set_transient(format!("Could not keep the video: {e}")),
             }
@@ -829,6 +958,15 @@ impl MoosikApp {
         }
     }
 
+    /// Look at `hit` ahead, as Play would fetch it now.
+    fn youtube_look_ahead(&self, hit: &Hit) {
+        if self.shell.yt.installed != Some(true) {
+            return;
+        }
+        let video = self.appearance.youtube_video.then_some(self.appearance.video_height);
+        youtube::direct::prefetch(&self.yt_tools(), youtube::direct::Key { id: hit.id.clone(), music: hit.music, audio: true, video });
+    }
+
     /// Start fetching a result's audio (and with `with_video` its video,
     /// in the same run), or with `video_for` the video alone, for the song
     /// already at that path.
@@ -848,7 +986,54 @@ impl MoosikApp {
             });
             let _ = tx.send(Msg::Done(r));
         });
-        self.shell.yt.fetches.push(Fetch { hit: hit.clone(), then, with_video, video_for, progress, height, cancel, rx, audio: None, listed: false, audio_in: false });
+        self.shell.yt.fetches.push(Fetch { hit: hit.clone(), then, with_video, video_for, progress, height, cancel, rx, audio: None, listed: false,
+            audio_in: false, rate: Default::default(), speed: None });
+    }
+
+    /// How far an install or update is: which of the two downloads, its
+    /// megabytes, and Cancel.
+    fn youtube_install_bar(&self, ui: &mut egui::Ui, width: f32, size: f32) {
+        let Some((state, cancel, _)) = &self.shell.yt.install else { return };
+        let (what, d, t) = state.lock().map(|g| g.clone()).unwrap_or_default();
+        let q = if t > 0 { d as f32 / t as f32 } else { 0.0 };
+        let step = match what.as_str() { "yt-dlp" => " (1 of 2)", "Deno" => " (2 of 2)", _ => "" };
+        let text = if what.is_empty() {
+            "Starting…".to_string()
+        } else if t > 0 && d >= t {
+            format!("{what}{step}: unpacking…")
+        } else {
+            format!("{what}{step} {:.1} / {:.1} MB", d as f32 / 1e6, t as f32 / 1e6)
+        };
+        ui.horizontal(|ui| {
+            ui.add(egui::ProgressBar::new(q).desired_width(width).text(RichText::new(text).size(size)));
+            if ui.small_button("Cancel").clicked() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    /// An orange bar across the top of the window while yt-dlp cannot read
+    /// YouTube: nothing from YouTube plays until it is updated.
+    pub(super) fn youtube_outdated_banner(&mut self, ctx: &egui::Context) {
+        if !youtube::OUTDATED.load(Ordering::Relaxed) {
+            return;
+        }
+        let orange = Color32::from_rgb(0xe0, 0x7a, 0x10);
+        let frame = egui::Frame::NONE.fill(orange).inner_margin(Margin::symmetric(20, 10));
+        egui::TopBottomPanel::top("yt_outdated").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("⚠  yt-dlp needs updating").size(16.0).strong().color(Color32::WHITE));
+                ui.label(RichText::new("YouTube changed, so YouTube songs and videos can't download until it is updated.").size(13.0).color(Color32::WHITE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.shell.yt.install.is_some() {
+                        self.youtube_install_bar(ui, 280.0, 12.0);
+                    } else if ui.add(egui::Button::new(RichText::new("Update now").size(14.0).strong().color(orange)).fill(Color32::WHITE)).clicked() {
+                        self.youtube_install();
+                    }
+                });
+            });
+        });
     }
 
     fn youtube_install(&mut self) {
@@ -988,7 +1173,7 @@ impl MoosikApp {
             self.youtube_setup(ui, tok, accent);
             return;
         }
-        let edit = ui.add(egui::TextEdit::singleline(&mut self.shell.yt.query)
+        let edit = ui.add(egui::TextEdit::singleline(&mut self.shell.yt.query).id(egui::Id::new("shell_yt_search"))
             .hint_text(if self.shell.yt.music { "Search YouTube Music songs…" } else { "Search YouTube…" })
             .desired_width(f32::INFINITY));
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1013,18 +1198,43 @@ impl MoosikApp {
                 self.shell.yt.query = q;
                 self.youtube_search();
             } else if clear {
-                self.appearance.youtube_recent.clear();
-                save_appearance(&moosik_dir(), &self.appearance);
+                self.clear_youtube_recent();
             }
         }
         ui.add_space(6.0);
         let small = 11.5;
+        let skel = self.appearance.visual.skeletons;
+        let glow = super::skeleton::glow(ui.visuals().dark_mode);
         if self.shell.yt.searching.is_some() {
             ui.label(RichText::new("Searching…").size(small).color(tok.dim));
+            // Rows in waiting, the shape of what is coming.
+            if skel && self.shell.yt.hits.is_empty() {
+                let ph = super::skeleton::phase(ui.ctx(), self.skeleton_motion());
+                for k in 0..((ui.available_height() / 44.0) as usize).clamp(1, 8) {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+                    super::skeleton::result_row(ui.painter(), r, Vec2::new(64.0, 36.0), tok.chip, glow, ph, k);
+                }
+            }
         } else if let Some(e) = &self.shell.yt.error {
             ui.label(RichText::new(e.as_str()).size(small).color(Color32::from_rgb(220, 110, 110)));
         } else if self.shell.yt.searched.is_some() && self.shell.yt.hits.is_empty() {
-            ui.label(RichText::new("Nothing found.").size(small).color(tok.dim));
+            if skel {
+                let mut clear = false;
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    super::skeleton::empty_state(ui, super::skeleton::Picture::Search, "Nothing found", tok.dim, accent);
+                    ui.label(RichText::new("Try fewer or other words.").size(12.0).color(tok.faint));
+                    ui.add_space(8.0);
+                    clear = ui.button("Clear the search").clicked();
+                });
+                if clear {
+                    self.shell.yt.query.clear();
+                    self.shell.yt.searched = None;
+                    ui.memory_mut(|m| m.request_focus(egui::Id::new("shell_yt_search")));
+                }
+            } else {
+                ui.label(RichText::new("Nothing found.").size(small).color(tok.dim));
+            }
         }
         // Signed in: your own lists, a click away.
         if youtube::signed_in() && self.shell.yt.query.trim().is_empty() {
@@ -1074,6 +1284,9 @@ impl MoosikApp {
         let ready = self.shell.yt.cached.as_ref().map(|(c, _)| c);
         let mut act: Option<(Hit, Option<Then>)> = None;
         let mut radio: Option<Hit> = None;
+        let mut under: Option<Hit> = None;
+        let motion = self.skeleton_motion();
+        let mut shimmer: Option<Option<f32>> = None;
         egui::ScrollArea::vertical().id_salt("yt_hits").auto_shrink([false, false])
             .max_height((ui.available_height() - footer).max(40.0)).show(ui, |ui| {
                 for hit in &self.shell.yt.hits {
@@ -1082,12 +1295,20 @@ impl MoosikApp {
                     let hovered = ui.rect_contains_pointer(r);
                     if hovered {
                         ui.painter().rect_filled(r, 8, tok.chip);
+                        if fetch.is_none() && !ready.is_some_and(|s| s.contains(&hit.id)) {
+                            under = Some(hit.clone());
+                        }
                     }
                     let buttons = 4.0 * 62.0;
                     let thumb = Rect::from_min_size(r.left_top() + Vec2::new(6.0, 4.0), Vec2::new(64.0, 36.0));
                     match self.shell.yt.thumbs.get(&hit.id) {
                         Some(Some(t)) => {
                             egui::Image::new(t).corner_radius(4).paint_at(ui, thumb);
+                        }
+                        // Not fetched yet: a shimmer in its place.
+                        None if skel && self.shell.yt.thumbs_rx.is_some() && ui.is_rect_visible(thumb) => {
+                            let ph = *shimmer.get_or_insert_with(|| super::skeleton::phase(ui.ctx(), motion));
+                            super::skeleton::bar(ui.painter(), thumb, 4, tok.chip, glow, ph);
                         }
                         _ => {
                             ui.painter().rect_filled(thumb, 4, tok.chip);
@@ -1133,7 +1354,11 @@ impl MoosikApp {
                                 Then::Queue => "Adding",
                                 Then::Download => "Downloading",
                             };
-                            bui.add(egui::ProgressBar::new(q).desired_width(110.0).text(RichText::new(what).size(10.5)));
+                            let label = match f.speed {
+                                Some(s) if q < 1.0 => format!("{what} · {}", speed_text(s)),
+                                _ => what.to_string(),
+                            };
+                            bui.add(egui::ProgressBar::new(q).desired_width(140.0).text(RichText::new(label).size(10.5)));
                         }
                         None => {
                             if bui.small_button("Radio").on_hover_text("More like this: YouTube's mix from this one").clicked() {
@@ -1149,6 +1374,20 @@ impl MoosikApp {
                     }
                 }
             });
+        match (under, &self.shell.yt.hover) {
+            (Some(h), Some((id, since))) if *id == h.id => {
+                if since.elapsed() >= LOOK_AHEAD {
+                    self.youtube_look_ahead(&h);
+                } else {
+                    ui.ctx().request_repaint_after(LOOK_AHEAD.saturating_sub(since.elapsed()));
+                }
+            }
+            (Some(h), _) => {
+                self.shell.yt.hover = Some((h.id, Instant::now()));
+                ui.ctx().request_repaint_after(LOOK_AHEAD);
+            }
+            (None, _) => self.shell.yt.hover = None,
+        }
         if let Some(h) = radio {
             self.youtube_radio(&h);
         }
@@ -1166,7 +1405,7 @@ impl MoosikApp {
             let line = self.shell.yt.version_line.clone().unwrap_or_else(|| "…".into());
             ui.label(RichText::new(line).size(10.5).color(tok.faint));
             if self.shell.yt.install.is_some() {
-                ui.label(RichText::new("Updating…").size(10.5).color(tok.dim));
+                self.youtube_install_bar(ui, 200.0, 10.5);
             } else if ui.small_button("Update").on_hover_text("Get the latest yt-dlp and Deno (YouTube changes often break older yt-dlp)").clicked() {
                 self.youtube_install();
             }
@@ -1202,7 +1441,7 @@ impl MoosikApp {
                     _ => "cookies.txt",
                 };
                 let r = ui.add(egui::Button::new(RichText::new("● Signed in").size(11.5).color(accent)).frame(false))
-                    .on_hover_text(format!("Through {via}. Click to sign out"));
+                    .on_hover_ui(|ui| { ui.label(format!("Through {via}. Click to sign out")); });
                 if r.clicked() {
                     if std::path::Path::new(&s) == own {
                         youtube::window::sign_out(&self.yt_tools());
@@ -1250,18 +1489,7 @@ impl MoosikApp {
             body(ui, "Audio stays as YouTube delivers it (Opus or AAC) and is marked lossy. YouTube's terms limit downloading: use this for what you have the right to play or keep. Nothing behind a paywall or DRM is available.");
             ui.add_space(10.0);
             match &self.shell.yt.install {
-                Some((state, cancel, _)) => {
-                    let (what, d, t) = state.lock().map(|g| g.clone()).unwrap_or_default();
-                    let q = if t > 0 { d as f32 / t as f32 } else { 0.0 };
-                    let cancel = cancel.clone();
-                    ui.horizontal(|ui| {
-                        ui.add(egui::ProgressBar::new(q).desired_width(260.0)
-                            .text(RichText::new(format!("{} {:.1} / {:.1} MB", if what.is_empty() { "Starting" } else { &what }, d as f32 / 1e6, t as f32 / 1e6)).size(11.0)));
-                        if ui.small_button("Cancel").clicked() {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    });
-                }
+                Some(_) => self.youtube_install_bar(ui, 260.0, 11.0),
                 None => {
                     if ui.add(egui::Button::new(RichText::new(format!("Get yt-dlp and Deno ({} MB)", youtube::install::ABOUT_DOWNLOAD_MB)).color(accent))).clicked() {
                         self.youtube_install();
@@ -1342,5 +1570,66 @@ impl super::ShellState {
     pub(crate) fn yt_show(&mut self, hits: Vec<Hit>, searched: &str) {
         self.yt.hits = hits;
         self.yt.searched = Some(searched.into());
+    }
+}
+
+/// A download speed as people read it.
+fn speed_text(bytes_per_s: f64) -> String {
+    if bytes_per_s >= 1e6 { format!("{:.1} MB/s", bytes_per_s / 1e6) } else { format!("{:.0} KB/s", bytes_per_s / 1e3) }
+}
+
+/// A second name for a video on the same disk (instant, no space), else a
+/// copy. Videos are never written in place, so the two names cannot diverge;
+/// pruning the cache removes only its own name.
+fn link_or_copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+}
+
+#[cfg(test)]
+mod r7_save_tests {
+    use super::*;
+
+    /// r7 threads (4): Save is offered only once the song is all in, copies
+    /// on a thread (the UI only collects), and is not offered again while
+    /// it runs.
+    #[test]
+    fn r7_save_waits_for_the_download_and_copies_off_the_ui_thread() {
+        let mut h = egui_kittest::Harness::builder().build_eframe(|cc| MoosikApp::new(cc));
+        let app = h.state_mut();
+        let dir = youtube::cache_dir(&moosik_dir());
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("r7SaveTest1.m4a");
+        std::fs::write(&song, vec![7u8; 4096]).unwrap();
+        let out = crate::spectrum::test_profile::root().join("r7-save-out");
+        let _ = std::fs::remove_dir_all(&out);
+        app.appearance.youtube_dir = Some(out.clone());
+        let info = Info { id: "r7SaveTest1".into(), title: "T".into(), artist: "A".into(), album: String::new(), duration: None, url: String::new(), video_asked: None };
+        app.playlist = vec![crate::Track::stub(song.clone())];
+        app.current_index = Some(0);
+        app.shell.yt.current = Some(info);
+
+        // Still downloading: no Save (it would copy a part file).
+        youtube::stream::begin(&song, song.with_extension("part"), 1 << 20);
+        assert!(!app.can_save_current(), "Save offered while the song downloads");
+        app.save_current();
+        assert!(app.shell.yt.saving.is_none());
+        youtube::stream::end(&song, true);
+        assert!(app.can_save_current());
+
+        // The copy runs on its own thread; the UI only collects it.
+        app.save_current();
+        assert!(app.shell.yt.saving.is_some() && app.saving_current());
+        assert!(!app.can_save_current(), "Save offered again while saving");
+        let ctx = egui::Context::default();
+        let t = Instant::now();
+        while app.shell.yt.saving.is_some() && t.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.tick_save(&ctx);
+        }
+        assert!(app.shell.yt.saved.contains(&song), "the save did not finish");
+        assert!(out.join("A - T [r7SaveTest1].m4a").is_file());
+        assert!(!app.can_save_current(), "already saved");
+        let _ = std::fs::remove_dir_all(&out);
+        let _ = std::fs::remove_file(&song);
     }
 }

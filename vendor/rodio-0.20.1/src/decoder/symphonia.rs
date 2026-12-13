@@ -2,8 +2,8 @@ use core::fmt;
 use core::time::Duration;
 use symphonia::{
     core::{
-        audio::{AudioBufferRef, SampleBuffer, SignalSpec},
-        codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS},
+        audio::{AudioBufferRef, Channels, SampleBuffer, SignalSpec},
+        codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS},
         errors::Error,
         formats::{FormatOptions, FormatReader, SeekedTo, Track},
         io::MediaSourceStream,
@@ -86,10 +86,14 @@ impl SymphoniaDecoder {
             .filter(|base| base.numer != 0 && base.denom != 0)
             .zip(track.codec_params.n_frames)
             .map(|(base, frames)| base.calc_time(frames));
-        let (spec, buffer) = read_audio_buffer(
+        // Zero-capacity placeholder (no allocation); the first packet grows it.
+        let mut buffer =
+            SampleBuffer::<i16>::new(0, SignalSpec::new(1, Channels::FRONT_LEFT));
+        let spec = read_audio_buffer(
             probed.format.as_mut(),
             decoder.as_mut(),
             track_id,
+            &mut buffer,
         )?;
         let time_base = track_time_base
             .filter(|base| base.numer != 0 && base.denom != 0)
@@ -112,6 +116,21 @@ impl SymphoniaDecoder {
         let mut buffer = SampleBuffer::<i16>::new(duration, *spec);
         buffer.copy_interleaved_ref(decoded);
         buffer
+    }
+
+    /// Same samples as `*buffer = get_buffer(decoded, spec)`, but reuses the
+    /// existing allocation when it is large enough. `copy_interleaved_ref`
+    /// writes exactly `frames * channels` samples and sets the written length;
+    /// only `samples()` (`[..len]`) is ever read, so stale tail data is unseen.
+    #[inline]
+    fn fill_buffer(buffer: &mut SampleBuffer<i16>, decoded: AudioBufferRef, spec: &SignalSpec) {
+        let needed = (decoded.capacity() as u64).checked_mul(spec.channels.count() as u64);
+        match needed {
+            Some(needed) if needed <= buffer.capacity() as u64 => {
+                buffer.copy_interleaved_ref(decoded);
+            }
+            _ => *buffer = SymphoniaDecoder::get_buffer(decoded, spec),
+        }
     }
 }
 
@@ -152,20 +171,26 @@ impl Source for SymphoniaDecoder {
         };
 
         // make sure the next sample is for the right channel
+        let target = if seek_beyond_end { Duration::from(time) } else { pos };
+        let seek_to = if self.decoder.codec_params().codec == CODEC_TYPE_VORBIS
+            && self.time_base.numer == 1 && self.time_base.denom == self.spec.rate
+        {
+            // Ogg Vorbis timestamps are PCM frames. Passing an integer
+            // avoids 284 ms rounding down one frame through f64 seconds.
+            SeekTo::TimeStamp {
+                ts: duration_to_frames(target, self.spec.rate) as u64,
+                track_id: self.track_id,
+            }
+        } else {
+            SeekTo::Time { time, track_id: Some(self.track_id) }
+        };
         let to_skip = self.current_frame_offset % self.channels() as usize;
 
         let seek_res = self
             .format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time,
-                    track_id: Some(self.track_id),
-                },
-            )
+            .seek(SeekMode::Accurate, seek_to)
             .map_err(SeekError::BaseSeek)?;
 
-        let target = if seek_beyond_end { Duration::from(time) } else { pos };
         self.refine_position(seek_res, target)?;
         self.current_frame_offset = self
             .current_frame_offset
@@ -276,7 +301,7 @@ impl SymphoniaDecoder {
                 continue;
             }
             decoded.spec().clone_into(&mut self.spec);
-            self.buffer = SymphoniaDecoder::get_buffer(decoded, &self.spec);
+            SymphoniaDecoder::fill_buffer(&mut self.buffer, decoded, &self.spec);
             self.current_frame_offset = frames_to_pass
                 .saturating_mul(self.spec.channels.count())
                 .min(self.buffer.len());
@@ -297,14 +322,14 @@ impl Iterator for SymphoniaDecoder {
     #[inline]
     fn next(&mut self) -> Option<i16> {
         if self.current_frame_offset >= self.buffer.len() {
-            let (spec, buffer) = read_audio_buffer(
+            let spec = read_audio_buffer(
                 self.format.as_mut(),
                 self.decoder.as_mut(),
                 self.track_id,
+                &mut self.buffer,
             )
             .ok()?;
             self.spec = spec;
-            self.buffer = buffer;
             self.current_frame_offset = 0;
         }
 
@@ -331,7 +356,8 @@ fn read_audio_buffer(
     format: &mut dyn FormatReader,
     decoder: &mut dyn Decoder,
     track_id: u32,
-) -> symphonia::core::errors::Result<(SignalSpec, SampleBuffer<i16>)> {
+    buffer: &mut SampleBuffer<i16>,
+) -> symphonia::core::errors::Result<SignalSpec> {
     let mut errors = 0;
     loop {
         let packet = format.next_packet()?;
@@ -345,7 +371,8 @@ fn read_audio_buffer(
                     continue;
                 }
                 let spec = *decoded.spec();
-                return Ok((spec, SymphoniaDecoder::get_buffer(decoded, &spec)));
+                SymphoniaDecoder::fill_buffer(buffer, decoded, &spec);
+                return Ok(spec);
             }
             Err(error @ Error::DecodeError(_)) => {
                 errors += 1;

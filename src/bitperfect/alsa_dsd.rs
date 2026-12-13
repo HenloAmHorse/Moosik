@@ -139,7 +139,8 @@ impl Drop for Session {
 
 struct Shared {
     session: Mutex<Option<Session>>,
-    paused: AtomicBool,
+    paused: Arc<AtomicBool>,
+    pause_wake: Arc<super::PauseWake>,
     /// Which track is playing and how it ended, in one word — see the PCM
     /// `Shared::play`. As two words, a period thread descheduled between
     /// reading the clock and writing the state ended the wrong track.
@@ -682,7 +683,8 @@ impl AlsaDsdStream {
 
         let shared = Arc::new(Shared {
             session: Mutex::new(None),
-            paused: AtomicBool::new(false),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_wake: Arc::new(super::PauseWake::new()),
             play: AtomicU64::new(super::stamped_pack(
                 0,
                 crate::bitperfect::done_code::RUNNING,
@@ -752,10 +754,16 @@ impl AlsaDsdStream {
                 stop: session_stop,
             });
         }
+        self.shared.pause_wake.wake();
+    }
+
+    pub(crate) fn pause_gate(&self) -> (Arc<AtomicBool>, Arc<super::PauseWake>) {
+        (Arc::clone(&self.shared.paused), Arc::clone(&self.shared.pause_wake))
     }
 
     pub fn stop_session(&self) {
         if let Ok(mut g) = self.shared.session.lock() { *g = None; }
+        self.shared.pause_wake.wake();
         // A bare zero here undid the stamp `begin_session` had just written:
         // zero is generation zero, which no session holds, so the first frame
         // of the next track was refused and the position never moved.
@@ -765,7 +773,10 @@ impl AlsaDsdStream {
     /// `Release`, so that the writer's `Acquire` re-read after it has the
     /// session slot cannot see a stale `false` — see `take_session_frames`.
     pub fn pause(&self)  { self.shared.paused.store(true,  Ordering::Release); }
-    pub fn resume(&self) { self.shared.paused.store(false, Ordering::Release); }
+    pub fn resume(&self) {
+        self.shared.paused.store(false, Ordering::Release);
+        self.shared.pause_wake.wake();
+    }
     pub fn is_paused(&self) -> bool { self.shared.paused.load(Ordering::Relaxed) }
     /// Everything about `at`, read by `at`'s own stamps.
     ///
@@ -820,6 +831,10 @@ impl AlsaDsdStream {
 
 impl Drop for AlsaDsdStream {
     fn drop(&mut self) {
+        if let Ok(mut g) = self.shared.session.lock() {
+            *g = None;
+        }
+        self.shared.pause_wake.wake();
         self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() { let _ = j.join(); }
     }
@@ -1368,7 +1383,8 @@ mod tests {
     pub(super) fn shared_for_test() -> Arc<Shared> {
         Arc::new(Shared {
             session: Mutex::new(None),
-            paused: AtomicBool::new(false),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_wake: Arc::new(crate::bitperfect::PauseWake::new()),
             // Zero, like the production constructor: a test `Shared` that
             // started on generation one could collide with the allocator's
             // first hand-out, and then `begin_session` returned the number the

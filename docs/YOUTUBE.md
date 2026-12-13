@@ -68,8 +68,13 @@ is written beside them when they are installed.
   it yt-dlp working out the video; on a congested connection, where each
   new connection to YouTube waits seconds for an answer, it can take much
   longer, and that wait is the connection's.
-- The spectrum's analysis of a song played while it arrives starts once
-  its audio is all in.
+- While a song arrives, the spectrum is shown as it comes in (High-accuracy
+  GPU); the full analysis runs once its audio is all in and reuses that
+  preview. YouTube analyses are kept coarse (Mix ±0.6 dB, Left/Right
+  ±1.25 dB, at most four wavelets), about 27 MB a song, and only for the
+  same latest songs whose videos are kept.
+- Moosik fetches the audio and the video itself, side by side; a seek ahead
+  of what has arrived is fetched first, then the rest.
 - A song played (or queued) from YouTube shows **Save** on its cover in
   Listen: it keeps the cached copy in your downloads folder, as Download
   would have, video and cover included.

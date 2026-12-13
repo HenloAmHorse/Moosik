@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::{SignalBlocks, C32};
+use super::cuda_probe::{self, Driver, FarProc, Probe, Refusal};
 
 /// The transform size the lane computes.
 pub(super) const N: usize = 32_768;
@@ -220,46 +221,13 @@ type Handle = *mut c_void;
 type ResultCode = c_int;
 type Device = c_int;
 type DevicePtr = u64;
-type FarProc = unsafe extern "system" fn() -> isize;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
-    fn GetProcAddress(module: Handle, name: *const c_char) -> Option<FarProc>;
-    fn FreeLibrary(module: Handle) -> c_int;
-}
 
 fn checked(operation: &str, status: ResultCode) -> Result<(), String> {
     if status == 0 { Ok(()) } else { Err(format!("{operation}: CUresult {status}")) }
 }
 
-/// `nvcuda.dll`, from System32 only. Absent on a machine without an NVIDIA
-/// driver, which is the ordinary case and simply means no lane.
-struct Library(Handle);
-
-impl Library {
-    fn load() -> Result<Self, String> {
-        let name: Vec<u16> = "nvcuda.dll\0".encode_utf16().collect();
-        // SAFETY: a NUL-terminated wide string; LOAD_LIBRARY_SEARCH_SYSTEM32.
-        let h = unsafe { LoadLibraryExW(name.as_ptr(), ptr::null_mut(), 0x800) };
-        if h.is_null() { Err("no NVIDIA driver (nvcuda.dll)".into()) } else { Ok(Self(h)) }
-    }
-}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        // SAFETY: the handle LoadLibraryExW returned, released once.
-        unsafe { FreeLibrary(self.0) };
-    }
-}
-
 #[allow(clippy::type_complexity)]
 struct Api {
-    init: unsafe extern "system" fn(c_uint) -> ResultCode,
-    count: unsafe extern "system" fn(*mut c_int) -> ResultCode,
-    device: unsafe extern "system" fn(*mut Device, c_int) -> ResultCode,
-    name: unsafe extern "system" fn(*mut c_char, c_int, Device) -> ResultCode,
-    capability: unsafe extern "system" fn(*mut c_int, *mut c_int, Device) -> ResultCode,
     create: unsafe extern "system" fn(*mut Handle, c_uint, Device) -> ResultCode,
     destroy: unsafe extern "system" fn(Handle) -> ResultCode,
     sync: unsafe extern "system" fn() -> ResultCode,
@@ -276,22 +244,14 @@ struct Api {
 }
 
 impl Api {
-    fn load(lib: &Library) -> Result<Self, String> {
+    fn load(driver: &Driver) -> Result<Self, Refusal> {
         macro_rules! sym {
             ($name:literal) => {{
-                // SAFETY: a NUL-terminated export name of a loaded module.
-                let f = unsafe { GetProcAddress(lib.0, concat!($name, "\0").as_ptr().cast()) }
-                    .ok_or(concat!("the driver has no ", $name))?;
                 // SAFETY: the documented signature of this driver export.
-                unsafe { std::mem::transmute::<FarProc, _>(f) }
+                unsafe { std::mem::transmute::<FarProc, _>(driver.symbol($name)?) }
             }};
         }
         Ok(Self {
-            init: sym!("cuInit"),
-            count: sym!("cuDeviceGetCount"),
-            device: sym!("cuDeviceGet"),
-            name: sym!("cuDeviceGetName"),
-            capability: sym!("cuDeviceComputeCapability"),
             create: sym!("cuCtxCreate_v2"),
             destroy: sym!("cuCtxDestroy_v2"),
             sync: sym!("cuCtxSynchronize"),
@@ -307,48 +267,69 @@ impl Api {
     }
 }
 
+struct LaneDriver {
+    api: Api,
+    device: Device,
+    name: String,
+}
+
+fn validate_device(capability: (i32, i32)) -> Result<(), Refusal> {
+    // The lane was compared to the CPU on Turing (sm_75).
+    let (major, minor) = capability;
+    if capability == (7, 5) { return Ok(()); }
+    Err(Refusal::Session(format!(
+        "compute capability {major}.{minor} is not one the exact lane is validated on"
+    )))
+}
+
+fn lane_driver() -> Result<&'static LaneDriver, Refusal> {
+    static DRIVER: Probe<LaneDriver> = Probe::new();
+    DRIVER.get(|| {
+        let driver = cuda_probe::driver()?;
+        validate_device(driver.capability)?;
+        Ok(LaneDriver { api: Api::load(driver)?, device: driver.device, name: driver.name()? })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn unsupported_exact_device_is_probed_once() {
+    let cache = Probe::new();
+    let calls = std::cell::Cell::new(0);
+    let discover = || {
+        calls.set(calls.get() + 1);
+        validate_device((8, 6))
+    };
+    for _ in 0..3 {
+        assert!(matches!(cache.get(discover), Err(Refusal::Session(reason)) if reason.contains("8.6")));
+    }
+    assert_eq!(calls.get(), 1);
+    assert_eq!(validate_device((7, 5)), Ok(()));
+}
+
 /// A context, the module, the five buffers. Created, used and destroyed on
 /// the lane's thread; [`Session::release`] synchronises, frees, unloads and
 /// destroys in that order, and dropping it does the same unchecked.
 struct Session {
-    api: Api,
+    api: &'static Api,
     context: Handle,
     module: Handle,
     functions: [Handle; 4],
     memory: [DevicePtr; 5],
     name: String,
-    _lib: Library,
 }
 
 impl Session {
-    fn open() -> Result<Self, String> {
-        let lib = Library::load()?;
-        let api = Api::load(&lib)?;
+    fn open(driver: &'static LaneDriver) -> Result<Self, String> {
+        let api = &driver.api;
         // SAFETY (this block): driver calls with valid out-pointers, in the
         // documented order.
         unsafe {
-            checked("cuInit", (api.init)(0))?;
-            let mut count = 0;
-            checked("cuDeviceGetCount", (api.count)(&mut count))?;
-            if count < 1 { return Err("no CUDA device".into()); }
-            let mut device = -1;
-            checked("cuDeviceGet", (api.device)(&mut device, 0))?;
-            let mut name = [0u8; 256];
-            checked("cuDeviceGetName", (api.name)(name.as_mut_ptr().cast(), name.len() as c_int, device))?;
-            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            let name = String::from_utf8_lossy(&name[..end]).into_owned();
-            let (mut major, mut minor) = (0, 0);
-            checked("cuDeviceComputeCapability", (api.capability)(&mut major, &mut minor, device))?;
-            // The device class the exact lane has been held to the CPU on
-            // (Turing, sm_75). Elsewhere, the CPU route.
-            if (major, minor) != (7, 5) {
-                return Err(format!("{name}: compute capability {major}.{minor} is not one the exact lane is validated on"));
-            }
             let mut context = ptr::null_mut();
             // CU_CTX_SCHED_BLOCKING_SYNC: the waiting thread sleeps.
-            checked("cuCtxCreate", (api.create)(&mut context, 4, device))?;
+            checked("cuCtxCreate", (api.create)(&mut context, 4, driver.device))?;
             if context.is_null() { return Err("cuCtxCreate returned no context".into()); }
-            let mut s = Self { api, context, module: ptr::null_mut(), functions: [ptr::null_mut(); 4], memory: [0; 5], name, _lib: lib };
+            let mut s = Self { api, context, module: ptr::null_mut(), functions: [ptr::null_mut(); 4], memory: [0; 5], name: driver.name.clone() };
             let ready = s.load_module().and_then(|()| {
                 for (slot, &bytes) in s.memory.iter_mut().zip(&SIZES) {
                     checked("cuMemAlloc", (s.api.alloc)(slot, bytes))?;
@@ -641,6 +622,7 @@ impl Lane {
     /// says why there is none (with whatever its cleanup or thread reported).
     pub(super) fn start() -> Result<Self, String> {
         let t0 = std::time::Instant::now();
+        let driver = lane_driver().map_err(|failure| failure.description().0)?;
         let (tx, jobs) = std::sync::mpsc::sync_channel::<Job>(1);
         let (replies, rx) = std::sync::mpsc::sync_channel::<Reply>(1);
         let (ready_tx, ready) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
@@ -649,7 +631,7 @@ impl Lane {
             .spawn(move || {
                 #[cfg(test)]
                 fault::panic_if(1);
-                let session = Session::open().and_then(|mut s| match s.upload_constants() {
+                let session = Session::open(driver).and_then(|mut s| match s.upload_constants() {
                     Ok(()) => Ok(s),
                     Err(e) => Err(and_cleanup(e, s.release())),
                 });

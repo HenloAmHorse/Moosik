@@ -20,7 +20,7 @@ mod pickle;
 
 use crate::spectrum::store::SourceSnapshot;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use audio::{load as load_mono, resample};
 pub(crate) use audio::load_shared as load_mono_shared;
@@ -70,31 +70,42 @@ impl Model {
         Ok(Model { nets })
     }
 
-    fn probs_from_cqt(&self, c: &[[f32; cqt::BINS]]) -> Vec<[f32; 100]> {
+    /// None: `stop` was set (looked at before each network and each LSTM
+    /// direction); otherwise the same numbers whatever `stop` is.
+    fn probs_from_cqt(&self, c: &[[f32; cqt::BINS]], stop: &AtomicBool) -> Option<Vec<[f32; 100]>> {
         use rayon::prelude::*;
+        let stopped = || stop.load(Ordering::Relaxed);
         let t = c.len();
         if t == 0 || self.nets.is_empty() {
-            return vec![[0f32; 100]; t];
+            return Some(vec![[0f32; 100]; t]);
         }
         let mut buf_a = Vec::new();
         let mut buf_b = Vec::new();
-        let feats: Vec<Vec<f32>> = self
-            .nets
-            .iter()
-            .map(|n| n.forward_cnn(c, &mut buf_a, &mut buf_b))
-            .collect();
+        let mut feats: Vec<Vec<f32>> = Vec::with_capacity(self.nets.len());
+        for n in &self.nets {
+            if stopped() {
+                return None;
+            }
+            feats.push(n.forward_cnn(c, &mut buf_a, &mut buf_b));
+        }
         drop(buf_a);
         drop(buf_b);
         let n_nets = self.nets.len();
         let lstm_outs: Vec<Vec<f32>> = (0..n_nets * 2)
             .into_par_iter()
             .map(|idx| {
+                if stopped() {
+                    return Vec::new();
+                }
                 let net_i = idx / 2;
                 let rev = idx % 2 == 1;
                 self.nets[net_i].forward_lstm_dir_seq(&feats[net_i], t, rev)
             })
             .collect();
         drop(feats);
+        if stopped() {
+            return None;
+        }
         let k = 1.0 / n_nets as f32;
         let mut sum = vec![[0f32; 100]; t];
         sum.par_chunks_mut(32).enumerate().for_each(|(blk_i, chunk)| {
@@ -117,27 +128,32 @@ impl Model {
                 *s = acc;
             }
         });
-        sum
+        Some(sum)
     }
 
     /// Per frame (hop 512 at 22050 Hz), the heads averaged over the five networks.
     fn probs(&self, mono: &[f32]) -> Vec<[f32; 100]> {
         let c = cqt::cqt(mono, cqt::tuning(mono));
-        self.probs_from_cqt(&c)
+        self.probs_from_cqt(&c, &AtomicBool::new(false)).unwrap_or_default()
     }
 
-    fn chords_from_cqt(&self, c: &[[f32; cqt::BINS]]) -> Vec<Segment> {
+    /// None: `stop` was set part way.
+    fn chords_from_cqt(&self, c: &[[f32; cqt::BINS]], stop: &AtomicBool) -> Option<Vec<Segment>> {
         let dt = cqt::HOP as f32 / SR as f32;
-        hmm::decode(&self.probs_from_cqt(c))
+        let probs = self.probs_from_cqt(c, stop)?;
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(hmm::decode(&probs)
             .into_iter()
             .map(|(a, b, name, conf)| Segment { start: a as f32 * dt, end: b as f32 * dt, name, conf })
-            .collect()
+            .collect())
     }
 
     /// The chords of `mono`: 22050 Hz, one channel, the whole track.
     pub fn chords(&self, mono: &[f32]) -> Vec<Segment> {
         let c = cqt::cqt(mono, cqt::tuning(mono));
-        self.chords_from_cqt(&c)
+        self.chords_from_cqt(&c, &AtomicBool::new(false)).unwrap_or_default()
     }
 }
 
@@ -145,20 +161,27 @@ impl Model {
 /// otherwise decoded and recognised (then cached). `cancel` stops it. The
 /// user's corrections (see `correct`) are laid over the model's chords.
 pub fn analyze(model: &Model, path: &Path, cache: &Path, cancel: &AtomicBool) -> Result<Vec<Segment>, String> {
-    let before = SourceSnapshot::of_path(path).ok();
+    let before = SourceSnapshot::of_path_bytes(path).ok();
     let key = before.as_ref().map(file_key);
     let file = key.map(|h| cache.join(format!("{h:016x}.v2.json")));
     let mut segs = match file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| from_json(&t)) {
         Some(segs) => segs,
         None => {
             let mono = audio::load_shared(path, cancel)?;
-            let c = cqt::cqt(&mono, cqt::tuning(&mono));
+            // The parallel work on the analysis pool, its budget. Only the
+            // pure compute goes in: the decode above may wait for another
+            // job's, and a pool worker must never block on that.
+            // A job stopped (another song) runs none of the five networks.
+            let segs = crate::on_analysis_pool(|| {
+                let c = cqt::cqt(&mono, cqt::tuning(&mono));
+                model.chords_from_cqt(&c, cancel)
+            });
             drop(mono);
-            let segs = model.chords_from_cqt(&c);
+            let segs = segs.ok_or("cancelled")?;
             // Kept only if the file is still what was read, as the analysis
             // cache does (docs/CACHE.md, D2).
             if let Some(f) = &file
-                && SourceSnapshot::of_path(path).ok() == before
+                && SourceSnapshot::of_path_bytes(path).ok() == before
             {
                 save(cache, f, &to_json(&segs));
             }
@@ -189,7 +212,7 @@ pub fn correct(path: &Path, cache: &Path, segs: &mut [Segment], i: usize, name: 
     seg.name = name;
     seg.conf = 1.0;
     let seg = seg.clone();
-    let snap = SourceSnapshot::of_path(path).map_err(|e| format!("can't read the file: {e}"))?;
+    let snap = SourceSnapshot::of_path_bytes(path).map_err(|e| format!("can't read the file: {e}"))?;
     let f = fix_file(cache, file_key(&snap));
     let mut fixes = std::fs::read_to_string(&f).ok().and_then(|t| from_json(&t)).unwrap_or_default();
     fixes.retain(|x| (x.start - seg.start).abs() >= 0.01);
@@ -206,7 +229,7 @@ fn save(dir: &Path, f: &Path, text: &str) -> bool {
 
 /// A track as the analysis cache knows it (docs/CACHE.md, D3): path, size,
 /// modified time and a sample of its contents.
-fn file_key(s: &SourceSnapshot) -> u64 {
+pub(crate) fn file_key(s: &SourceSnapshot) -> u64 {
     let mut b = s.path.to_string_lossy().into_owned().into_bytes();
     b.extend(s.size.to_le_bytes());
     b.extend(s.mtime_ns.to_le_bytes());
@@ -218,7 +241,7 @@ fn file_key(s: &SourceSnapshot) -> u64 {
 /// the Harmony panel worked out before; nothing is analysed here (1.6.3,
 /// for the library's key and BPM).
 pub fn key_and_bpm(path: &Path, cache: &Path) -> (Option<(usize, bool)>, Option<f32>) {
-    let Ok(snap) = SourceSnapshot::of_path(path) else { return (None, None) };
+    let Ok(snap) = SourceSnapshot::of_path_bytes(path) else { return (None, None) };
     let h = file_key(&snap);
     let key = std::fs::read_to_string(cache.join(format!("{h:016x}.v2.json"))).ok().and_then(|t| from_json(&t)).and_then(|mut segs| {
         overlay(&mut segs, cache, h);
@@ -251,7 +274,7 @@ pub fn tempo_near(a: f32, b: f32) -> bool {
 
 /// Where a track's beats are kept beside its chords.
 pub fn beats_file(path: &Path, cache: &Path) -> Option<PathBuf> {
-    SourceSnapshot::of_path(path).ok().map(|s| cache.join(format!("{:016x}.beats2.json", file_key(&s))))
+    SourceSnapshot::of_path_bytes(path).ok().map(|s| cache.join(format!("{:016x}.beats2.json", file_key(&s))))
 }
 
 fn fix_file(cache: &Path, h: u64) -> PathBuf {
@@ -497,10 +520,10 @@ mod tests {
         let track = dir.join("t.flac");
         std::fs::write(&track, b"first take!").unwrap();
         let when = std::fs::metadata(&track).unwrap().modified().unwrap();
-        let a = file_key(&SourceSnapshot::of_path(&track).unwrap());
+        let a = file_key(&SourceSnapshot::of_path_bytes(&track).unwrap());
         std::fs::write(&track, b"second take").unwrap();
         std::fs::File::options().write(true).open(&track).unwrap().set_modified(when).unwrap();
-        let b = file_key(&SourceSnapshot::of_path(&track).unwrap());
+        let b = file_key(&SourceSnapshot::of_path_bytes(&track).unwrap());
         assert_ne!(a, b);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -522,7 +545,7 @@ mod tests {
         assert_eq!(segs[1], s(2.0, 4.0, "B:dim").with_conf(1.0));
         // Fresh from the model (e.g. a new model, a new cache): the user's word still holds.
         let mut again = model.clone();
-        overlay(&mut again, &dir, file_key(&SourceSnapshot::of_path(&track).unwrap()));
+        overlay(&mut again, &dir, file_key(&SourceSnapshot::of_path_bytes(&track).unwrap()));
         assert_eq!(again, segs);
         assert_eq!(again[0], model[0]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -883,7 +906,7 @@ mod tests {
 
     /// Verbatim `3a03dc0` `chords::analyze`.
     fn analyze_3a03dc0(model: &Model3a03, path: &Path, cache: &Path, cancel: &AtomicBool) -> Result<Vec<Segment>, String> {
-        let before = SourceSnapshot::of_path(path).ok();
+        let before = SourceSnapshot::of_path_bytes(path).ok();
         let key = before.as_ref().map(file_key);
         let file = key.map(|h| cache.join(format!("{h:016x}.v2.json")));
         let mut segs = match file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| from_json(&t)) {
@@ -892,7 +915,7 @@ mod tests {
                 let mono = audio::old_3a03dc0_load(path, cancel)?;
                 let segs = model.chords(&mono);
                 if let Some(f) = &file
-                    && SourceSnapshot::of_path(path).ok() == before
+                    && SourceSnapshot::of_path_bytes(path).ok() == before
                 {
                     save(cache, f, &to_json(&segs));
                 }
@@ -999,6 +1022,16 @@ mod tests {
             wav.extend_from_slice(&r.to_le_bytes());
         }
         std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_chord_job_runs_no_networks_and_a_running_one_is_unchanged() {
+        let model = Model { nets: vec![net::Net::from_state(synth_state_dict(0x0BAD_5EED)).unwrap()] };
+        let y = signal();
+        let c = cqt::cqt(&y, cqt::tuning(&y));
+        assert!(model.chords_from_cqt(&c, &AtomicBool::new(true)).is_none());
+        let run = model.chords_from_cqt(&c, &AtomicBool::new(false)).expect("not stopped");
+        assert_eq!(run, model.chords(&y));
     }
 
     #[test]
@@ -1358,5 +1391,43 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// r7 threads (2): the chord and beat compute now runs on the analysis
+    /// pool, not the global one. Its result must not depend on which pool or
+    /// how many threads: the same bits on 1 thread, 3, the global pool and
+    /// the analysis pool, for the resampler, tuning, CQT and the beat tracker
+    /// (and the sections found from those beats).
+    #[test]
+    fn r7_chords_and_beats_are_bit_identical_on_any_pool() {
+        // Chords: C, Am, F, G at 22050 Hz, plus a click every half second.
+        let mut y = signal();
+        for (i, v) in y.iter_mut().enumerate() {
+            let k = i % (SR as usize / 2);
+            if k < 300 {
+                *v += 0.5 * (-(k as f32) / 60.0).exp() * if k % 2 == 0 { 1.0 } else { -1.0 };
+            }
+        }
+        let at44: Vec<f32> = (0..44_100 * 3).map(|i| (i as f32 * 0.031).sin() * 0.3).collect();
+        let run = || {
+            let r = audio::resample(&at44, 44_100, SR);
+            let tun = cqt::tuning(&y);
+            let c = cqt::cqt(&y, tun);
+            let b = crate::beats::track(&y, SR);
+            let secs = b.as_ref().map(|b| crate::sections::find(&y, SR, &b.at));
+            let bits: Vec<u32> = r.iter().map(|v| v.to_bits())
+                .chain(c.iter().flat_map(|row| row.iter().map(|v| v.to_bits())))
+                .chain(b.iter().flat_map(|b| std::iter::once(b.bpm.to_bits()).chain(b.at.iter().map(|v| v.to_bits()))))
+                .collect();
+            (tun.to_bits(), bits, secs.map(|s| s.iter().map(|s| (s.start.to_bits(), s.end.to_bits(), s.label)).collect::<Vec<_>>()))
+        };
+        let global = run();
+        assert!(!global.1.is_empty());
+        let on_pool = crate::on_analysis_pool(run);
+        assert!(global == on_pool, "the analysis pool changed the result");
+        for n in [1, 3] {
+            let p = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+            assert!(global == p.install(run), "{n} threads changed the result");
+        }
     }
 }

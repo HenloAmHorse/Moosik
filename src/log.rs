@@ -78,6 +78,12 @@ fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m, d, hh, mm, ss)
 }
 
+/// The wall clock as `YYYY-MM-DD HH:MM:SS`, UTC, for the crash markers.
+pub(crate) fn utc_now() -> String {
+    let (y, mo, d, h, mi, s) = civil(now_unix());
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -134,7 +140,7 @@ pub struct Retention {
 ///
 /// The legacy `moosik-<stamp>.log` form is accepted too, so upgrading does not
 /// strand the previous version's logs as files nothing will ever clean up.
-fn is_session_log(name: &str) -> bool {
+pub(crate) fn is_session_log(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("moosik-") else {
         return false;
     };
@@ -494,6 +500,10 @@ pub fn write_line(msg: &str) {
         return;
     };
     let Ok(mut g) = sink.lock() else { return };
+    append(&mut g, msg);
+}
+
+fn append(g: &mut Sink, msg: &str) {
     let t = g.start.elapsed().as_secs_f64();
     let line = format!("[{t:9.3}] {msg}");
     eprintln!("{line}");
@@ -539,15 +549,55 @@ pub fn install_panic_hook() {
             .unwrap_or("unnamed")
             .to_string();
 
-        write_line(&format!("PANIC on '{thread}' at {loc}: {msg}"));
+        let got = hook_write(&format!("PANIC on '{thread}' at {loc}: {msg}"), true);
+        // The marker before the backtrace: it is small and it is what the next
+        // start looks for, while symbolising a backtrace can take a while.
+        crate::crash_report::mark_panicked(
+            path().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or(""),
+        );
         // force_capture ignores RUST_BACKTRACE, which a user double-clicking an
         // exe has certainly not set — and their run is the one that matters.
         let bt = std::backtrace::Backtrace::force_capture();
+        let mut block = String::from("backtrace:");
         for line in bt.to_string().lines() {
-            write_line(&format!("    {line}"));
+            block.push_str("\n    ");
+            block.push_str(line);
         }
+        hook_write(&block, got);
         default(info);
     }));
+}
+
+/// [`write_line`] for the panic hook, which must not hang the process.
+///
+/// The panicking thread may itself hold the sink (a panic inside `append`), and
+/// re-locking a `std` mutex on the same thread deadlocks — release builds
+/// abort after the hook, so a hook that blocks forever turns a crash into a
+/// frozen window. So: `try_lock` for up to about half a second, then stderr
+/// only. A poisoned sink is still written to. `wait` is false once a previous
+/// attempt already gave up. Returns whether the line reached the sink.
+fn hook_write(msg: &str, wait: bool) -> bool {
+    use std::sync::TryLockError;
+    let Some(sink) = SINK.get() else {
+        eprintln!("{msg}");
+        return false;
+    };
+    let tries = if wait { 500 } else { 1 };
+    for _ in 0..tries {
+        match sink.try_lock() {
+            Ok(mut g) => {
+                append(&mut g, msg);
+                return true;
+            }
+            Err(TryLockError::Poisoned(p)) => {
+                append(&mut p.into_inner(), msg);
+                return true;
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    eprintln!("{msg}");
+    false
 }
 
 #[cfg(test)]

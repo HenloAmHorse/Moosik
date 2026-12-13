@@ -663,3 +663,124 @@ fn listen_with_lyrics_opens_the_window_to_fix_or_translate() {
     h.run();
     assert!(h.state().is_open() && h.state().translation.is_open(), "Translate… opens it at translation");
 }
+
+/// Listen's immersive lyrics: lines fade with their distance from the sung
+/// one; off, every upcoming line has the same colour.
+#[test]
+fn immersive_lines_fade_with_distance() {
+    fn alphas(immersive: bool) -> std::collections::HashMap<String, u8> {
+        let mut r = Rig::new(0);
+        let lines = (0..30).map(|i| LyricLine {
+            at: Some(Duration::from_millis(2_000 + 4_000 * i as u64)), text: format!("line {i}"), ..Default::default()
+        }).collect();
+        r.w.lyrics = Some(Lyrics { lines, source: LyricSource::Sidecar, offset_ms: 0, title: None, artist: None, translation_credit: None });
+        r.w.immersive = immersive;
+        let path = PathBuf::from("song.flac");
+        let mut found = std::collections::HashMap::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 900.0))),
+                ..Default::default()
+            };
+            let w = &mut r.w;
+            let out = r.ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let t = TrackRef { path: &path, title: "t", artist: "a", album: "b", duration: None };
+                    w.inline_viewer(ui, t, at_line(10));
+                });
+            });
+            for cs in out.shapes {
+                if let egui::epaint::Shape::Text(t) = cs.shape
+                    && t.galley.job.text.starts_with("line ")
+                {
+                    let c = t.galley.job.sections[0].format.color;
+                    found.insert(t.galley.job.text.clone(), c.a());
+                }
+            }
+        }
+        found
+    }
+    let on = alphas(true);
+    let (n1, n2, n4) = (on["line 11"], on["line 12"], on["line 14"]);
+    assert!(n1 > n2 && n2 > n4, "on: {n1} {n2} {n4}");
+    let off = alphas(false);
+    assert_eq!(off["line 11"], off["line 14"]);
+}
+
+#[test]
+fn immersive_line_change_eases_in() {
+    // Sizes of lines 9 and 10 when line 10 began `ms` ago.
+    fn sizes(ms: u64) -> (f32, f32) {
+        let mut r = Rig::new(0);
+        let lines = (0..30).map(|i| LyricLine {
+            at: Some(Duration::from_millis(2_000 + 4_000 * i as u64)), text: format!("line {i}"), ..Default::default()
+        }).collect();
+        r.w.lyrics = Some(Lyrics { lines, source: LyricSource::Sidecar, offset_ms: 0, title: None, artist: None, translation_credit: None });
+        r.w.immersive = true;
+        let path = PathBuf::from("song.flac");
+        let pos = Duration::from_millis(2_000 + 4_000 * 10 + ms);
+        let mut found = std::collections::HashMap::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 900.0))),
+                ..Default::default()
+            };
+            let w = &mut r.w;
+            let out = r.ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let t = TrackRef { path: &path, title: "t", artist: "a", album: "b", duration: None };
+                    w.inline_viewer(ui, t, pos);
+                });
+            });
+            for cs in out.shapes {
+                if let egui::epaint::Shape::Text(t) = cs.shape
+                    && t.galley.job.text.starts_with("line ")
+                {
+                    // Drawn height: the size is fixed, the ease is a scale.
+                    found.insert(t.galley.job.text.clone(), t.galley.mesh_bounds.height());
+                }
+            }
+        }
+        (found["line 9"], found["line 10"])
+    }
+    let (early9, early10) = sizes(30);
+    let (late9, late10) = sizes(1_000);
+    assert!(early10 < late10, "the new line grows: {early10} -> {late10}");
+    assert!(early9 > late9, "the old line shrinks: {early9} -> {late9}");
+}
+
+#[test]
+fn immersive_line_change_moves_no_row() {
+    // Where line 10 (the new sung line) starts (from the content's top) when line 10 began `ms`
+    // ago (negative: line 9 is still sung, settled).
+    fn top10(ms: i64) -> f32 {
+        let mut r = Rig::new(0);
+        let lines = (0..30).map(|i| LyricLine {
+            at: Some(Duration::from_millis(2_000 + 4_000 * i as u64)), text: format!("line {i}"), ..Default::default()
+        }).collect();
+        r.w.lyrics = Some(Lyrics { lines, source: LyricSource::Sidecar, offset_ms: 0, title: None, artist: None, translation_credit: None });
+        r.w.immersive = true;
+        r.w.draw_every_row = true;
+        let path = PathBuf::from("song.flac");
+        let pos = Duration::from_millis((2_000 + 4_000 * 10 + ms) as u64);
+        let mut top = None;
+        for _ in 0..3 {
+            let _ = probe::take_drawn();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 900.0))),
+                ..Default::default()
+            };
+            let w = &mut r.w;
+            r.ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let t = TrackRef { path: &path, title: "t", artist: "a", album: "b", duration: None };
+                    w.inline_viewer(ui, t, pos);
+                });
+            });
+            top = probe::take_drawn().into_iter().find(|d| d.0 == 10).map(|d| d.1);
+        }
+        top.expect("line 10 drawn")
+    }
+    let (before, at) = (top10(-1), top10(0));
+    assert!((before - at).abs() < 1.0, "line 10 jumps at the change: {before} -> {at}");
+}

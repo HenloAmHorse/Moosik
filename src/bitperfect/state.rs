@@ -1236,11 +1236,11 @@ impl OutputSessionState {
         ))
     }
 
-    /// One presentation object. Every visible surface reads this and nothing
-    /// else, so no two surfaces can disagree about what is happening.
-    pub fn presentation(&self) -> Presentation {
+    /// Just the headline line, without constructing `detail` or lock strings.
+    /// Used on the per-frame status-bar change check (`MoosikApp::update`).
+    pub fn headline(&self) -> String {
         let badge = self.badge();
-        let headline = match badge {
+        match badge {
             Badge::Off => "◇ Bit-perfect off".to_string(),
             Badge::Requested => "◇ Bit-perfect requested — no active output".to_string(),
             Badge::Pending => "◇ Verifying output…".to_string(),
@@ -1276,7 +1276,14 @@ impl OutputSessionState {
                 "✕ Output unavailable · {}",
                 self.fidelity.reason().unwrap_or_else(|| "unknown".into())
             ),
-        };
+        }
+    }
+
+    /// One presentation object. Every visible surface reads this and nothing
+    /// else, so no two surfaces can disagree about what is happening.
+    pub fn presentation(&self) -> Presentation {
+        let badge = self.badge();
+        let headline = self.headline();
 
         let mut detail = Vec::new();
         if let Some(s) = &self.source {

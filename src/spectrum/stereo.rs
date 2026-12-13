@@ -262,8 +262,14 @@ impl Stereo {
     }
 
     /// One row of each channel, or `None` if the row does not exist.
-    pub fn row(&self, frame: usize) -> Option<(&[u16], &[u16])> {
+    pub fn row(&self, frame: usize) -> Option<(std::borrow::Cow<'_, [u16]>, std::borrow::Cow<'_, [u16]>)> {
         Some((self.left.row(frame)?, self.right.row(frame)?))
+    }
+
+    /// Unpack one row of both channels into caller-owned slices with zero heap allocation.
+    #[inline]
+    pub fn read_row_into(&self, frame: usize, left: &mut [u16], right: &mut [u16]) -> bool {
+        self.left.read_row_into(frame, left) && self.right.read_row_into(frame, right)
     }
 
     /// What both channels are holding from the allocator.
@@ -328,8 +334,11 @@ pub fn fingerprint(mono: &PreFrames) -> u64 {
     let mut h = fp_mix(FP_A, mono.len() as u64);
     h = fp_mix(h, mono.bars() as u64);
     h = fp_mix(h, mono.max_code() as u64);
+    let mut row = vec![0u16; mono.bars()];
     for frame in 0..mono.len() {
-        let Some(row) = mono.row(frame) else { continue };
+        if !mono.read_row_into(frame, &mut row) {
+            continue;
+        }
         // Four codes to a word: the same bytes either way, four times fewer
         // rounds.
         let mut chunks = row.chunks_exact(4);
@@ -405,9 +414,12 @@ pub fn encode_as(id: Identity, mono: &PreFrames, pair: &Stereo, compact: bool) -
         b[at..at + 8].copy_from_slice(&v.to_le_bytes());
     }
 
-    let channel = |ch: &PreFrames| ch.to_bytes_as(&[], Some(mono), compact);
+    let mono_down = mono.down_shifted();
+    let ref_pair = Some((mono, mono_down.as_ref()));
+    let channel = |ch: &PreFrames| ch.to_bytes_as_with_ref_down(&[], ref_pair, compact);
     let left = channel(&pair.left);
     let right = channel(&pair.right);
+    drop(mono_down);
     let (left_len, right_len) = (left.len(), right.len());
 
     let mut out = Vec::with_capacity(HEADER + left_len + right_len);
@@ -417,8 +429,10 @@ pub fn encode_as(id: Identity, mono: &PreFrames, pair: &Stereo, compact: bool) -
     out.extend_from_slice(&right);
     drop(right);
 
-    let payload = payload_fingerprint(&out[HEADER..]);
-    let mono_fp = fingerprint(mono);
+    let (payload, mono_fp) = match crate::spectrum::gpu_calib::pool() {
+        Some(pool) => pool.join(|| payload_fingerprint(&out[HEADER..]), || fingerprint(mono)),
+        None => (payload_fingerprint(&out[HEADER..]), fingerprint(mono)),
+    };
 
     let h = &mut out[..HEADER];
     put32(h, 0, MAGIC);
@@ -1096,8 +1110,10 @@ mod tests {
     #[test]
     fn clearing_a_pair_releases_both_allocations() {
         let (_, mut pair) = trio(500, 512);
+        let cells: usize = 500 * 512;
+        let expected_each = cells + cells.div_ceil(2);
         assert!(
-            pair.capacity_bytes() >= 2 * 500 * 512 * 2,
+            pair.capacity_bytes() >= 2 * expected_each,
             "setup: expected two real allocations"
         );
         pair.clear();

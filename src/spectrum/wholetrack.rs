@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use super::cache::PreFrames;
+use super::cache::{CompactCodes, PreFrames};
 use super::freq_scale::FreqScale;
 
 /// A pixel outside the track (before its first frame, after its last, or
@@ -383,10 +383,14 @@ pub fn block_max(
     data_bars: usize,
 ) -> Option<(u16, usize, usize)> {
     let g1 = g1.min(data_bars);
+    let g0_clamped = g0.min(g1);
     let mut best: Option<(u16, usize, usize)> = None;
+    let mut row = vec![0u16; g1 - g0_clamped];
     for f in f0..f1 {
-        let row = plane.row(f)?;
-        for (g, &c) in row[g0.min(g1)..g1].iter().enumerate() {
+        if !plane.read_row_range_into(f, g0_clamped, g1, &mut row) {
+            return None;
+        }
+        for (g, &c) in row.iter().enumerate() {
             if best.is_none_or(|(b, ..)| c > b) {
                 best = Some((c, f, g0 + g));
             }
@@ -399,18 +403,13 @@ pub fn block_max(
 /// bar `b` over frames `f0..f1`, for every analysed bar (`out.len()` is the
 /// analysed bar count). Cost: `(f1 − f0) × out.len()` cells, read row by row.
 pub fn column_max(plane: &PreFrames, (f0, f1): (usize, usize), out: &mut [u16]) {
-    let Some(first) = (f0 < f1).then(|| plane.row(f0)).flatten() else {
+    if f0 >= f1 || !plane.read_row_into(f0, out) {
         out.fill(0);
         return;
-    };
-    let n = out.len();
-    // Magnified columns are a single stored row: copy it, rather than clear
-    // the destination and run a maximum against zero for every bar.
-    out.copy_from_slice(&first[..n]);
+    }
     for f in f0 + 1..f1 {
-        let Some(row) = plane.row(f) else { break };
-        for (m, &c) in out.iter_mut().zip(&row[..n]) {
-            *m = (*m).max(c);
+        if !plane.max_row_into(f, out) {
+            break;
         }
     }
 }
@@ -421,29 +420,29 @@ pub const PYRAMID_FROM: u32 = 2;
 
 /// Maxima of aligned blocks of frames, per bar, at every level from
 /// [`PYRAMID_FROM`] up: block `b` of level `j` is frames `b·2^j ..
-/// (b+1)·2^j`. Built once per plane, from the plane, and read only for
-/// blocks lying wholly inside a column's frames — so a column read through
-/// it is the same maximum, cell for cell, as reading every frame. It holds
-/// about half as many rows as the plane.
+/// (b+1)·2^j`. Stored in the same compact bit width as the source plane
+/// (1.5 B/cell for 12-bit, 1.0 B/cell for coarse YouTube, 2.0 B/cell for 16-bit).
 pub struct Pyramid {
     bars: usize,
     /// `levels[k]` is level `PYRAMID_FROM + k`, frame-major (`bars` per block).
-    levels: Vec<Vec<u16>>,
+    levels: Vec<CompactCodes>,
 }
 
 impl Pyramid {
     /// Build from `plane` (bars `0..data_bars`), or `None` once `cancel` is set.
     pub fn build(plane: &PreFrames, data_bars: usize, cancel: &AtomicBool) -> Option<Pyramid> {
         let (frames, db) = (plane.len(), data_bars.min(plane.bars()));
-        let mut levels: Vec<Vec<u16>> = Vec::new();
+        let mut levels: Vec<CompactCodes> = Vec::new();
         let first = 1usize << PYRAMID_FROM;
         let n = frames.div_ceil(first);
-        let mut l0 = vec![0u16; n * db];
+        let mut l0 = plane.new_compact_like(n * db);
+        let mut scratch = vec![0u16; db];
         for b in 0..n {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            column_max(plane, (b * first, ((b + 1) * first).min(frames)), &mut l0[b * db..(b + 1) * db]);
+            column_max(plane, (b * first, ((b + 1) * first).min(frames)), &mut scratch);
+            l0.write_slice(b * db, &scratch);
         }
         levels.push(l0);
         loop {
@@ -453,15 +452,13 @@ impl Pyramid {
                 break;
             }
             let n = rows.div_ceil(2);
-            let mut next = vec![0u16; n * db];
+            let mut next = plane.new_compact_like(n * db);
             for b in 0..n {
-                let out = &mut next[b * db..(b + 1) * db];
-                out.copy_from_slice(&prev[2 * b * db..(2 * b + 1) * db]);
+                prev.read_slice_into(2 * b * db, &mut scratch);
                 if 2 * b + 1 < rows {
-                    for (m, &c) in out.iter_mut().zip(&prev[(2 * b + 1) * db..(2 * b + 2) * db]) {
-                        *m = (*m).max(c);
-                    }
+                    prev.max_slice_into((2 * b + 1) * db, &mut scratch);
                 }
+                next.write_slice(b * db, &scratch);
             }
             levels.push(next);
         }
@@ -469,16 +466,13 @@ impl Pyramid {
     }
 
     pub fn bytes(&self) -> usize {
-        self.levels.iter().map(|l| l.capacity() * 2).sum()
+        self.levels.iter().map(|l| l.capacity_bytes()).sum()
     }
 
     /// The largest block starting at `f` that ends by `f1`: (level index, size).
     fn block_at(&self, f: usize, f1: usize) -> Option<(usize, usize)> {
         let left = f1.checked_sub(f)?;
         if left == 0 || self.levels.is_empty() { return None; }
-        // Largest aligned power of two wholly inside the query. Searching
-        // every level for every block made planning a wide query quadratic
-        // in the number of levels, before any codes had even been read.
         let k = f.trailing_zeros().min(left.ilog2())
             .min(PYRAMID_FROM + self.levels.len() as u32 - 1);
         (k >= PYRAMID_FROM).then(|| ((k - PYRAMID_FROM) as usize, 1usize << k))
@@ -508,28 +502,29 @@ impl Pyramid {
             out[n..].fill(0);
         }
         let mut first = true;
-        let mut take = |m: &mut [u16], src: &[u16]| {
-            let s = &src[..n];
-            if first {
-                m[..n].copy_from_slice(s);
-                first = false;
-            } else {
-                for (a, &c) in m[..n].iter_mut().zip(s) {
-                    *a = (*a).max(c);
-                }
-            }
-        };
         let mut f = f0;
         while f < f1 {
             match self.block_at(f, f1) {
                 Some((k, size)) => {
                     let b = f / size;
-                    take(out, &self.levels[k][b * db..(b + 1) * db]);
+                    if first {
+                        self.levels[k].read_slice_into(b * db, &mut out[..n]);
+                        first = false;
+                    } else {
+                        self.levels[k].max_slice_into(b * db, &mut out[..n]);
+                    }
                     f += size;
                 }
                 None => {
-                    let Some(row) = plane.row(f) else { break };
-                    take(out, row);
+                    let ok = if first {
+                        plane.read_row_into(f, &mut out[..n])
+                    } else {
+                        plane.max_row_into(f, &mut out[..n])
+                    };
+                    if !ok {
+                        break;
+                    }
+                    first = false;
                     f += 1;
                 }
             }
@@ -542,17 +537,13 @@ impl Pyramid {
 
 /// One level of a sparse table over a range of frames: row `f − start` is
 /// the per-bar maximum of frames `f .. f + 2^k` (clipped at the end of the
-/// track). A column whose width `L` is between `2^k` and `3 * 2^k` is the
-/// maximum of up to three such rows, all lying wholly inside the column and
-/// together covering it, so the result
-/// is exactly the frame-by-frame maximum. The extra block covers rounded
-/// 8/9-frame columns without rebuilding a four-frame level on every notch.
+/// track). Stored in the same compact bit width as the source plane.
 pub struct Level {
     pub k: u32,
     pub start: usize,
     pub end: usize,
     db: usize,
-    rows: Vec<u16>,
+    rows: CompactCodes,
 }
 
 impl Level {
@@ -570,48 +561,39 @@ impl Level {
         let available = plane.len().checked_sub(start)?;
         if count > available { return None; }
         let block = 1usize.checked_shl(k)?;
-        let mut rows = vec![0u16; count.checked_mul(db)?];
+        let total = count.checked_mul(db)?;
+        let mut rows = plane.new_compact_like(total);
         if count == 0 || db == 0 {
             return Some(Level { k, start, end, db, rows });
         }
 
-        // A one- or two-frame window needs no scan state. Keep the small
-        // zoom levels to one pass, rather than pay the block scans' overhead.
         if block <= 2 {
+            let mut scratch = vec![0u16; db];
             for i in 0..count {
                 if i % 256 == 0 && cancelled() { return None; }
-                let src = &plane.row(start + i)?[..db];
-                let dst = &mut rows[i * db..(i + 1) * db];
+                if !plane.read_row_into(start + i, &mut scratch) { return None; }
                 if block == 2 && start + i + 1 < plane.len() {
-                    let next = &plane.row(start + i + 1)?[..db];
-                    for ((m, &a), &b) in dst.iter_mut().zip(src).zip(next) { *m = a.max(b); }
-                } else {
-                    dst.copy_from_slice(src);
+                    if !plane.max_row_into(start + i + 1, &mut scratch) { return None; }
                 }
+                rows.write_slice(i * db, &scratch);
             }
         } else {
-            // A window of 2^k rows, k >= 2: the suffix maximum of its block
-            // and the prefix maximum of the next, each source row read at
-            // most twice whatever k is (the old doubling read it k times).
             let source_count = count.saturating_add(block - 1).min(available);
             let mut scan = vec![0u16; db];
-            // Finish each block's suffix and the next block's prefix while
-            // its output rows are still hot. The immutable source can be
-            // read twice, but no halo or second output buffer is stored.
+            let mut row_tmp = vec![0u16; db];
             for lo in (0..count).step_by(block) {
                 let right = lo.saturating_add(block).min(source_count);
                 for i in (lo..right).rev() {
                     if (i % 256 == 0 || i + 1 == right) && cancelled() { return None; }
-                    let src = &plane.row(start + i)?[..db];
                     if i + 1 == right {
-                        scan.copy_from_slice(src);
-                    } else {
-                        for (m, &c) in scan.iter_mut().zip(src) { *m = (*m).max(c); }
+                        if !plane.read_row_into(start + i, &mut scan) { return None; }
+                    } else if !plane.max_row_into(start + i, &mut scan) {
+                        return None;
                     }
-                    if i < count { rows[i * db..(i + 1) * db].copy_from_slice(&scan); }
+                    if i < count {
+                        rows.write_slice(i * db, &scan);
+                    }
                 }
-                // A final partial block has no following prefix. Adding a
-                // prefix from inside it would include frames before i.
                 if right == source_count { continue; }
                 let mut loaded = right - 1;
                 for i in lo + 1..lo.saturating_add(block).min(count) {
@@ -619,11 +601,15 @@ impl Level {
                     let tail = i.saturating_add(block - 1).min(source_count - 1);
                     while loaded < tail {
                         loaded += 1;
-                        let src = &plane.row(start + loaded)?[..db];
-                        if loaded == right { scan.copy_from_slice(src); }
-                        else { for (m, &c) in scan.iter_mut().zip(src) { *m = (*m).max(c); } }
+                        if loaded == right {
+                            if !plane.read_row_into(start + loaded, &mut scan) { return None; }
+                        } else if !plane.max_row_into(start + loaded, &mut scan) {
+                            return None;
+                        }
                     }
-                    for (m, &c) in rows[i * db..(i + 1) * db].iter_mut().zip(&scan) { *m = (*m).max(c); }
+                    rows.read_slice_into(i * db, &mut row_tmp);
+                    for (m, &c) in row_tmp.iter_mut().zip(&scan) { *m = (*m).max(c); }
+                    rows.write_slice(i * db, &row_tmp);
                 }
             }
         }
@@ -632,7 +618,7 @@ impl Level {
     }
 
     pub fn bytes(&self) -> usize {
-        self.rows.capacity() * 2
+        self.rows.capacity_bytes()
     }
 
     /// Whether it answers a column of frames `f0..f1`.
@@ -641,8 +627,7 @@ impl Level {
         b <= l && l <= 3 * b && f0 >= self.start && f1 - b < self.end
     }
 
-    /// Stored rows read for an interval that this level answers. The final
-    /// block ends exactly at f1; overlap is harmless for integer maxima.
+    /// Stored rows read for an interval that this level answers.
     pub fn rows_for(&self, (f0, f1): (usize, usize)) -> usize {
         (f1 - f0).div_ceil(1usize << self.k)
     }
@@ -652,23 +637,14 @@ impl Level {
         let db = self.db;
         let block = 1usize << self.k;
         let a = f0 - self.start;
-        let first = &self.rows[a * db..(a + 1) * db];
+        self.rows.read_slice_into(a * db, out);
         let reads = self.rows_for((f0, f1));
-        if reads == 1 {
-            out.copy_from_slice(first);
-        } else {
+        if reads >= 2 {
             let z = f1 - block - self.start;
-            let last = &self.rows[z * db..(z + 1) * db];
-            if reads == 2 {
-                for ((m, &x), &y) in out.iter_mut().zip(first).zip(last) {
-                    *m = x.max(y);
-                }
-            } else {
+            self.rows.max_slice_into(z * db, out);
+            if reads >= 3 {
                 let b = a + block;
-                let middle = &self.rows[b * db..(b + 1) * db];
-                for (((m, &x), &y), &z) in out.iter_mut().zip(first).zip(middle).zip(last) {
-                    *m = x.max(y).max(z);
-                }
+                self.rows.max_slice_into(b * db, out);
             }
         }
     }
@@ -886,12 +862,12 @@ pub fn rasterize(
         }
         max_block.0 = max_block.0.max(f1 - f0);
         if g_hi > g_lo {
-            let first = &plane.row(f0)?[g_lo..g_hi];
-            colmax.copy_from_slice(first);
+            if !plane.read_row_range_into(f0, g_lo, g_hi, &mut colmax) {
+                return None;
+            }
             for f in f0 + 1..f1 {
-                let row = &plane.row(f)?[g_lo..g_hi];
-                for (m, &c) in colmax.iter_mut().zip(row) {
-                    *m = (*m).max(c);
+                if !plane.max_row_range_into(f, g_lo, g_hi, &mut colmax) {
+                    return None;
                 }
             }
         } else {
@@ -1426,7 +1402,7 @@ mod true_cqt_geometry_tests {
         out.copy_from_slice(&first[..out.len()]);
         for f in f0 + 1..f1 {
             let Some(row) = plane.row(f) else { break };
-            for (m, &c) in out.iter_mut().zip(row) {
+            for (m, &c) in out.iter_mut().zip(row.iter()) {
                 if c > *m {
                     *m = c;
                 }
@@ -1468,7 +1444,13 @@ mod true_cqt_geometry_tests {
             }
             levels.push(next);
         }
-        Some(Pyramid { bars: db, levels })
+        Some(Pyramid {
+            bars: db,
+            levels: levels
+                .into_iter()
+                .map(|l| CompactCodes::from_u16_vec(l, plane.max_code(), plane.shift()))
+                .collect(),
+        })
     }
 
     fn v162_rasterize(
@@ -1569,16 +1551,18 @@ mod true_cqt_geometry_tests {
             }
         };
         let mut f = f0;
+        let mut tmp = vec![0u16; db];
         while f < f1 {
             match p.block_at(f, f1) {
                 Some((k, size)) => {
                     let b = f / size;
-                    take(out, &p.levels[k][b * db..(b + 1) * db]);
+                    p.levels[k].read_slice_into(b * db, &mut tmp);
+                    take(out, &tmp);
                     f += size;
                 }
                 None => {
                     let Some(row) = plane.row(f) else { break };
-                    take(out, row);
+                    take(out, &row);
                     f += 1;
                 }
             }

@@ -16,12 +16,15 @@ pub const EXPIRY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Where the misses live: `~/.moosik/lyrics-miss.json`. A test build never
 /// touches the user's profile.
-pub fn default_file() -> PathBuf {
+pub fn default_file() -> PathBuf { profile_file("lyrics-miss.json") }
+
+/// `name` in `~/.moosik`, or in the test profile for a test build.
+pub(super) fn profile_file(name: &str) -> PathBuf {
     #[cfg(test)]
-    return crate::spectrum::test_profile::root().join(".moosik").join("lyrics-miss.json");
+    return crate::spectrum::test_profile::root().join(".moosik").join(name);
     #[cfg(not(test))]
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map_or_else(|| PathBuf::from("."), PathBuf::from)
-        .join(".moosik").join("lyrics-miss.json")
+        .join(".moosik").join(name)
 }
 
 /// The misses file, read on first use.
@@ -73,26 +76,31 @@ impl Misses {
     /// file is never seen half-written.
     fn write(&self) -> std::io::Result<()> {
         let Some(m) = &self.map else { return Ok(()) };
-        if let Some(dir) = self.file.parent() { std::fs::create_dir_all(dir)?; }
-        let tmp = self.file.with_extension("json.saving");
-        let r = std::fs::write(&tmp, serde_json::to_vec(m).map_err(std::io::Error::other)?)
-            .and_then(|_| std::fs::rename(&tmp, &self.file));
-        if r.is_err() { let _ = std::fs::remove_file(&tmp); }
-        r
+        write_json(&self.file, m)
     }
+}
+
+/// Write `value` to a temporary file beside `file` and rename it over.
+pub(super) fn write_json(file: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() { std::fs::create_dir_all(dir)?; }
+    let tmp = file.with_extension("json.saving");
+    let r = std::fs::write(&tmp, serde_json::to_vec(value).map_err(std::io::Error::other)?)
+        .and_then(|_| std::fs::rename(&tmp, file));
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    r
 }
 
 /// `path|size|modified`, or `None` for a file that cannot be read.
 /// The file as it is, and what was asked for it: corrected tags (or tags
 /// from outside the file) are a new question.
-fn key(track: &Path, query: &str) -> Option<String> {
+pub(super) fn key(track: &Path, query: &str) -> Option<String> {
     let m = std::fs::metadata(track).ok()?;
     Some(format!("{}|{}|{}|{}", track.display(), m.len(), secs(m.modified().ok()?), query))
 }
 
-fn secs(t: SystemTime) -> u64 { t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+pub(super) fn secs(t: SystemTime) -> u64 { t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
-fn expired(at: u64, now: SystemTime) -> bool { secs(now).saturating_sub(at) >= EXPIRY.as_secs() }
+pub(super) fn expired(at: u64, now: SystemTime) -> bool { secs(now).saturating_sub(at) >= EXPIRY.as_secs() }
 
 #[cfg(test)]
 mod tests {

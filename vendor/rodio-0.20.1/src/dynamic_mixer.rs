@@ -205,6 +205,20 @@ where
     }
 
     fn sum_current_sources(&mut self) -> S {
+        // Fast path for the usual single playing source: same arithmetic as
+        // the loop below (zero_value().saturating_add(value), keeping e.g. the
+        // -0.0 handling), and the source is dropped when it returns None, as
+        // the drain loop does. Only the Vec shuffling is skipped.
+        if self.current_sources.len() == 1 {
+            return match self.current_sources[0].next() {
+                Some(value) => S::zero_value().saturating_add(value),
+                None => {
+                    self.current_sources.clear();
+                    S::zero_value()
+                }
+            };
+        }
+
         let mut sum = S::zero_value();
 
         for mut source in self.current_sources.drain(..) {

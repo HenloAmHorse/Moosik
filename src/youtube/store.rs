@@ -32,7 +32,8 @@ fn key(path: &Path) -> String {
 fn with<T>(file: &Path, f: impl FnOnce(&mut HashMap<String, Info>) -> T) -> T {
     let mut g = RECORDS.lock().unwrap_or_else(|p| p.into_inner());
     if g.as_ref().is_none_or(|(p, _)| p != file) {
-        let map = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // One that cannot be read is set aside, not saved over by the next record.
+        let map = crate::load_json(file);
         *g = Some((file.to_path_buf(), map));
     }
     f(&mut g.as_mut().expect("just loaded").1)
@@ -48,17 +49,32 @@ pub fn lookup(records: &Path, path: &Path) -> Option<Info> {
     with(records, |m| m.get(&key(path)).cloned())
 }
 
-/// Remember where `path` came from; written aside, then moved into place.
+/// Remember where `path` came from; written aside, flushed, then moved into place.
 pub fn record(records: &Path, path: &Path, info: &Info) -> Result<(), String> {
     with(records, |m| {
         m.insert(key(path), info.clone());
-        let text = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
-        if let Some(d) = records.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let tmp = records.with_extension("json.part");
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, records)).map_err(|e| format!("{}: {e}", records.display()))
+        save(records, m)
     })
+}
+
+/// Forget these files (pruned from the cache), so the records do not grow
+/// for ever. Saved only if one was known.
+pub fn forget(records: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    with(records, |m| {
+        let n = m.len();
+        for p in paths {
+            m.remove(&key(p));
+        }
+        if m.len() == n { Ok(()) } else { save(records, m) }
+    })
+}
+
+fn save(records: &Path, m: &HashMap<String, Info>) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
+    if let Some(d) = records.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    crate::write_atomic(records, text).map_err(|e| format!("{}: {e}", records.display()))
 }
 
 #[cfg(test)]
@@ -76,5 +92,37 @@ mod tests {
         assert_eq!(lookup(&f, Path::new(r"c:\cache\JNQXAC9IVRW.WEBM")), Some(info));
         assert_eq!(lookup(&f, Path::new(r"C:\Cache\other.webm")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn info(id: &str) -> Info {
+        Info { id: id.into(), title: "t".into(), artist: "a".into(), album: "YouTube".into(), duration: None, url: "u".into(), video_asked: None }
+    }
+
+    /// Pruned cache files lose their records; a download's record stays.
+    #[test]
+    fn pruned_files_are_forgotten() {
+        let dir = crate::spectrum::test_profile::root().join("ytstore-forget");
+        let f = file(&dir);
+        let (cached, kept) = (Path::new(r"C:\Cache\aaa.webm"), Path::new(r"C:\Music\Moosik\b [bbb].webm"));
+        record(&f, cached, &info("aaa")).unwrap();
+        record(&f, kept, &info("bbb")).unwrap();
+        forget(&f, &[cached.to_path_buf(), PathBuf::from(r"C:\Cache\aaa.jpg")]).unwrap();
+        *RECORDS.lock().unwrap() = None;
+        assert_eq!(lookup(&f, cached), None);
+        assert_eq!(lookup(&f, kept), Some(info("bbb")));
+    }
+
+    /// A record file that does not read is set aside, not replaced by a
+    /// one-entry map on the next arrival.
+    #[test]
+    fn an_unreadable_record_file_is_kept() {
+        let dir = crate::spectrum::test_profile::root().join("ytstore-corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = file(&dir);
+        std::fs::write(&f, "{ not json").unwrap();
+        *RECORDS.lock().unwrap() = None;
+        record(&f, Path::new(r"C:\Cache\ccc.webm"), &info("ccc")).unwrap();
+        let aside = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).count();
+        assert_eq!(aside, 1, "the old records are kept as .corrupt-*");
     }
 }

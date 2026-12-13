@@ -10,7 +10,7 @@ where
     I: Source,
     I::Item: Sample,
 {
-    Amplify { input, factor }
+    Amplify { input, factor, replay_gain: None }
 }
 
 /// Filter that modifies each sample by a given value.
@@ -18,6 +18,41 @@ where
 pub struct Amplify<I> {
     input: I,
     factor: f32,
+    replay_gain: Option<GainRamp>,
+}
+
+#[derive(Clone, Debug)]
+struct GainRamp {
+    current: f32,
+    start: f32,
+    target: f32,
+    left: u32,
+    frames: u32,
+    channel: u16,
+    channels: u16,
+}
+
+impl<I: Source> Amplify<I>
+where
+    I::Item: Sample,
+{
+    pub(crate) fn set_replay_gain(&mut self, target: f32) {
+        let frames = (self.input.sample_rate() / 100).max(1);
+        let channels = self.input.channels().max(1);
+        let gain = self.replay_gain.get_or_insert(GainRamp {
+            current: target, start: target, target, left: 0, frames, channel: 0, channels,
+        });
+        if gain.channels != channels {
+            gain.channel = 0;
+            gain.channels = channels;
+        }
+        if gain.target != target {
+            gain.start = gain.current;
+            gain.target = target;
+            gain.frames = frames;
+            gain.left = frames;
+        }
+    }
 }
 
 impl<I> Amplify<I> {
@@ -55,7 +90,26 @@ where
 
     #[inline]
     fn next(&mut self) -> Option<I::Item> {
-        self.input.next().map(|value| value.amplify(self.factor))
+        let value = self.input.next()?;
+        let factor = if let Some(gain) = &mut self.replay_gain {
+            if gain.channel == 0 && gain.left > 0 {
+                gain.left -= 1;
+                gain.current = if gain.left == 0 {
+                    gain.target
+                } else {
+                    let progress = (gain.frames - gain.left) as f32 / gain.frames as f32;
+                    gain.start + (gain.target - gain.start) * progress
+                };
+            }
+            gain.channel += 1;
+            if gain.channel == gain.channels {
+                gain.channel = 0;
+            }
+            self.factor * gain.current
+        } else {
+            self.factor
+        };
+        Some(value.amplify(factor))
     }
 
     #[inline]
@@ -98,6 +152,10 @@ where
 
     #[inline]
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.input.try_seek(pos)
+        self.input.try_seek(pos)?;
+        if let Some(gain) = &mut self.replay_gain {
+            gain.channel = 0;
+        }
+        Ok(())
     }
 }

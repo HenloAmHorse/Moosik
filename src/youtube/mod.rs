@@ -9,6 +9,7 @@
 //! Every yt-dlp run is a hidden child process (no console window), reads no
 //! user config, and keeps its cache inside Moosik's folder.
 
+pub mod direct;
 pub mod install;
 pub mod store;
 pub mod stream;
@@ -131,7 +132,27 @@ pub fn hide(c: &mut Command) {
 }
 
 /// The last line yt-dlp marked as an error, else the last line it wrote.
+/// Set once yt-dlp shows it can no longer read YouTube (the app shows a
+/// banner with Update); cleared by a successful update.
+pub static OUTDATED: AtomicBool = AtomicBool::new(false);
+
+/// What yt-dlp says when YouTube's player changed under it: its links
+/// would be refused or crawl at 0 KB/s.
+pub fn outdated(stderr: &str) -> bool {
+    let hit = ["challenge solving failed", "nsig extraction failed", "Signature extraction failed"].iter().any(|s| stderr.contains(s));
+    if hit {
+        OUTDATED.store(true, Ordering::Relaxed);
+    }
+    hit
+}
+
+/// The error a fetch stops with when `outdated`.
+pub const NEEDS_UPDATE: &str = "yt-dlp is out of date (YouTube changed): press Update";
+
 fn reason(stderr: &str) -> String {
+    if outdated(stderr) {
+        return NEEDS_UPDATE.into();
+    }
     let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let line = lines.iter().rev().find(|l| l.starts_with("ERROR:")).or(lines.last()).copied().unwrap_or("yt-dlp stopped without saying why");
     let why: String = line.trim_start_matches("ERROR:").trim().chars().take(300).collect();
@@ -340,6 +361,13 @@ pub fn fetch(tools: &Path, id: &str, music: bool, audio: bool, video: Option<u32
         return Err("not a YouTube video id".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    match fetch_direct(tools, id, music, audio, video, dir, cancel, progress, arrived) {
+        Ok(f) => return Ok(f),
+        Err(e) if e == "cancelled" || e == "no video Windows can play" => return Err(e),
+        Err(e) if e.starts_with(LOOK) => return Err(e[LOOK.len()..].to_string()),
+        // Not a plain file, or the links refused: yt-dlp fetches it itself.
+        Err(e) => crate::mlog!("yt      {id} through yt-dlp ({e})"),
+    }
     match fetch_once(tools, id, music, audio, video, true, dir, cancel, progress, arrived) {
         // No picture Windows can play, or (less likely) nothing without
         // the HLS lists left out: the audio alone, from a full look.
@@ -351,6 +379,50 @@ pub fn fetch(tools: &Path, id: &str, music: bool, audio: bool, video: Option<u32
     }
 }
 
+/// A failed look, told apart from a failed fetch.
+const LOOK: &str = "look: ";
+
+/// `fetch` by Moosik's own requests (see `direct`): a look (kept, taken
+/// ahead, or taken now), then the files side by side. No picture Windows can
+/// play: the audio alone. A look that fails for any other reason is the
+/// fetch's failure, not tried again through yt-dlp (it would fail the same
+/// way, seconds later); a look that is not plain files, or links that do
+/// not answer, are.
+#[allow(clippy::too_many_arguments)]
+fn fetch_direct(tools: &Path, id: &str, music: bool, audio: bool, video: Option<u32>, dir: &Path, cancel: &AtomicBool,
+                progress: [&Progress; 2], arrived: &mut dyn FnMut(Arrival)) -> Result<Fetched, String> {
+    let mut used_key = direct::Key { id: id.to_string(), music, audio, video };
+    let (look, was_cached) = match direct::get_with_origin(tools, &used_key, cancel) {
+        Err(e) if e.contains("Requested format is not available") && audio && video.is_some() => {
+            used_key.video = None;
+            direct::get_with_origin(tools, &used_key, cancel)
+        }
+        Err(e) if e.contains("Requested format is not available") && !audio => return Err("no video Windows can play".into()),
+        Err(e) if e == "cancelled" || e.contains("not a plain file") => return Err(e),
+        Err(e) => return Err(format!("{LOOK}{e}")),
+        r => r,
+    }?;
+    match direct::fetch(&look, dir, cancel, progress, arrived) {
+        Ok(f) => Ok(f),
+        Err(e) if e == "cancelled" => Err(e),
+        Err(e) => {
+            // Never leave a rejected/403 link poisoned in LOOKS until its 6 h expiry.
+            direct::forget(&used_key);
+            if was_cached && !cancel.load(Ordering::Relaxed) {
+                crate::mlog!("yt      cached look for {id} failed ({e}); taking a fresh look");
+                if let Ok(fresh) = direct::get_fresh(tools, &used_key) {
+                    let retry = direct::fetch(&fresh, dir, cancel, progress, arrived);
+                    if retry.is_err() {
+                        direct::forget(&used_key);
+                    }
+                    return retry;
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_once(tools: &Path, id: &str, music: bool, audio: bool, video: Option<u32>, skip_hls: bool, dir: &Path, cancel: &AtomicBool,
               progress: [&Progress; 2], arrived: &mut dyn FnMut(Arrival)) -> Result<Fetched, String> {
@@ -359,6 +431,7 @@ fn fetch_once(tools: &Path, id: &str, music: bool, audio: bool, video: Option<u3
         (false, Some(h)) => video_format(h),
         _ => "bestaudio".to_string(),
     };
+    drop_stale_parts(dir, id, audio, video.is_some());
     let mut c = ytdlp(tools);
     // The HLS lists are another slow request, and nothing played here
     // comes from them.
@@ -393,40 +466,49 @@ fn fetch_once(tools: &Path, id: &str, music: bool, audio: bool, video: Option<u3
     let mut got: [Option<PathBuf>; 2] = [None, None];
     // The file arriving now, and whether it is the picture.
     let mut now: Option<(PathBuf, bool)> = None;
+    // A cancel is acted on at once, not at yt-dlp's next line (none comes
+    // during a network stall): the watcher ends the process, which ends the
+    // reading below.
     if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines() {
-            if cancel.load(Ordering::Relaxed) {
-                kill_tree(&mut child);
-                if let Some((f, _)) = now {
-                    stream::end(&f, false);
+        kill_on_cancel(child.id(), cancel, || {
+            for line in BufReader::new(out).lines() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-                return Err("cancelled".into());
-            }
-            let Ok(line) = line else { break };
-            if let Some(rest) = line.strip_prefix("MOOSIK-PROGRESS ") {
-                let p = progress[now.as_ref().is_some_and(|n| n.1) as usize];
-                let mut it = rest.split_whitespace().map(|n| n.parse::<f64>().unwrap_or(0.0) as u64);
-                p.done.store(it.next().unwrap_or(0), Ordering::Relaxed);
-                p.total.store(it.next().unwrap_or(0), Ordering::Relaxed);
-            } else if let Some((ext, size, video, i)) = line.strip_prefix("MOOSIK-START ").and_then(|r| parse_start(r, music)) {
-                let file = dir.join(format!("{id}{}.{ext}", if video { ".video" } else { "" }));
-                // A size YouTube gives is the size the file will be; without
-                // one, the file is played once it is all in.
-                if let Some(total) = size {
-                    stream::begin(&file, part_of(&file), total);
-                }
-                arrived(Arrival::Started { file: file.clone(), video, info: i.clone() });
-                info = Some(i);
-                now = Some((file, video));
-            } else if let Some(rest) = line.strip_prefix("MOOSIK-FILE ") {
-                let f = PathBuf::from(rest.trim());
-                if let Some((file, video)) = now.take() {
-                    stream::end(&file, true);
-                    arrived(Arrival::Finished { file, video });
-                    got[video as usize] = Some(f);
+                let Ok(line) = line else { break };
+                if let Some(rest) = line.strip_prefix("MOOSIK-PROGRESS ") {
+                    let p = progress[now.as_ref().is_some_and(|n| n.1) as usize];
+                    let mut it = rest.split_whitespace().map(|n| n.parse::<f64>().unwrap_or(0.0) as u64);
+                    p.done.store(it.next().unwrap_or(0), Ordering::Relaxed);
+                    p.total.store(it.next().unwrap_or(0), Ordering::Relaxed);
+                } else if let Some((ext, size, video, i)) = line.strip_prefix("MOOSIK-START ").and_then(|r| parse_start(r, music)) {
+                    let file = dir.join(format!("{id}{}.{ext}", if video { ".video" } else { "" }));
+                    // A size YouTube gives is the size the file will be; without
+                    // one, the file is played once it is all in.
+                    if let Some(total) = size {
+                        stream::begin(&file, part_of(&file), total);
+                    }
+                    arrived(Arrival::Started { file: file.clone(), video, info: i.clone() });
+                    info = Some(i);
+                    now = Some((file, video));
+                } else if let Some(rest) = line.strip_prefix("MOOSIK-FILE ") {
+                    let f = PathBuf::from(rest.trim());
+                    if let Some((file, video)) = now.take() {
+                        stream::end(&file, true);
+                        arrived(Arrival::Finished { file, video });
+                        got[video as usize] = Some(f);
+                    }
                 }
             }
+        });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        kill_tree(&mut child);
+        if let Some((f, _)) = now {
+            stream::end(&f, false);
         }
+        let _ = err_thread.join();
+        return Err("cancelled".into());
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     if let Some((f, _)) = now {
@@ -441,6 +523,26 @@ fn fetch_once(tools: &Path, id: &str, music: bool, audio: bool, video: Option<u3
         (true, _) => Err("yt-dlp finished but did not say where the file went".into()),
         _ if stderr.contains("Requested format is not available") => Err("Requested format is not available".into()),
         _ => Err(reason(&stderr)),
+    }
+}
+
+/// Delete what is left of an earlier fetch of `id` (the audio's parts, the
+/// picture's or both) before yt-dlp starts. A fetch of Moosik's own sizes its
+/// part in full at once; killed half-way, that part is whole in size with
+/// holes of zeros, and yt-dlp, resuming it, asks for the bytes past its end,
+/// is told there are none, and takes it as done: a broken song served from
+/// the cache ever after (audit r7 #7). One still being written is left.
+fn drop_stale_parts(dir: &Path, id: &str, audio: bool, video: bool) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(n) = name.to_str() else { continue };
+        let Some(rest) = n.strip_prefix(id).and_then(|r| r.strip_prefix('.')) else { continue };
+        let Some(file) = rest.strip_suffix(".part") else { continue };
+        let is_video = file.starts_with("video.");
+        if (if is_video { video } else { audio }) && !stream::downloading(&dir.join(&n[..n.len() - 5])) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -460,6 +562,45 @@ fn parse_start(rest: &str, music: bool) -> Option<(String, Option<u64>, bool, In
     let video = it.next()?.parse::<u32>().is_ok();
     let info = parse_info(it.next()?, music)?;
     (!ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())).then_some((ext, size, video, info))
+}
+
+/// Run `body` (reading a child's output) while a watcher ends process `pid`
+/// and its children as soon as `cancel` is set, so a child that prints
+/// nothing still stops when asked. `pid` must be a child not yet waited for
+/// (so the id cannot be another process's).
+fn kill_on_cancel<R>(pid: u32, cancel: &AtomicBool, body: impl FnOnce() -> R) -> R {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let watcher = s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    kill_pid_tree(pid);
+                    return;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(50));
+            }
+        });
+        let r = body();
+        done.store(true, Ordering::Relaxed);
+        watcher.thread().unpark();
+        r
+    })
+}
+
+/// End process `pid` and everything it started.
+fn kill_pid_tree(pid: u32) {
+    #[cfg(windows)]
+    let mut c = Command::new("taskkill");
+    #[cfg(windows)]
+    {
+        hide(&mut c);
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+    }
+    #[cfg(not(windows))]
+    let mut c = Command::new("kill");
+    #[cfg(not(windows))]
+    c.args(["-9", &pid.to_string()]);
+    let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 /// Stop a yt-dlp run and everything it started. The Windows yt-dlp.exe is
@@ -566,16 +707,19 @@ pub fn tidy(title: &str, channel: Option<&str>) -> (String, Option<String>) {
     const NOISE: &[&str] = &["official", "video", "mv", "m/v", "audio", "lyric", "visualizer", "visualiser", "hd", "4k", "hq",
         "remaster", "music", "公式", "歌詞", "full", "ver."];
     let channel = channel.map(|c| c.trim_end_matches(" - Topic").trim_end_matches("VEVO").trim().to_string()).filter(|c| !c.is_empty());
-    // Drop bracketed parts that are only decoration.
+    // Drop bracketed parts that are only decoration, looking on past one
+    // that is not: "Song (feat. X) (Official Video)" (audit r7 #9).
     let mut t = title.to_string();
     for (open, close) in [('(', ')'), ('[', ']'), ('【', '】'), ('（', '）')] {
-        while let Some(a) = t.find(open) {
+        let mut from = 0;
+        while let Some(a) = t[from..].find(open).map(|a| from + a) {
             let Some(b) = t[a..].find(close).map(|b| a + b) else { break };
             let inner = t[a + open.len_utf8()..b].to_lowercase();
             if NOISE.iter().any(|w| inner.contains(w)) {
                 t.replace_range(a..b + close.len_utf8(), " ");
+                from = a;
             } else {
-                break;
+                from = b + close.len_utf8();
             }
         }
     }
@@ -591,10 +735,15 @@ pub fn tidy(title: &str, channel: Option<&str>) -> (String, Option<String>) {
             }
         }
     }
-    // Trailing decoration outside brackets: "… Official Music Video".
-    let lower = t.to_lowercase();
+    // Trailing decoration outside brackets: "… Official Music Video". Matched
+    // on the title itself: lowercasing can change its length ("İ" grows,
+    // "K" shrinks), and a cut measured on the lowercase cut the title wrong
+    // or inside a character (audit r7 #6).
+    let end = t.trim_end().len();
     for tail in [" official music video", " official video", " music video", " official audio", " lyric video", " mv"] {
-        if let Some(i) = lower.rfind(tail).filter(|&i| i + tail.len() == lower.trim_end().len()) {
+        if let Some(i) = end.checked_sub(tail.len())
+            && t.get(i..end).is_some_and(|w| w.eq_ignore_ascii_case(tail))
+        {
             t.truncate(i);
             break;
         }
@@ -654,9 +803,13 @@ pub fn cached(dir: &Path, id: &str) -> Option<PathBuf> {
 
 /// Delete the oldest cached files until the folder fits `budget` bytes
 /// (`CACHE_BYTES` after each arrival, 0 to clear it), never a file in `keep`
-/// (on the playlist).
-pub fn prune(dir: &Path, keep: &[PathBuf], budget: u64) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+/// (on the playlist), and never a download still arriving (audit r7 #3: a
+/// full cache took the part being written, and the song stopped part-way).
+/// Clearing (budget 0) runs with nothing arriving, so it takes leftover parts.
+/// Returns the files it removed.
+pub fn prune(dir: &Path, keep: &[PathBuf], budget: u64) -> Vec<PathBuf> {
+    let mut gone = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return gone };
     let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .flatten()
         .filter_map(|e| {
@@ -670,11 +823,52 @@ pub fn prune(dir: &Path, keep: &[PathBuf], budget: u64) {
         if used <= budget {
             break;
         }
-        if keep.contains(&path) {
+        let arriving = path.extension().is_some_and(|e| e == "part") && budget > 0;
+        if keep.contains(&path) || arriving || stream::downloading(&path) {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
             used -= len;
+            gone.push(path);
+        }
+    }
+    gone
+}
+
+/// The songs (audio files) in the cache past the `n` latest, by when each came.
+/// Their analyses are let go; the audio stays to its own budget.
+pub fn songs_past(dir: &Path, n: usize) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut songs: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter(|e| is_song(&e.path()))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().unwrap_or(std::time::UNIX_EPOCH), e.path())))
+        .collect();
+    songs.sort_by(|a, b| b.0.cmp(&a.0));
+    songs.into_iter().skip(n).map(|s| s.1).collect()
+}
+
+/// `<id>.<audio ext>`: not a video, cover, lyrics or part file.
+pub fn is_song(p: &Path) -> bool {
+    let stem_plain = p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| !s.contains('.'));
+    let audio = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "webm" | "m4a" | "opus" | "ogg" | "mp3" | "mp4" | "aac"));
+    stem_plain && audio
+}
+
+/// Keep only the `n` latest music videos in the cache (by when each came),
+/// and any in `keep` (playing or arriving). A video let go comes back with
+/// Get video.
+pub fn prune_videos(dir: &Path, keep: &[PathBuf], n: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut videos: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|s| s.ends_with(".video.webm")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().unwrap_or(std::time::UNIX_EPOCH), e.path())))
+        .collect();
+    videos.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, v) in videos.into_iter().skip(n) {
+        if !keep.contains(&v) && !stream::downloading(&v) {
+            let _ = std::fs::remove_file(v);
         }
     }
 }
@@ -712,6 +906,51 @@ pub fn music_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// r7 threads (5): a cancel ends a child that prints nothing (yt-dlp in
+    /// a network stall) at once, through a grandchild holding the pipe too,
+    /// instead of waiting for its next line. Hidden: no window opens.
+    #[cfg(windows)]
+    #[test]
+    fn r7_cancel_kills_a_silent_child() {
+        let mut c = Command::new("cmd");
+        hide(&mut c);
+        // cmd starts a silent 60 s wait that shares its stdout.
+        let mut child = c
+            .args(["/C", "powershell -NoProfile -NonInteractive -Command Start-Sleep -Seconds 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let cancel = AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let lines = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            kill_on_cancel(child.id(), &cancel, || BufReader::new(out).lines().count())
+        });
+        kill_tree(&mut child);
+        assert_eq!(lines, 0);
+        assert!(t.elapsed() < std::time::Duration::from_secs(15), "the read went on {:?} after the cancel", t.elapsed());
+        // Not cancelled: the watcher stays out of the way and ends with the body.
+        let t = std::time::Instant::now();
+        assert_eq!(kill_on_cancel(u32::MAX, &AtomicBool::new(false), || 7), 7);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_unsolved_challenge_asks_for_an_update() {
+        let err = "WARNING: [youtube] [jsc] Error solving n challenge request using \"deno\" provider: TypeError: a.addOnDisposeCallback is not a function
+WARNING: [youtube] L6ODi7Kcwbo: n challenge solving failed: Some formats may be missing.
+ERROR: [youtube] L6ODi7Kcwbo: Requested format is not available";
+        assert_eq!(reason(err), NEEDS_UPDATE);
+        assert!(OUTDATED.load(Ordering::Relaxed));
+        assert!(!outdated("ERROR: Video unavailable"));
+    }
 
     #[test]
     fn search_results_keep_videos_and_drop_live_streams_and_channels() {
@@ -919,6 +1158,36 @@ mod tests {
     }
 
     #[test]
+    fn only_the_latest_videos_are_kept() {
+        let d = std::env::temp_dir().join(format!("moosik-ytvideos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        let mut names = Vec::new();
+        for i in 0..5u64 {
+            let v = d.join(format!("vid{i:08}xyz.video.webm"));
+            let f = std::fs::File::create(&v).unwrap();
+            f.set_modified(t0 + std::time::Duration::from_secs(i * 10)).unwrap();
+            names.push(v);
+        }
+        std::fs::write(d.join("vid00000000xyz.webm"), b"audio").unwrap();
+        // The oldest is playing: kept beside the two latest.
+        prune_videos(&d, &[names[0].clone()], 2);
+        let left: Vec<bool> = names.iter().map(|v| v.is_file()).collect();
+        assert_eq!(left, [true, false, false, true, true]);
+        assert!(d.join("vid00000000xyz.webm").is_file(), "audio is not a video");
+        // Songs: only audio counts, newest first kept.
+        let a1 = d.join("aaa.webm");
+        std::fs::File::create(&a1).unwrap().set_modified(t0 + std::time::Duration::from_secs(500)).unwrap();
+        std::fs::write(d.join("aaa.cover.jpg"), b"").unwrap();
+        std::fs::write(d.join("aaa.lrc"), b"").unwrap();
+        std::fs::File::create(d.join("vid00000000xyz.webm")).unwrap().set_modified(t0).unwrap();
+        assert_eq!(songs_past(&d, 1), vec![d.join("vid00000000xyz.webm")]);
+        assert!(songs_past(&d, 2).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn the_cache_drops_oldest_first_and_spares_the_playlist() {
         let dir = std::env::temp_dir().join(format!("moosik-ytcache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -939,6 +1208,82 @@ mod tests {
         // Clearing (Settings → Storage) still spares the playlist.
         prune(&dir, &[a.clone()], 0);
         assert!(a.exists() && !c.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Audit r7 #7: a part left by a fetch that was killed is not resumed
+    /// (and taken as whole) by yt-dlp; only the kinds this fetch brings go,
+    /// and never one still being written.
+    #[test]
+    fn stale_parts_are_dropped_before_ytdlp_resumes_them() {
+        let dir = std::env::temp_dir().join(format!("moosik-ytstale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "abcdefghijk";
+        let mk = |n: &str| {
+            let p = dir.join(n);
+            std::fs::write(&p, [0u8; 16]).unwrap();
+            p
+        };
+        let (audio, video, other, whole) = (mk("abcdefghijk.webm.part"), mk("abcdefghijk.video.webm.part"), mk("zzzzzzzzzzz.webm.part"), mk("abcdefghijk.webm"));
+        drop_stale_parts(&dir, id, false, true);
+        assert!(audio.exists() && !video.exists(), "a picture-only fetch leaves the audio's part");
+        let video = mk("abcdefghijk.video.webm.part");
+        let m4a = dir.join("abcdefghijk.m4a");
+        stream::begin(&m4a, part_of(&m4a), 16);
+        let writing = mk("abcdefghijk.m4a.part");
+        drop_stale_parts(&dir, id, true, false);
+        assert!(!audio.exists() && video.exists() && writing.exists());
+        assert!(other.exists() && whole.exists(), "other songs and finished files are not touched");
+        stream::end(&m4a, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Audit r7 #9: a bracket that stays does not hide the decoration after it.
+    #[test]
+    fn tidy_looks_past_a_bracket_that_stays() {
+        assert_eq!(tidy("Artist - Song (feat. X) (Official Video)", None).0, "Song (feat. X)");
+        assert_eq!(tidy("Artist - Song [Live] [4K]", None).0, "Song [Live]");
+    }
+
+    /// Audit r7 #6: titles whose lowercase is longer or shorter.
+    #[test]
+    fn tidy_cuts_the_tail_on_the_title_itself() {
+        assert_eq!(tidy("Tarkan - İstanbul Official Video", None), ("İstanbul".to_string(), Some("Tarkan".to_string())));
+        // The Kelvin sign lowercases to one byte from three: no panic, the K kept.
+        assert_eq!(tidy("ab\u{212A} MV", None).0, "ab\u{212A}");
+        assert_eq!(tidy("\u{212A}\u{212A}\u{212A}\u{212A} official audio", None).0, "\u{212A}\u{212A}\u{212A}\u{212A}");
+    }
+
+    /// Audit r7 #3: with the kept files over the budget, trimming took the
+    /// parts being written (preallocated to full size) and the song stopped.
+    #[test]
+    fn the_cache_trim_spares_downloads_in_progress() {
+        let dir = std::env::temp_dir().join(format!("moosik-ytcache-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |n: &str, secs: u64| {
+            let p = dir.join(n);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(CACHE_BYTES / 2).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+            p
+        };
+        let kept = [mk("k1.webm", 300), mk("k2.webm", 300), mk("k3.webm", 300)];
+        let part = mk("aaaaaaaaaaa.webm.part", 100);
+        let video = mk("aaaaaaaaaaa.video.webm.part", 100);
+        let arriving = dir.join("bbbbbbbbbbb.webm");
+        stream::begin(&arriving, part_of(&arriving), 10);
+        std::fs::write(&arriving, b"").unwrap();
+        let old = mk("old.webm", 50);
+        let gone = prune(&dir, &kept, CACHE_BYTES);
+        assert!(part.exists() && video.exists(), "parts being written stay");
+        assert!(arriving.exists(), "a file still arriving stays");
+        assert!(!old.exists() && gone.contains(&old), "the rest still goes");
+        stream::end(&arriving, false);
+        // Clearing, with nothing arriving: leftover parts go too.
+        prune(&dir, &kept, 0);
+        assert!(!part.exists() && !video.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

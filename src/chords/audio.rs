@@ -46,7 +46,8 @@ fn load_abortable(path: &Path, mut should_abort: impl FnMut() -> bool) -> Result
             }
         }
     }
-    Ok(resample(&mono, rate, super::SR))
+    // On the analysis pool (its budget), not the global one: see `crate::on_analysis_pool`.
+    Ok(crate::on_analysis_pool(|| resample(&mono, rate, super::SR)))
 }
 
 struct InFlight {

@@ -19,13 +19,13 @@ pub struct Settings {
 fn file(moosik: &Path) -> std::path::PathBuf { moosik.join("listenbrainz.json") }
 
 pub fn load(moosik: &Path) -> Settings {
-    std::fs::read_to_string(file(moosik)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    crate::load_settings(&file(moosik)).unwrap_or_default()
 }
 
 pub fn save(moosik: &Path, s: &Settings) {
     let _ = std::fs::create_dir_all(moosik);
     if let Ok(t) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(file(moosik), t);
+        let _ = crate::write_atomic(&file(moosik), t);
     }
 }
 
@@ -216,7 +216,7 @@ mod tests {
 impl Scrobbler {
     /// The settings: the switch, the token, and the exact JSON that goes.
     pub fn ui(&mut self, ui: &mut egui::Ui, moosik: &Path) {
-        let mut changed = ui.checkbox(&mut self.settings.enabled, "Send what I listen to to ListenBrainz").changed();
+        let mut changed = crate::panels::toggle(ui, &mut self.settings.enabled, "Send what I listen to to ListenBrainz").changed();
         ui.horizontal(|ui| {
             ui.label("Token");
             changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.token).password(true).desired_width(220.0)).changed();

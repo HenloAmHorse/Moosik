@@ -12,7 +12,7 @@
 use crate::spectrum::eq::{eq_biquad_coeffs, BandKind, Biquad, EqBand, KWeightFilter};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// What the owner switched on. All off by default.
@@ -41,6 +41,16 @@ pub struct LabsSettings {
     pub bass_mono: bool,
     /// Bass mono crossover, 40..300 Hz.
     pub bass_mono_hz: f32,
+    /// Tube colour (1.6.4): mostly second harmonic plus a little third, the
+    /// third also rounding off the loudest peaks.
+    pub tube: bool,
+    /// 0..2. At 1 a −12 dBFS sine gets 1.5 % second harmonic; above 1 is
+    /// more than a typical valve amp (still monotonic at 2).
+    pub tube_warmth: f32,
+    /// Early-digital colour (1.6.4): fewer bits, no dither.
+    pub digital: bool,
+    /// 6..16.
+    pub digital_bits: f32,
 }
 
 impl Default for LabsSettings {
@@ -57,6 +67,10 @@ impl Default for LabsSettings {
             width: 1.0,
             bass_mono: false,
             bass_mono_hz: 120.0,
+            tube: false,
+            tube_warmth: 0.5,
+            digital: false,
+            digital_bits: 12.0,
         }
     }
 }
@@ -92,8 +106,25 @@ impl MeterReadout {
     }
 }
 
+type AmpCoefficients = [([f64; 3], [f64; 2]); 3];
+
+struct PreparedLabs {
+    settings: LabsSettings,
+    colours: Vec<(u32, Weak<()>, AmpCoefficients)>,
+}
+
+impl PreparedLabs {
+    fn prune(&mut self) {
+        self.colours.retain(|(_, lease, _)| lease.strong_count() > 0);
+    }
+
+    fn colour(&self, rate: u32) -> AmpCoefficients {
+        self.colours.iter().find(|(r, _, _)| *r == rate).expect("registered source rate").2
+    }
+}
+
 struct Shared {
-    settings: Mutex<LabsSettings>,
+    settings: Mutex<PreparedLabs>,
     /// Bumped on every settings change, so the audio thread skips the lock
     /// when nothing changed.
     version: AtomicU64,
@@ -127,7 +158,7 @@ pub struct LabsHandle(Arc<Shared>);
 impl LabsHandle {
     pub fn new(settings: LabsSettings) -> Self {
         Self(Arc::new(Shared {
-            settings: Mutex::new(settings),
+            settings: Mutex::new(PreparedLabs { settings, colours: Vec::new() }),
             version: AtomicU64::new(0),
             volume_db: AtomicU32::new(0f32.to_bits()),
             meters: Arc::new(MeterReadout::new()),
@@ -138,11 +169,17 @@ impl LabsHandle {
         }))
     }
     pub fn settings(&self) -> LabsSettings {
-        *self.0.settings.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.settings.lock().unwrap_or_else(|e| e.into_inner()).settings
     }
     pub fn set(&self, s: LabsSettings) {
         let mut g = self.0.settings.lock().unwrap_or_else(|e| e.into_inner());
-        *g = s;
+        g.prune();
+        if g.settings.tube_warmth.to_bits() != s.tube_warmth.to_bits() {
+            for (rate, _, coefficients) in &mut g.colours {
+                *coefficients = Colour::coefficients(warmth(s), *rate);
+            }
+        }
+        g.settings = s;
         self.0.version.fetch_add(1, Ordering::AcqRel);
     }
     pub fn update(&self, f: impl FnOnce(&mut LabsSettings)) {
@@ -234,6 +271,100 @@ impl Ramp {
         self.cur
     }
     fn settled_at(&self, v: f64) -> bool { self.left == 0 && self.cur == v }
+}
+
+// ---------------------------------------------------------------------------
+// Colour: tube and early digital
+// ---------------------------------------------------------------------------
+//
+// Tube: y = x + h2·x² − h3·x³. A polynomial makes only the 2nd and 3rd
+// harmonics (no endless series to fold back past Nyquist), and with
+// h2 ≤ 0.24, h3 ≤ 0.08 it stays monotonic over ±1. The x² term carries DC,
+// so only it goes through a 5 Hz DC blocker; the music itself is untouched.
+// Then the response a valve amp's output impedance (~2 Ω) and transformer
+// leave on a typical two-way speaker: a bump at the woofer's resonance and
+// the crossover's impedance peak, a little top end lost. At warmth 1:
+// +1.5 dB at 60 Hz, +1 dB at 2.8 kHz, −1.2 dB shelf from 14 kHz. Generic,
+// not any one amp or speaker.
+// Digital: rounded to `q` steps with no dither, so the error follows the
+// music (distortion) instead of being a steady hiss.
+// Both mix in over 20 ms; settled off they are skipped, so off is exact.
+
+struct Colour {
+    tube: Ramp,
+    h2: f64,
+    h3: f64,
+    /// DC blocker on the x² term, per channel: (last in, last out).
+    dc: Vec<(f64, f64)>,
+    dc_a: f64,
+    /// The amp-on-speaker response per channel, and the warmth it is for.
+    amp: Vec<[Biquad; 3]>,
+    amp_w: f64,
+    digital: Ramp,
+    q: f64,
+}
+
+impl Colour {
+    fn new(ch: usize, rate: u32) -> Self {
+        Self {
+            tube: Ramp::at(0.0), h2: 0.0, h3: 0.0, dc: vec![(0.0, 0.0); ch],
+            dc_a: (-std::f64::consts::TAU * 5.0 / rate as f64).exp(),
+            amp: (0..ch).map(|_| [identity(), identity(), identity()]).collect(),
+            amp_w: 0.0,
+            digital: Ramp::at(0.0), q: 2048.0,
+        }
+    }
+
+    /// New warmth: harmonics and response retuned in place (filter state kept).
+    fn set_warmth(&mut self, w: f64, coeffs: AmpCoefficients) {
+        (self.h2, self.h3) = (0.12 * w, 0.04 * w);
+        if w == self.amp_w { return; }
+        self.amp_w = w;
+        for ch in &mut self.amp {
+            for (f, (b, a)) in ch.iter_mut().zip(coeffs) { (f.b, f.a) = (b, a); }
+        }
+    }
+
+    fn coefficients(w: f64, rate: u32) -> AmpCoefficients {
+        let hz = |f: f32| f.min(rate as f32 * 0.45);
+        let bands = [
+            EqBand { freq: hz(60.0), gain_db: (1.5 * w) as f32, q: 1.2, kind: BandKind::Peaking, enabled: true },
+            EqBand { freq: hz(2800.0), gain_db: (1.0 * w) as f32, q: 1.0, kind: BandKind::Peaking, enabled: true },
+            EqBand { freq: hz(14000.0), gain_db: (-1.2 * w) as f32, q: 0.7, kind: BandKind::HighShelf, enabled: true },
+        ];
+        bands.map(|b| eq_biquad_coeffs(&b, rate))
+    }
+
+    fn clear(&mut self) {
+        self.dc.fill((0.0, 0.0));
+        for ch in &mut self.amp { for f in ch { (f.z1, f.z2) = (0.0, 0.0); } }
+    }
+
+    fn process(&mut self, f: &mut [f64]) {
+        if !self.tube.settled_at(0.0) {
+            let m = self.tube.tick();
+            for ((x, dc), amp) in f.iter_mut().zip(self.dc.iter_mut()).zip(self.amp.iter_mut()) {
+                let e = self.h2 * *x * *x;
+                let hp = e - dc.0 + self.dc_a * dc.1;
+                *dc = (e, hp);
+                let mut y = *x + hp - self.h3 * *x * *x * *x;
+                for bq in amp.iter_mut() { y = bq.process(y); }
+                *x += m * (y - *x);
+            }
+            if self.tube.settled_at(0.0) { self.clear(); }
+        }
+        if !self.digital.settled_at(0.0) {
+            let m = self.digital.tick();
+            for x in f.iter_mut() {
+                let y = (*x * self.q).round() / self.q;
+                *x += m * (y - *x);
+            }
+        }
+    }
+}
+
+fn warmth(s: LabsSettings) -> f64 {
+    if s.tube_warmth.is_finite() { s.tube_warmth.clamp(0.0, 2.0) as f64 } else { 0.0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -617,6 +748,15 @@ impl Meter {
             out,
         }
     }
+    fn reset(&mut self) {
+        for k in &mut self.k {
+            (k.stage1.z1, k.stage1.z2) = (0.0, 0.0);
+            (k.stage2.z1, k.stage2.z2) = (0.0, 0.0);
+        }
+        self.blocks.fill(0.0);
+        (self.n, self.acc, self.bpos, self.bcount) = (0, 0.0, 0, 0);
+        (self.cn, self.l, self.slr, self.sll, self.srr) = (0, 0.0, 0.0, 0.0, 0.0);
+    }
     fn mean_last(&self, k: usize) -> f64 {
         let k = k.min(self.bcount);
         if k == 0 { return 0.0; }
@@ -701,8 +841,12 @@ pub struct LabsSource<S: rodio::Source<Item = f32>> {
     gain_l: Ramp,
     gain_r: Ramp,
     loud: Loudness,
+    colour: Colour,
+    colour_coeffs: AmpCoefficients,
+    _colour_lease: Arc<()>,
     lim: Limiter,
-    meter: Option<Meter>,
+    meter: Meter,
+    meter_enabled: bool,
     /// The UI showed the meters lately (checked with the settings).
     meters_live: bool,
     /// The limiter's delay line must be filled before the next output.
@@ -716,10 +860,15 @@ impl<S: rodio::Source<Item = f32>> LabsSource<S> {
         let channels = inner.channels().max(1);
         let rate = inner.sample_rate().max(1);
         let ch = channels as usize;
-        let (local, local_version) = {
-            let s = handle.0.settings.lock().unwrap_or_else(|e| e.into_inner());
-            (*s, handle.0.version.load(Ordering::Acquire))
+        let lease = Arc::new(());
+        let (local, local_version, colour_coeffs) = {
+            let mut s = handle.0.settings.lock().unwrap_or_else(|e| e.into_inner());
+            s.prune();
+            let coeffs = Colour::coefficients(warmth(s.settings), rate);
+            s.colours.push((rate, Arc::downgrade(&lease), coeffs));
+            (s.settings, handle.0.version.load(Ordering::Acquire), coeffs)
         };
+        let meter = Meter::new(ch, rate, handle.0.meters.clone());
         Self {
             inner, handle, channels, rate, local, local_version,
             counter: 0, fresh: true, last_vol: f32::NAN,
@@ -728,8 +877,10 @@ impl<S: rodio::Source<Item = f32>> LabsSource<S> {
             mono: Ramp::at(0.0), width: Ramp::at(1.0), bass: BassMono::new(rate),
             gain_l: Ramp::at(1.0), gain_r: Ramp::at(1.0),
             loud: Loudness::new(ch, rate),
+            colour: Colour::new(ch, rate),
+            colour_coeffs, _colour_lease: lease,
             lim: Limiter::new(ch, rate),
-            meter: None, meters_live: false, prime: true,
+            meter, meter_enabled: false, meters_live: false, prime: true,
             ended: false, flush_left: 0,
         }
     }
@@ -739,7 +890,8 @@ impl<S: rodio::Source<Item = f32>> LabsSource<S> {
     fn begin(&mut self) {
         self.fresh = false;
         if let Ok(s) = self.handle.0.settings.try_lock() {
-            self.local = *s;
+            self.local = s.settings;
+            self.colour_coeffs = s.colour(self.rate);
             self.local_version = self.handle.0.version.load(Ordering::Acquire);
         }
         self.meters_live = self.handle.meters_wanted();
@@ -775,15 +927,19 @@ impl<S: rodio::Source<Item = f32>> LabsSource<S> {
         self.loud.low.set(gl, n);
         self.loud.high.set(gh, n);
 
+        let w = if s.tube { warmth(s) } else { 0.0 };
+        self.colour.tube.set(if w > 0.0 { 1.0 } else { 0.0 }, n);
+        if w > 0.0 { self.colour.set_warmth(w, self.colour_coeffs); }
+        self.colour.digital.set(if s.digital { 1.0 } else { 0.0 }, n);
+        let bits = if s.digital_bits.is_finite() { s.digital_bits.clamp(6.0, 16.0).round() } else { 12.0 };
+        self.colour.q = 2f64.powf(bits as f64 - 1.0);
+
         self.lim.set_ceiling(s.limit_db);
         if ramp { self.lim.want(s.limiter); } else { self.lim.start(s.limiter); }
 
-        if s.meters {
-            if self.meter.is_none() {
-                self.meter = Some(Meter::new(self.channels as usize, self.rate, self.handle.0.meters.clone()));
-            }
-        } else if self.meter.take().is_some() {
-            self.handle.0.meters.clear();
+        if s.meters != self.meter_enabled {
+            self.meter_enabled = s.meters;
+            if s.meters { self.meter.reset(); } else { self.handle.0.meters.clear(); }
         }
     }
 
@@ -792,7 +948,8 @@ impl<S: rodio::Source<Item = f32>> LabsSource<S> {
         let sh = &self.handle.0;
         if sh.version.load(Ordering::Acquire) != self.local_version {
             if let Ok(s) = sh.settings.try_lock() {
-                self.local = *s;
+                self.local = s.settings;
+                self.colour_coeffs = s.colour(self.rate);
                 self.local_version = sh.version.load(Ordering::Acquire);
             }
         }
@@ -807,9 +964,9 @@ impl<S: rodio::Source<Item = f32>> LabsSource<S> {
         }
         self.last_vol = vol;
         let live = self.handle.meters_wanted();
-        if live && !self.meters_live && self.meter.is_some() {
+        if live && !self.meters_live && self.meter_enabled {
             // Shown again: start over rather than mix in blocks from before.
-            self.meter = Some(Meter::new(self.channels as usize, self.rate, self.handle.0.meters.clone()));
+            self.meter.reset();
         }
         self.meters_live = live;
     }
@@ -849,13 +1006,14 @@ impl<S: rodio::Source<Item = f32>> LabsSource<S> {
             // Faded out: next time it starts from clean filter state.
             if !self.loud.active() { self.loud.running = false; }
         }
+        self.colour.process(f);
         self.lim.process(f);
     }
 
     fn emit(&mut self) -> Option<f32> {
         for (o, x) in self.out.iter_mut().zip(self.frame.iter()) { *o = *x as f32; }
-        if let (Some(m), true) = (self.meter.as_mut(), self.meters_live) {
-            for (c, x) in self.out.iter().enumerate() { m.push(c, *x); }
+        if self.meter_enabled && self.meters_live {
+            for (c, x) in self.out.iter().enumerate() { self.meter.push(c, *x); }
         }
         self.out_pos = 1;
         Some(self.out[0])
@@ -965,6 +1123,7 @@ impl<S: rodio::Source<Item = f32>> rodio::Source for LabsSource<S> {
         self.prime = true;
         self.loud.reset_state();
         self.bass.reset_state();
+        self.colour.clear();
         Ok(())
     }
 }
@@ -1016,7 +1175,7 @@ mod tests {
         // Values set but switched off, loudness at its reference, meters on: still exact.
         let s = LabsSettings {
             limit_db: -6.0, loudness_comp: true, comp_ref_db: 0.0, meters: true,
-            width: 0.3, bass_mono_hz: 250.0, ..Default::default()
+            width: 0.3, bass_mono_hz: 250.0, tube_warmth: 1.0, digital_bits: 6.0, ..Default::default()
         };
         let mut a = SamplesBuffer::new(2, SR, data.clone());
         let (mut b, h) = src(2, &data, s);
@@ -1038,6 +1197,54 @@ mod tests {
             assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits), "sample {i}");
             if x.is_none() { break; }
             i += 1;
+        }
+    }
+
+    /// Amplitude of `hz` in channel 0 of an interleaved stereo signal.
+    fn tone_level(x: &[f32], hz: f64) -> f64 {
+        let n = x.len() / 2;
+        let (mut re, mut im) = (0.0, 0.0);
+        for i in 0..n {
+            let a = TAU * hz * i as f64 / SR as f64;
+            re += x[2 * i] as f64 * a.cos();
+            im += x[2 * i] as f64 * a.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / n as f64
+    }
+
+    #[test]
+    fn tube_adds_mostly_second_harmonic() {
+        // 1 kHz at −6 dBFS, warmth 1: H2 = h2·A/2 = 3 %, H3 = h3·A²/4 = 0.25 %.
+        let data = sine(SR as usize, 2, 1000.0, 0.5, |_| 0.0);
+        let (s, _) = src(2, &data, LabsSettings { tube: true, tube_warmth: 1.0, ..Default::default() });
+        let out: Vec<f32> = s.collect();
+        let tail = &out[out.len() / 2..];
+        let (f1, h2, h3) = (tone_level(tail, 1000.0), tone_level(tail, 2000.0), tone_level(tail, 3000.0));
+        // The response tilts them a little (+0.6 dB at 2–3 kHz over 1 kHz).
+        assert!((0.029..0.036).contains(&(h2 / f1)), "H2 {}", h2 / f1);
+        assert!((0.0022..0.0033).contains(&(h3 / f1)), "H3 {}", h3 / f1);
+        assert!(h2 > 5.0 * h3);
+    }
+
+    #[test]
+    fn tube_gives_the_speaker_bump() {
+        // Quiet enough that the harmonics are nothing: only the response.
+        let data = sine(SR as usize, 2, 60.0, 0.01, |_| 0.0);
+        let (s, _) = src(2, &data, LabsSettings { tube: true, tube_warmth: 1.0, ..Default::default() });
+        let out: Vec<f32> = s.collect();
+        let db = 20.0 * (tone_level(&out[out.len() / 2..], 60.0) / 0.01).log10();
+        assert!((db - 1.5).abs() < 0.15, "{db} dB at 60 Hz");
+    }
+
+    #[test]
+    fn digital_rounds_to_the_bit_depth() {
+        let data = noise(9600, 0.5);
+        let (s, _) = src(2, &data, LabsSettings { digital: true, digital_bits: 8.0, ..Default::default() });
+        let out: Vec<f32> = s.collect();
+        // Past the limiter's 1 ms and the 20 ms fade every sample is a step of 1/128.
+        for x in &out[2000..] {
+            let k = *x as f64 * 128.0;
+            assert!((k - k.round()).abs() < 1e-4, "{x}");
         }
     }
 
@@ -1271,12 +1478,52 @@ mod tests {
         let before = h.meters();
         let mut out: Vec<f32> = (&mut s).take(SR as usize).collect(); // 0.5 s, never shown
         assert_eq!(h.meters(), before);
-        let m = s.meter.as_ref().expect("meter made");
+        assert!(s.meter_enabled);
+        let m = &s.meter;
         assert!(m.n == 0 && m.bcount == 0 && m.acc == 0.0, "meter did work while hidden");
         h.touch_meters();
         out.extend(&mut s);
         assert!(h.meters().momentary_lufs.is_finite(), "{:?}", h.meters());
         assert!(out.iter().zip(&x).all(|(o, i)| o.to_bits() == i.to_bits()));
+    }
+
+    #[test]
+    fn meter_toggle_reuses_storage_and_preserves_audio() {
+        let input = sine(2600, 2, 220.0, 0.4, |_| 0.0);
+        let (mut s, h) = src(2, &input, LabsSettings::default());
+        let filters = s.meter.k.as_ptr();
+        let mut out = Vec::new();
+        for enabled in [false, true, false, true] {
+            h.update(|s| s.meters = enabled);
+            h.touch_meters();
+            out.extend((&mut s).take(1024));
+            assert_eq!(s.meter.k.as_ptr(), filters);
+        }
+        out.extend(&mut s);
+        assert_eq!(out.len(), input.len());
+        assert!(out.iter().zip(input).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn prepared_warmth_is_the_in_place_audio_retune() {
+        let h = LabsHandle::default();
+        let x = sine(2048, 2, 49.0, 0.8, |c| c as f64);
+        let mut actual = LabsSource::new(SamplesBuffer::new(2, SR, x.clone()), h.clone());
+        let reference_handle = LabsHandle::default();
+        let mut reference = LabsSource::new(SamplesBuffer::new(2, SR, x), reference_handle);
+        for w in [0.5, 1.2, 0.12, 2.0] {
+            h.update(|s| { s.tube = true; s.tube_warmth = w; });
+            actual.sync();
+            reference.local.tube = true;
+            reference.local.tube_warmth = w;
+            reference.colour_coeffs = Colour::coefficients(f64::from(w), SR);
+            reference.apply(true);
+            actual.fresh = false;
+            reference.fresh = false;
+            for _ in 0..256 {
+                assert_eq!(actual.next().unwrap().to_bits(), reference.next().unwrap().to_bits());
+            }
+        }
     }
 
     #[test]

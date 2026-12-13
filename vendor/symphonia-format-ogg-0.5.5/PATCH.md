@@ -19,3 +19,12 @@ Source consumers must decode zero-output packets, not treat them as EOF.
 Modified files: Cargo.toml, src/logical.rs, src/physical.rs, src/page.rs and
 src/demuxer.rs. Indexed pre-roll and general chained/multiplexed Opus coverage
 remain separate work; this patch does not assert all such cases are verified.
+
+# Single-page Vorbis tail (1.6.4)
+
+With gapless enabled, a Vorbis stream whose first audio page is also its EOS
+page (three or more packets, no continuation, first packet empty) is cut at
+the page's granule position: the excess comes off the tail, as Annex A.2
+says, instead of off the front. The cut is taken only when it falls inside
+the final packet; any other granule keeps the existing timestamping. Multi-
+page streams are untouched. src/logical.rs.

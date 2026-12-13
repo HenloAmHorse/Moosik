@@ -275,7 +275,7 @@ pub fn open(
                 // so reuse is refused and the engine stops waiting.
                 crate::mlog!("bp      cpal stream error: {e}");
                 err_shared.fail_now(fault::BACKEND_RESET);
-                err_shared.mark_backend_dead();
+                err_shared.mark_backend_exited(false);
             },
             None,
         )

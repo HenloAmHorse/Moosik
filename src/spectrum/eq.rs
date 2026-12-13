@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use super::eq_preamp::{Estimate, Guard, TrackStamp};
 
 // ---------------------------------------------------------------------------
 // Parametric EQ — types, biquad math, shared state
@@ -67,14 +69,22 @@ pub struct EqState {
     pub sample_rate: u32,
     /// Incremented on every change so EqSource can detect updates cheaply.
     pub version:     u64,
+    pub auto_preamp: bool,
+    pub(crate) auto_estimate: Option<Estimate>,
+    pub(crate) auto_serial: u64,
 }
 
 impl EqState {
     pub fn new() -> Self {
-        Self { bands: Vec::new(), preamp_db: 0.0, crossfeed: None, fir: None, enabled: true, sample_rate: 44_100, version: 0 }
+        Self { bands: Vec::new(), preamp_db: 0.0, crossfeed: None, fir: None, enabled: true, sample_rate: 44_100, version: 0,
+            auto_preamp: false, auto_estimate: None, auto_serial: 0 }
     }
     /// Call after mutating bands or sample_rate.
     pub fn bump(&mut self) { self.version = self.version.wrapping_add(1); }
+
+    pub(crate) fn preamp_status(&self, path: Option<&Path>) -> Option<(f64, bool)> {
+        self.auto_estimate.as_ref().filter(|e| e.version == self.version).map(|e| e.status(path))
+    }
     /// True when EQ is enabled and at least one band is active.
     pub fn is_active(&self) -> bool {
         // Crossfeed and room correction are not the EQ: its switch leaves them on.
@@ -158,7 +168,9 @@ pub fn parse_autoeq(text: &str) -> Result<(f32, Vec<EqBand>), String> {
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Preamp:") {
-            preamp = rest.split_whitespace().next().and_then(|v| v.parse().ok()).ok_or("an unreadable Preamp line")?;
+            // `parse` takes "NaN" and "inf": one would reach the EQ and save as
+            // null, and the whole preset file would then fail to load.
+            preamp = rest.split_whitespace().next().and_then(|v| v.parse().ok()).filter(|p: &f32| p.is_finite()).ok_or("an unreadable Preamp line")?;
             continue;
         }
         let Some(rest) = line.strip_prefix("Filter") else { continue };
@@ -215,6 +227,23 @@ pub struct EqPresetLibrary {
     pub default_id: Option<u64>,
     #[serde(default)] pub last_used:  HashMap<String, PresetRef>,
     #[serde(default)] pub next_id:    u64,
+    /// Global presets lately put in from the header's EQ menu or by
+    /// "Use in Moosik", newest first (ids; at most `RECENT`).
+    #[serde(default)] pub recent:     Vec<u64>,
+}
+
+/// How many recently used EQ settings the header's menu remembers.
+pub const RECENT: usize = 8;
+
+impl EqPresetLibrary {
+    /// `id` was just used: first in `recent`, gone ones dropped.
+    pub fn note_used(&mut self, id: u64) {
+        self.recent.retain(|&r| r != id);
+        self.recent.insert(0, id);
+        let global = &self.global;
+        self.recent.retain(|r| global.iter().any(|p| p.id == *r));
+        self.recent.truncate(RECENT);
+    }
 }
 
 impl EqPresetLibrary {
@@ -229,10 +258,7 @@ impl EqPresetLibrary {
         if cfg!(test) {
             return Self::default();
         }
-        std::fs::read_to_string(Self::preset_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        crate::load_json(&Self::preset_path())
     }
 
     pub fn save(&self) {
@@ -243,7 +269,7 @@ impl EqPresetLibrary {
         let path = Self::preset_path();
         if let Some(p) = path.parent() { let _ = std::fs::create_dir_all(p); }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            let _ = crate::write_atomic(&path, json);
         }
     }
 
@@ -426,6 +452,11 @@ pub struct EqSource<S: rodio::Source<Item = f32>> {
     channels:      u16,
     /// The preamp as a factor.
     gain:          f64,
+    auto_on:       bool,
+    auto_serial:   u64,
+    stamp:         Option<TrackStamp>,
+    guard:         Guard,
+    fallback:      f64,
     crossfeed:     Option<Crossfeed>,
     local_crossfeed: Option<(f32, f32)>,
     conv:          Option<super::fir::Convolver>,
@@ -451,6 +482,11 @@ where S: rodio::Source<Item = f32>
             local_enabled: false,
             channels,
             gain: 1.0,
+            auto_on: false,
+            auto_serial: u64::MAX,
+            stamp: None,
+            guard: Guard::new(sr),
+            fallback: 1.0,
             crossfeed: None,
             local_crossfeed: None,
             conv: None,
@@ -462,12 +498,17 @@ where S: rodio::Source<Item = f32>
         // Initial sync — blocking is fine here, audio thread hasn't started yet.
         {
             let mut state = this.eq.lock().unwrap();
-            state.sample_rate = sr;
-            state.bump();
+            if state.sample_rate != sr {
+                state.sample_rate = sr;
+                state.bump();
+            }
             // Build filters inline so we never block in next().
             this.local_version = state.version;
             this.local_enabled = state.enabled;
             this.gain = 10f64.powf(state.preamp_db as f64 / 20.0);
+            this.auto_on = state.auto_preamp && state.is_active();
+            this.auto_serial = state.auto_serial;
+            (this.guard.target, this.fallback) = Self::auto_target(&state, sr, channels, None, 1.0);
             this.local_crossfeed = state.crossfeed.filter(|_| channels == 2);
             this.crossfeed = this.local_crossfeed.map(|(f, d)| Crossfeed::new(sr, f, d));
             if let Some(fir) = state.fir.as_ref() {
@@ -483,11 +524,38 @@ where S: rodio::Source<Item = f32>
         this
     }
 
+    pub(crate) fn with_track(mut self, path: &Path) -> Self {
+        self.stamp = TrackStamp::read(path);
+        self.sync_auto();
+        self
+    }
+
+    // Source construction only. The callback uses its existing try_lock.
+    fn sync_auto(&mut self) {
+        let Ok(eq) = self.eq.lock() else { return };
+        self.auto_on = eq.auto_preamp && eq.is_active();
+        self.auto_serial = eq.auto_serial;
+        (self.guard.target, self.fallback) = Self::auto_target(
+            &eq, self.inner.sample_rate(), self.channels, self.stamp.as_ref(), 1.0);
+    }
+
+    fn auto_target(eq: &EqState, rate: u32, channels: u16, stamp: Option<&TrackStamp>, fallback: f64) -> (f64, f64) {
+        if !eq.auto_preamp { return (1.0, 1.0); }
+        eq.auto_estimate.as_ref().filter(|e| e.version == eq.version && e.rate == rate)
+            .map_or((fallback, fallback), |e| (e.for_track(stamp, channels), e.fallback))
+    }
+
     /// Try to sync filter state from shared EQ. Uses try_lock so the audio
     /// thread NEVER blocks — if the UI holds the mutex, we skip this cycle
     /// and retry 512 samples later (~11 ms). Imperceptible for EQ changes.
     fn sync_filters(&mut self) {
         let Ok(eq) = self.eq.try_lock() else { return; };
+        if eq.auto_serial != self.auto_serial || eq.version != self.local_version {
+            self.auto_serial = eq.auto_serial;
+            self.auto_on = eq.auto_preamp && eq.is_active();
+            (self.guard.target, self.fallback) = Self::auto_target(
+                &eq, self.inner.sample_rate(), self.channels, self.stamp.as_ref(), self.fallback);
+        }
         if eq.version == self.local_version { return; } // nothing changed
         self.local_version = eq.version;
         self.local_enabled = eq.enabled;
@@ -513,14 +581,12 @@ where S: rodio::Source<Item = f32>
             return;
         }
         let sr = eq.sample_rate;
-        let active: Vec<&EqBand> = eq.bands.iter().filter(|b| b.enabled).collect();
-        self.filters_l = active.iter().map(|b| { let (bv, av) = eq_biquad_coeffs(b, sr); Biquad::new(bv, av) }).collect();
-        self.filters_r = active.iter().map(|b| { let (bv, av) = eq_biquad_coeffs(b, sr); Biquad::new(bv, av) }).collect();
+        retune(&mut self.filters_l, &eq.bands, sr);
+        retune(&mut self.filters_r, &eq.bands, sr);
     }
 
     #[inline]
-    fn apply(&mut self, sample: f32, ch: u16) -> f32 {
-        if !self.local_enabled && self.conv.is_none() { return sample; }
+    fn apply_raw(&mut self, sample: f32, ch: u16) -> f64 {
         let mut s = sample as f64;
         if self.local_enabled {
             let filters = if ch == 0 { &mut self.filters_l } else { &mut self.filters_r };
@@ -530,7 +596,44 @@ where S: rodio::Source<Item = f32>
         if let Some(cv) = self.conv.as_mut() {
             s = cv.process(ch as usize, s as f32) as f64;
         }
-        s.clamp(-1.0, 1.0) as f32
+        s
+    }
+
+    #[inline]
+    fn apply(&mut self, sample: f32, ch: u16) -> f32 {
+        if !self.local_enabled && self.conv.is_none() { return sample; }
+        self.apply_raw(sample, ch).clamp(-1.0, 1.0) as f32
+    }
+
+    fn raw_stereo(&mut self, left: f32, right: f32) -> (f64, f64) {
+        let (l, r) = (self.apply_raw(left, 0), self.apply_raw(right, 1));
+        match self.crossfeed.as_mut() {
+            Some(cf) => cf.frame(l, r),
+            None => (l, r),
+        }
+    }
+
+    fn apply_protected(&mut self, sample: f32, ch: u16) -> f32 {
+        let raw = self.apply_raw(sample, ch);
+        if raw.is_finite() { (raw * self.guard.update(raw.abs())) as f32 } else { 0.0 }
+    }
+
+    /// Used by a private decoder with fixed settings. Shares the entire
+    /// preamp-enabled DSP except for the final protective gain.
+    pub(super) fn measure_raw_peak(&mut self, cancel: &std::sync::atomic::AtomicBool) -> Option<f64> {
+        let mut peak = 0.0f64;
+        let mut frames = 0usize;
+        while let Some(left) = self.inner.next() {
+            if frames % 4096 == 0 && cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            let (l, r) = if self.channels == 2 {
+                let right = self.inner.next()?;
+                self.raw_stereo(left, right)
+            } else { (self.apply_raw(left, 0), 0.0) };
+            if !l.is_finite() || !r.is_finite() { return None; }
+            peak = peak.max(l.abs()).max(r.abs());
+            frames += 1;
+        }
+        (frames > 0).then_some(peak)
     }
 }
 
@@ -545,18 +648,30 @@ where S: rodio::Source<Item = f32>
             self.ch_idx = 0;
             return Some(r);
         }
-        if self.crossfeed.is_some() && self.ch_idx == 0 {
+        if (self.crossfeed.is_some() || (self.auto_on && self.channels == 2)) && self.ch_idx == 0 {
             let l = self.inner.next()?;
-            let Some(r) = self.inner.next() else { return Some(l) };
+            let Some(r) = self.inner.next() else {
+                return Some(if self.auto_on { self.apply_protected(l, 0) } else { l });
+            };
             self.check_counter += 2;
             if self.check_counter >= 512 {
                 self.check_counter = 0;
                 self.sync_filters();
             }
-            let (l, r) = (self.apply(l, 0) as f64, self.apply(r, 1) as f64);
-            let (l, r) = match self.crossfeed.as_mut() {
-                Some(cf) => cf.frame(l, r),
-                None => (l, r),
+            let (l, r) = if self.auto_on {
+                let (l, r) = self.raw_stereo(l, r);
+                if l.is_finite() && r.is_finite() {
+                    let g = self.guard.update(l.abs().max(r.abs()));
+                    (l * g, r * g)
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                let (l, r) = (self.apply(l, 0) as f64, self.apply(r, 1) as f64);
+                match self.crossfeed.as_mut() {
+                    Some(cf) => cf.frame(l, r),
+                    None => (l, r),
+                }
             };
             self.held = Some(r.clamp(-1.0, 1.0) as f32);
             self.ch_idx = 1;
@@ -572,7 +687,7 @@ where S: rodio::Source<Item = f32>
             self.sync_filters();
         }
         let ch = self.ch_idx;
-        let out = self.apply(sample, ch);
+        let out = if self.auto_on { self.apply_protected(sample, ch) } else { self.apply(sample, ch) };
         self.ch_idx = (self.ch_idx + 1) % self.channels.max(1);
         Some(out)
     }
@@ -587,6 +702,28 @@ where S: rodio::Source<Item = f32>
     fn total_duration(&self)   -> Option<Duration> { self.inner.total_duration() }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         self.inner.try_seek(pos)
+    }
+}
+
+/// New coefficients for the enabled bands. With the same number of bands (a
+/// slider drag, a preset of the same size) each filter keeps its state and only
+/// its coefficients change, in place: zeroing the state on every update (each
+/// ~11 ms while dragging) put a step into the output each time. A different
+/// count starts the filters afresh, as before.
+// ponytail: matched by position; a band switched off mid-drag still restarts all.
+fn retune(filters: &mut Vec<Biquad>, bands: &[EqBand], sr: u32) {
+    let n = bands.iter().filter(|b| b.enabled).count();
+    let fresh = filters.len() != n;
+    if fresh {
+        filters.clear();
+    }
+    for (i, b) in bands.iter().filter(|b| b.enabled).enumerate() {
+        let (bv, av) = eq_biquad_coeffs(b, sr);
+        if fresh {
+            filters.push(Biquad::new(bv, av));
+        } else {
+            (filters[i].b, filters[i].a) = (bv, av);
+        }
     }
 }
 
@@ -631,6 +768,15 @@ impl KWeightFilter {
     pub fn process(&mut self, x: f32) -> f32 {
         self.stage2.process(self.stage1.process(x as f64)) as f32
     }
+
+    /// Clear filter delay registers while keeping the precomputed coefficients
+    /// for this sample rate (bit-for-bit identical to `KWeightFilter::new(sr)`).
+    pub fn reset_state(&mut self) {
+        self.stage1.z1 = 0.0;
+        self.stage1.z2 = 0.0;
+        self.stage2.z1 = 0.0;
+        self.stage2.z2 = 0.0;
+    }
 }
 
 pub(crate) fn home_dir() -> PathBuf {
@@ -644,8 +790,138 @@ pub(crate) fn home_dir() -> PathBuf {
 }
 
 #[cfg(test)]
+mod auto_preamp_tests {
+    use super::*;
+    use rodio::buffer::SamplesBuffer;
+
+    fn eq(automatic: bool) -> EqStateHandle {
+        let mut band = EqBand::default_peak(110.0);
+        band.kind = BandKind::LowShelf;
+        band.gain_db = -10.0;
+        Arc::new(Mutex::new(EqState { bands: vec![band], auto_preamp: automatic, ..EqState::new() }))
+    }
+
+    #[test]
+    fn off_retains_the_original_clamped_f64_biquad_path_bit_for_bit() {
+        let input: Vec<f32> = (0..8192).map(|i| (i as f32 * 0.019).sin() * 0.99).collect();
+        let shared = eq(false);
+        shared.lock().unwrap().preamp_db = 5.0;
+        let (b, a) = eq_biquad_coeffs(&shared.lock().unwrap().bands[0], 48_000);
+        let mut reference = [Biquad::new(b, a), Biquad::new(b, a)];
+        let manual = 10f64.powf(5.0 / 20.0);
+        let actual = EqSource::new(SamplesBuffer::new(2, 48_000, input.clone()), shared);
+        for (i, (x, y)) in input.into_iter().zip(actual).enumerate() {
+            let expected = reference[i % 2].process(f64::from(x) * manual).clamp(-1.0, 1.0) as f32;
+            assert_eq!(y.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn output_guard_covers_warm_state_during_retune_before_the_background_result() {
+        let stereo: Vec<_> = (0..8192).flat_map(|i| {
+            let x = (std::f32::consts::TAU * 37.0 * i as f32 / 48_000.0).sin() * 0.96;
+            [x, x * 0.61]
+        }).collect();
+        let raw_eq = eq(false);
+        let guarded_eq = eq(true);
+        let mut raw = EqSource::new(SamplesBuffer::new(2, 48_000, stereo.clone()), raw_eq.clone());
+        let mut guarded = EqSource::new(SamplesBuffer::new(2, 48_000, stereo.clone()), guarded_eq.clone());
+        let mut raw_peak = 0.0f64;
+        let mut first_block = 0.0f64;
+        let mut safe_peak = 0.0f32;
+        for (i, frame) in stereo.chunks_exact(2).enumerate() {
+            if i == 1024 || i == 2048 {
+                for eq in [&raw_eq, &guarded_eq] {
+                    let mut state = eq.lock().unwrap();
+                    state.bands[0].freq = if i == 1024 { 340.0 } else { 35.0 };
+                    state.bands[0].gain_db = 12.0;
+                    state.bump();
+                }
+                raw.sync_filters();
+                guarded.sync_filters();
+            }
+            let (l, r) = raw.raw_stereo(frame[0], frame[1]);
+            let peak = l.abs().max(r.abs());
+            raw_peak = raw_peak.max(peak);
+            if (1024..1536).contains(&i) { first_block = first_block.max(peak); }
+            let l = guarded.next().unwrap();
+            let r = guarded.next().unwrap();
+            safe_peak = safe_peak.max(l.abs()).max(r.abs());
+        }
+        assert_eq!(guarded.next(), None);
+        assert!(first_block > 1.0 && safe_peak < 1.0);
+        println!("RETUNE first_512_raw={first_block:.6} all_raw={raw_peak:.6} guarded={safe_peak:.6}");
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    fn lib(n: u64) -> EqPresetLibrary {
+        let mut l = EqPresetLibrary::default();
+        for id in 0..n {
+            l.global.push(EqPreset { id, name: format!("p{id}"), bands: vec![], preamp_db: 0.0 });
+        }
+        l
+    }
+
+    #[test]
+    fn recent_settings_are_newest_first_unique_capped_and_existing() {
+        let mut l = lib(12);
+        for id in [1, 2, 3, 1] {
+            l.note_used(id);
+        }
+        assert_eq!(l.recent, vec![1, 3, 2], "newest first, no repeats");
+        for id in 0..12 {
+            l.note_used(id);
+        }
+        assert_eq!(l.recent.len(), RECENT, "capped");
+        assert_eq!(l.recent[0], 11);
+        l.global.retain(|p| p.id != 10);
+        l.note_used(11);
+        assert!(!l.recent.contains(&10), "a deleted preset leaves the list");
+    }
+}
+
+#[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    /// Dragging a band retunes the filters without a step in the output: the
+    /// largest sample-to-sample change around the update stays at the steady
+    /// sine's, where zeroing the state (the old rebuild) jumped by far more.
+    #[test]
+    fn a_retune_keeps_the_filter_state_so_a_drag_does_not_click() {
+        let sr = 48_000;
+        let mut bands: Vec<EqBand> = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0]
+            .iter()
+            .map(|&f| EqBand { gain_db: 4.0, ..EqBand::default_peak(f) })
+            .collect();
+        let x = |i: usize| (2.0 * std::f64::consts::PI * 80.0 * i as f64 / sr as f64).sin() * 0.5;
+        let run = |reset: bool, bands: &mut Vec<EqBand>| {
+            let mut f = Vec::new();
+            retune(&mut f, bands, sr);
+            let mut out = Vec::new();
+            for i in 0..48_000 {
+                if i == 24_000 {
+                    bands[1].gain_db = 4.2;
+                    if reset {
+                        f.clear();
+                    }
+                    retune(&mut f, bands, sr);
+                }
+                out.push(f.iter_mut().fold(x(i), |s, b| b.process(s)));
+            }
+            bands[1].gain_db = 4.0;
+            let d = |r: std::ops::Range<usize>| r.map(|i| (out[i] - out[i - 1]).abs()).fold(0.0, f64::max);
+            (d(12_000..23_990), d(23_990..24_200))
+        };
+        let (steady, kept) = run(false, &mut bands);
+        let (_, zeroed) = run(true, &mut bands);
+        assert!(kept <= steady * 1.05, "retune stepped: {kept} vs steady {steady}");
+        assert!(zeroed > steady * 2.0, "the old rebuild should step: {zeroed} vs {steady}");
+    }
 
     /// The suite runs on the owner's machine. A library loaded in a test starts
     /// empty whatever the profile holds, and nothing a test does to one reaches
@@ -765,6 +1041,9 @@ mod profile_tests {
         assert_eq!(super::parse_autoeq("Filter: ON LSC Fc 105 Hz Gain 6 dB Q 0.05").unwrap().1[0].q, super::shelf_slope(0.05f32 as f64, 6.0));
         assert!(super::parse_autoeq("Filter: ON PK Fc 1000 Hz Gain 3 dB Q 0.005").is_err_and(|e| e.contains("Q 0.01")));
         assert!(super::parse_autoeq("hello").is_err());
+        for p in ["NaN", "nan", "inf", "-inf", "infinity"] {
+            assert!(super::parse_autoeq(&format!("Preamp: {p} dB\nFilter: ON PK Fc 1000 Hz Gain 3 dB Q 2")).is_err(), "{p}");
+        }
         let many: String = (1..=MAX_BANDS + 1).map(|i| format!("Filter {i}: ON PK Fc {} Hz Gain 1 dB Q 1\n", 100 * i)).collect();
         assert!(super::parse_autoeq(&many).is_err());
     }

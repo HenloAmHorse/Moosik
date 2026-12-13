@@ -33,7 +33,10 @@
 //!
 //! The record names the source by its *path*. The cache store adds the
 //! content side (size, last-write time, sampled digest; `store::Descriptor`),
-//! so an exact hit also needs the source to be unchanged.
+//! so an exact hit also needs the source to be unchanged. For a file whose
+//! decoded PCM changed while its bytes did not (the 1.6.4 AAC and Vorbis
+//! presentation trims), that content side also names the decoder's
+//! presentation revision; the record and the stem stay as they were.
 //!
 //! Anything that changes an analysis without changing a setting — a change to
 //! the transform's code — must change its identity. The true CQT has its own
@@ -170,6 +173,10 @@ impl AnalysisSettings {
                 out += &format!(";num={}", super::aslt::hp::REVISION);
             }
         }
+        // A coarse analysis is another result; appended only for it.
+        if let Some((m, c)) = light_of(&self.track) {
+            out += &format!(";light={m}/{c}");
+        }
         out
     }
 
@@ -204,7 +211,11 @@ impl AnalysisSettings {
     /// a file of rows: the head names whichever generation is committed, and
     /// an exact hit additionally needs the source snapshot to match.
     pub fn key(&self, dir: &Path) -> (super::stereo::Identity, PathBuf) {
-        (self.identity(), unit_path(dir, &self.stem()))
+        // `identity()` and `stem()`, from one canonical text: the settings
+        // buttons and the alternates line ask for this every frame.
+        let canonical = self.canonical();
+        let identity = super::stereo::Identity { source: source_of(&self.track), params: fnv64(canonical.as_bytes()) };
+        (identity, unit_path(dir, &super::store::stem(&self.track, &canonical)))
     }
 
     /// The identity a channel payload is encoded with and checked against.
@@ -227,6 +238,30 @@ impl AnalysisSettings {
         let stamp = fnv64(self.canonical().as_bytes());
         dir.join(format!("{source:016x}_e{stamp:016x}.spectrumcache"))
     }
+}
+
+/// The coarse shifts (Mix, channels) a track's analysis is kept at, if any: a
+/// YouTube song in the YouTube cache, whose lossy audio does not merit exact
+/// codes. Mix ±0.6 dB, channels ±1.25 dB (owner, 2026-12-03).
+pub fn light_of(track: &Path) -> Option<(u8, u8)> {
+    static YT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let yt = YT.get_or_init(|| crate::youtube::cache_dir(&crate::moosik_dir()));
+    (track.parent() == Some(yt.as_path())).then_some((6, 7))
+}
+
+/// Wavelets a YouTube song's superlet uses at most. Four fit HP's 36-pair
+/// tile, nine need two: 1.7x faster, and after the coarse storage 99.7% of
+/// Mix cells land within a step of nine's, not visible at 4x (Gemini, 8c64d59).
+pub const YT_WAVELETS: usize = 4;
+
+/// The transform a track is analysed with: the user's, except that a
+/// YouTube song (see [`light_of`]) uses at most [`YT_WAVELETS`].
+pub fn light_cfg(track: &Path, cfg: &super::aslt::AsltConfig) -> super::aslt::AsltConfig {
+    let mut c = cfg.clone();
+    if light_of(track).is_some() {
+        c.n_wavelets = c.n_wavelets.min(YT_WAVELETS);
+    }
+    c
 }
 
 /// The store namespace inside a cache directory (decision D4).
@@ -294,6 +329,26 @@ pub fn transform_of(fields: &[(&str, &str)], scale: FreqScale) -> Option<AsltCon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// r5 idle: `key()` builds the canonical text once; it must name exactly
+    /// what `identity()` and `stem()` name separately.
+    #[test]
+    fn r5_key_matches_identity_and_stem() {
+        let dir = PathBuf::from("C:/cache");
+        for m in [BarMappingMode::Superlet, BarMappingMode::FlatOverlap, BarMappingMode::Gaussian] {
+            let s = settings(m);
+            assert_eq!(s.key(&dir), (s.identity(), unit_path(&dir, &s.stem())));
+        }
+    }
+
+    /// r5 idle: the one-allocation `hex` spells bytes as the per-byte one did.
+    #[test]
+    fn r5_hex_unchanged() {
+        let old = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        let all: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(super::super::store::hex(&all), old(&all));
+        assert_eq!(super::super::store::hex(&[]), "");
+    }
 
     fn settings(mapping: BarMappingMode) -> AnalysisSettings {
         let (fft, aslt) = match &mapping {
@@ -609,5 +664,16 @@ mod tests {
         other = baseline;
         other.track = PathBuf::from("C:/music/other.flac");
         assert_ne!(other.identity(), id);
+    }
+
+    #[test]
+    fn a_youtube_song_uses_at_most_four_wavelets() {
+        let mut cfg = super::super::aslt::AsltConfig::default();
+        cfg.n_wavelets = 9;
+        let yt = crate::youtube::cache_dir(&crate::moosik_dir()).join("abc.webm");
+        assert_eq!(light_cfg(&yt, &cfg).n_wavelets, YT_WAVELETS);
+        assert_eq!(light_cfg(Path::new("C:/music/song.flac"), &cfg).n_wavelets, 9);
+        cfg.n_wavelets = 2;
+        assert_eq!(light_cfg(&yt, &cfg).n_wavelets, 2, "fewer stay as chosen");
     }
 }

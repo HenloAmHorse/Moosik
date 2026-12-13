@@ -21,13 +21,17 @@ professional-grade spectrum analyzer, and a parametric EQ, built in Rust.
 
 ## Build
 
-**Current release: [1.6.3](https://github.com/HenloAmHorse/Moosik-Player/releases/tag/v1.6.3).**
+**Current release: [1.6.4](https://github.com/HenloAmHorse/Moosik-Player/releases/tag/v1.6.4).**
 Download the Windows x86_64 `.exe` and the accompanying notices. There is no
 installer; local translation models are optional, separate downloads.
 
-1.6.3 makes the Library a [music library](docs/LIBRARY.md): music folders,
+1.6.4 is a polish release: YouTube songs play like local ones, with the
+spectrum shown while they download; Settings → Storage says how much space
+Moosik uses and manages it; a new look that follows the cover, every part
+with its own switch; and a lighter, quicker player.
+1.6.3 made the Library a [music library](docs/LIBRARY.md): music folders,
 an album wall, artists, genres and smart lists, Your year, playlists in and
-out, a mini player, Shuffle and Undo. It adds
+out, a mini player, Shuffle and Undo. It added
 [upsampling with every bound proven](docs/UPSAMPLING.md), to a file or
 straight to the DAC at a rate you pick; more to read in the whole-track
 view; settings in tabs; and audio Labs prototypes.
@@ -128,8 +132,9 @@ first build so the compiled dictionary is kept there, and later build with
 - **High-accuracy GPU** (1.6.2, experimental) — the whole superlet analysis
   on an NVIDIA card, several times faster, within one display step of a
   higher-precision reference ([docs/HIGH_ACCURACY_GPU.md](docs/HIGH_ACCURACY_GPU.md))
-- **Storage** (1.6.2) — what Moosik keeps on the computer, part by part, and
-  removing what is not needed; optionally smaller, lossless cache files
+- **Storage** (1.6.2, 1.6.4) — how much Moosik uses in all and part by part,
+  removing what is not needed, a limit for the analyses, and smaller,
+  lossless cache files (on by default since 1.6.4)
 - **Library** (1.6.3) — music folders read in the background, an album
   wall, artists, genres, songs, smart lists, Your year, Play songs like
   this, and each song's key and tempo ([docs/LIBRARY.md](docs/LIBRARY.md))

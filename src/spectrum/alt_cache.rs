@@ -181,6 +181,7 @@ pub fn discover_verified(
 /// record states. `exact_stem`, the user's own analysis, is not an alternate.
 /// One directory listing and, for this track's heads, a read of each head and
 /// of its Mix envelope header (never the rows).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn discover_store(
     store: &super::store::Store,
@@ -192,11 +193,28 @@ pub fn discover_store(
     scale: super::freq_scale::FreqScale,
     rekey: &dyn Fn(&AsltConfig) -> PathBuf,
 ) -> Vec<Candidate> {
-    let (want, _) = super::identity::split_transform(mine);
-    store
+    let heads: Vec<_> = store
         .heads_for(track)
         .into_iter()
         .filter(|f| Some(f.stem.as_str()) != exact_stem)
+        .collect();
+    discover_store_from_heads(&heads, cache_dir, source, mine, scale, rekey)
+}
+
+/// Filter pre-discovered non-exact `heads` against `source` and `mine`.
+/// Lets callers check whether any alternate head exists on disk *before*
+/// paying for a 1 MiB SHA-256 `SourceSnapshot`.
+pub fn discover_store_from_heads(
+    heads: &[super::store::Found],
+    cache_dir: &Path,
+    source: &super::store::SourceSnapshot,
+    mine: &str,
+    scale: super::freq_scale::FreqScale,
+    rekey: &dyn Fn(&AsltConfig) -> PathBuf,
+) -> Vec<Candidate> {
+    let (want, _) = super::identity::split_transform(mine);
+    heads
+        .iter()
         .filter_map(|f| {
             let record = super::store::Descriptor::record_in(&f.text)?;
             let expected = super::store::Descriptor { record: record.to_string(), source: source.clone() };

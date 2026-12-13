@@ -103,8 +103,9 @@ struct NamedContextCallback {
 /// Callbacks that users can register
 #[derive(Clone, Default)]
 struct Plugins {
-    pub on_begin_pass: Vec<NamedContextCallback>,
-    pub on_end_pass: Vec<NamedContextCallback>,
+    // MOOSIK PATCH: share via Arc so `ctx.plugins.clone()` on every pass does not allocate two Vecs.
+    pub on_begin_pass: Arc<Vec<NamedContextCallback>>,
+    pub on_end_pass: Arc<Vec<NamedContextCallback>>,
 }
 
 impl Plugins {
@@ -282,6 +283,11 @@ pub struct ViewportState {
     // ----------------------
     // Cross-frame statistics:
     pub num_multipass_in_row: usize,
+
+    /// MOOSIK PATCH: When set during a pass that intentionally skipped building
+    /// UI (minimized or occluded), `end_pass` keeps `visible_areas_last_frame`,
+    /// keyboard focus, frame caches, and `prev_pass` intact for Frame 1 on uncover.
+    preserve_pass_state: bool,
 }
 
 /// What called [`Context::request_repaint`] or [`Context::request_discard`]?
@@ -440,6 +446,12 @@ struct ContextImpl {
     is_accesskit_enabled: bool,
 
     loaders: Arc<Loaders>,
+
+    /// MOOSIK PATCH: Persistent tessellator + recycled mesh pool so frames reuse
+    /// scratchpad and output mesh buffers without per-frame reallocations.
+    tessellator: Option<tessellator::Tessellator>,
+    mesh_pool: Vec<epaint::Mesh>,
+    prev_mesh_caps: Vec<(usize, usize)>,
 }
 
 impl ContextImpl {
@@ -495,6 +507,7 @@ impl ContextImpl {
 
         let screen_rect = viewport.input.screen_rect;
 
+        viewport.preserve_pass_state = false;
         viewport.this_pass.begin_pass(screen_rect);
 
         {
@@ -1766,7 +1779,7 @@ impl Context {
             debug_name,
             callback: cb,
         };
-        self.write(|ctx| ctx.plugins.on_begin_pass.push(named_cb));
+        self.write(|ctx| Arc::make_mut(&mut ctx.plugins.on_begin_pass).push(named_cb));
     }
 
     /// Call the given callback at the end of each pass of each viewport.
@@ -1778,7 +1791,7 @@ impl Context {
             debug_name,
             callback: cb,
         };
-        self.write(|ctx| ctx.plugins.on_end_pass.push(named_cb));
+        self.write(|ctx| Arc::make_mut(&mut ctx.plugins.on_end_pass).push(named_cb));
     }
 }
 
@@ -2310,10 +2323,19 @@ impl ContextImpl {
         let ended_viewport_id = self.viewport_id();
         let viewport = self.viewports.entry(ended_viewport_id).or_default();
         let pixels_per_point = viewport.input.pixels_per_point;
+        let preserve_ui = std::mem::take(&mut viewport.preserve_pass_state);
 
         viewport.repaint.cumulative_pass_nr += 1;
 
-        self.memory.end_pass(&viewport.this_pass.used_ids);
+        if preserve_ui {
+            // MOOSIK PATCH: Pass intentionally skipped building UI (minimized/occluded).
+            // Preserve previous frame's visible areas, focus, frame caches, and
+            // `prev_pass` widgets so uncovering renders Frame 1 pixel-identically
+            // without Area fade-in, focus loss, or cache eviction.
+            self.memory.areas_mut().discard_current_pass();
+        } else {
+            self.memory.end_pass(&viewport.this_pass.used_ids);
+        }
 
         if let Some(fonts) = self.fonts.get(&pixels_per_point.into()) {
             let tex_mngr = &mut self.tex_manager.0.write();
@@ -2378,14 +2400,16 @@ impl ContextImpl {
 
         let mut repaint_needed = false;
 
-        if self.memory.options.repaint_on_widget_change {
-            profiling::scope!("compare-widget-rects");
-            if viewport.prev_pass.widgets != viewport.this_pass.widgets {
-                repaint_needed = true; // Some widget has moved
+        if !preserve_ui {
+            if self.memory.options.repaint_on_widget_change {
+                profiling::scope!("compare-widget-rects");
+                if viewport.prev_pass.widgets != viewport.this_pass.widgets {
+                    repaint_needed = true; // Some widget has moved
+                }
             }
-        }
 
-        std::mem::swap(&mut viewport.prev_pass, &mut viewport.this_pass);
+            std::mem::swap(&mut viewport.prev_pass, &mut viewport.this_pass);
+        }
 
         if repaint_needed {
             self.request_repaint(ended_viewport_id, RepaintCause::new());
@@ -2538,25 +2562,65 @@ impl Context {
                     .1
                     .texture_atlas()
             };
-            let (font_tex_size, prepared_discs) = {
-                let atlas = texture_atlas.lock();
-                (atlas.size(), atlas.prepared_discs())
-            };
-
             let paint_stats = PaintStats::from_shapes(&shapes);
             let clipped_primitives = {
                 profiling::scope!("tessellator::tessellate_shapes");
-                tessellator::Tessellator::new(
-                    pixels_per_point,
-                    tessellation_options,
-                    font_tex_size,
-                    prepared_discs,
-                )
-                .tessellate_shapes(shapes)
+                // MOOSIK PATCH: reuse persistent Tessellator (scratchpads + prepared_discs)
+                // and recycled Mesh buffers from previous frames.
+                let ContextImpl {
+                    tessellator,
+                    mesh_pool,
+                    prev_mesh_caps,
+                    ..
+                } = ctx;
+                let tess = {
+                    let atlas = texture_atlas.lock();
+                    let font_tex_size = atlas.size();
+                    match tessellator {
+                        Some(tess) => {
+                            tess.reset_for_frame(
+                                pixels_per_point,
+                                tessellation_options,
+                                font_tex_size,
+                                &atlas,
+                            );
+                            tess
+                        }
+                        None => tessellator.insert(tessellator::Tessellator::new(
+                            pixels_per_point,
+                            tessellation_options,
+                            font_tex_size,
+                            atlas.prepared_discs(),
+                        )),
+                    }
+                };
+                tess.tessellate_shapes_reusing(shapes, mesh_pool, prev_mesh_caps)
             };
             ctx.paint_stats = paint_stats.with_clipped_primitives(&clipped_primitives);
             clipped_primitives
         })
+    }
+
+    /// MOOSIK PATCH: Return finished tessellated primitives so their [`epaint::Mesh`]
+    /// backing buffers can be reused on the next frame instead of freed and reallocated.
+    pub fn recycle_primitives(&self, primitives: Vec<ClippedPrimitive>) {
+        self.write(|ctx| {
+            tessellator::recycle_primitives(primitives, &mut ctx.mesh_pool);
+        });
+    }
+
+    /// MOOSIK PATCH: Mark this pass as having intentionally skipped building UI
+    /// (minimized or occluded). Preserves cached text galleys, visible area state
+    /// (preventing `Area` fade-in on uncover), keyboard focus, frame caches, and
+    /// `prev_pass` widget rects so Frame 1 after uncover is pixel-identical.
+    pub fn preserve_skipped_ui_pass(&self) {
+        self.write(|ctx| {
+            ctx.viewport().preserve_pass_state = true;
+            let ppp = ctx.pixels_per_point();
+            if let Some(fonts) = ctx.fonts.get(&ppp.into()) {
+                fonts.preserve_next_flush();
+            }
+        });
     }
 
     // ---------------------------------------------------------------------
@@ -3980,5 +4044,83 @@ mod test {
                 "The request should have been cleared when fulfilled"
             );
         }
+    }
+
+    #[test]
+    fn test_preserve_skipped_ui_pass() {
+        use crate::{Id, LayerId, Order, Pos2, RawInput};
+        let ctx = Context::default();
+        let area_id = Id::new("floating_cover");
+        let layer_id = LayerId::new(Order::Middle, area_id);
+        let mut focus_id = None;
+
+        // Warm up 3 frames so Area finishes sizing pass and fade-in, and focus is established.
+        for t in [1.0, 2.0, 3.0] {
+            let input = RawInput {
+                time: Some(t),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                crate::Area::new(area_id)
+                    .order(Order::Middle)
+                    .fixed_pos(Pos2::new(10.0, 10.0))
+                    .show(ctx, |ui| {
+                        let r = ui.button("Hello cover");
+                        if t == 1.0 {
+                            r.request_focus();
+                        }
+                        focus_id = Some(r.id);
+                    });
+            });
+        }
+        assert!(ctx.memory(|m| m.areas().visible_last_frame(&layer_id)));
+        assert_eq!(ctx.memory(|m| m.focused()), focus_id);
+        let galleys_before = ctx.fonts(|f| f.num_galleys_in_cache());
+        assert!(galleys_before > 0);
+
+        // Simulate 10 occluded passes skipping all UI while calling `preserve_skipped_ui_pass`.
+        for k in 0..10 {
+            let input = RawInput {
+                time: Some(3.25 + k as f64 * 0.25),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                ctx.preserve_skipped_ui_pass();
+            });
+        }
+
+        assert!(
+            ctx.memory(|m| m.areas().visible_last_frame(&layer_id)),
+            "Area visibility from last frame must survive skipped passes"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            focus_id,
+            "Keyboard focus must survive skipped passes"
+        );
+        assert_eq!(
+            ctx.fonts(|f| f.num_galleys_in_cache()),
+            galleys_before,
+            "Galley cache must survive skipped passes"
+        );
+
+        // Uncover Frame 1: Area must paint at full opacity (1.0), NOT faded in!
+        let mut uncover_opacity = 0.0;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(6.0),
+                ..Default::default()
+            },
+            |ctx| {
+                crate::Area::new(area_id)
+                    .order(Order::Middle)
+                    .fixed_pos(Pos2::new(10.0, 10.0))
+                    .show(ctx, |ui| {
+                        uncover_opacity = ui.opacity();
+                        let _ = ui.button("Hello cover");
+                    });
+            },
+        );
+        assert_eq!(uncover_opacity, 1.0, "Area must not fade in on uncover Frame 1");
     }
 }

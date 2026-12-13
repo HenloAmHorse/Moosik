@@ -88,7 +88,7 @@ impl Drop for Scratch {
 }
 
 fn generated(track: &Path) -> Lyrics {
-    let mut lyrics = load(track, None).unwrap();
+    let mut lyrics = load(track, || None).unwrap();
     lyrics.lines[0].translation = Some("劍".into());
     lyrics.lines[1].translation = Some("天空".into());
     lyrics.translation_credit = Some("Machine-assisted Chinese translation · test provider".into());
@@ -133,7 +133,7 @@ fn translation_only_save_preserves_original_readings_and_audio_bytes() {
         scratch.read("song.translation.lrc.old"),
         before["song.translation.lrc"]
     );
-    let back = load(&track, None).unwrap();
+    let back = load(&track, || None).unwrap();
     assert_eq!(back.lines, lyrics.lines);
     assert_eq!(back.translation_credit, lyrics.translation_credit);
 }
@@ -199,7 +199,7 @@ fn partly_synced_translation_placeholders_keep_their_rows_with_attribution() {
         "trailing placeholder disappeared: {extra:?}"
     );
     assert_saved(save_changes(&track, &lyrics, false, false, true));
-    let back = load(&track, None).unwrap();
+    let back = load(&track, || None).unwrap();
     assert_eq!(
         back.lines, lyrics.lines,
         "blank placeholders shifted an untimed translation"
@@ -218,7 +218,7 @@ fn untimed_paragraph_blanks_round_trip_with_the_translation_marker() {
     lyrics.lines[2].translation = Some("歌詞".into());
     lyrics.translation_credit = Some("Machine-assisted Chinese translation".into());
     assert_saved(save_changes(&track, &lyrics, false, false, true));
-    let back = load(&track, None).unwrap();
+    let back = load(&track, || None).unwrap();
     assert_eq!(
         back.lines, lyrics.lines,
         "paragraph or trailing translation blank shifted the rows"
@@ -233,11 +233,11 @@ fn generated_attribution_survives_reload_and_sheet_retiming() {
     let lyrics = generated(&track);
     assert_saved(save_changes(&track, &lyrics, false, false, true));
     let translation_before = scratch.read("song.translation.lrc");
-    let mut retimed = load(&track, None).unwrap();
+    let mut retimed = load(&track, || None).unwrap();
     retimed.lines[0].at = Some(Duration::from_millis(4_003));
     retimed.lines[1].at = Some(Duration::from_millis(7_007));
     assert_saved(save_all(&track, &retimed, true, false));
-    let back = load(&track, None).unwrap();
+    let back = load(&track, || None).unwrap();
     assert_eq!(back.lines, retimed.lines);
     assert_eq!(back.translation_credit, lyrics.translation_credit);
     assert_eq!(
@@ -266,7 +266,7 @@ fn unmarked_translation_sidecars_stay_compatible_and_are_not_rewritten() {
     scratch.put("song.lrc", "[00:01.00]one\n[00:02.00]two\n");
     let old = "[00:01.00]第一行\n[00:02.00]第二行\n";
     scratch.put("song.translation.lrc", old);
-    let lyrics = load(&track, None).unwrap();
+    let lyrics = load(&track, || None).unwrap();
     assert_eq!(lyrics.translation_credit, None);
     assert_eq!(lyrics.lines[0].translation.as_deref(), Some("第一行"));
     assert_eq!(lyrics.lines[1].translation.as_deref(), Some("第二行"));
@@ -289,7 +289,7 @@ fn attribution_cannot_inject_lrc_rows_or_metadata() {
     let scratch = Scratch::new();
     let track = scratch.track();
     scratch.put("song.lrc", "[00:01.00]one\n");
-    let mut lyrics = load(&track, None).unwrap();
+    let mut lyrics = load(&track, || None).unwrap();
     lyrics.lines[0].translation = Some("一行".into());
     lyrics.translation_credit = Some("Provider\r\n[00:99.00]bad[by:other]".into());
     assert_saved(save_changes(&track, &lyrics, false, false, true));
@@ -298,7 +298,7 @@ fn attribution_cannot_inject_lrc_rows_or_metadata() {
         saved,
         "[00:01.00]一行\n[moosik_translation:Provider00:99.00badby:other]\n"
     );
-    let back = load(&track, None).unwrap();
+    let back = load(&track, || None).unwrap();
     assert_eq!(back.lines.len(), 1);
     assert_eq!(back.lines[0].translation.as_deref(), Some("一行"));
     assert_eq!(

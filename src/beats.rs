@@ -31,10 +31,15 @@ pub fn analyze(path: &std::path::Path, cache: &std::path::Path, cancel: &std::sy
         return Ok((bpm > 0.0).then_some(Beats { bpm, at, sections }));
     }
     let mono = crate::chords::load_mono_shared(path, cancel)?;
-    let mut beats = track(&mono, crate::chords::SR);
-    if let Some(b) = beats.as_mut() {
-        b.sections = crate::sections::find(&mono, crate::chords::SR, &b.at);
-    }
+    // On the analysis pool (its budget); the decode above stays outside it,
+    // as it may wait for the chords job's.
+    let beats = crate::on_analysis_pool(|| {
+        let mut beats = track(&mono, crate::chords::SR);
+        if let Some(b) = beats.as_mut() {
+            b.sections = crate::sections::find(&mono, crate::chords::SR, &b.at);
+        }
+        beats
+    });
     drop(mono);
     if let Some(f) = file {
         let _ = std::fs::create_dir_all(cache);

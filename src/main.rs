@@ -9,10 +9,13 @@ mod beats;
 mod sections;
 mod analysis;
 mod library;
+mod library_watch;
 mod wrapped;
 mod scrobble;
 mod m3u;
 mod measure;
+#[cfg(test)] // prototype; app UI waits for the owner
+mod authenticity;
 mod audition;
 mod signals;
 mod audit;
@@ -61,29 +64,114 @@ mod alloc_probe {
 
     pub struct Counting;
 
+    thread_local! {
+        /// Capture a backtrace every Nth armed allocation (0 = never). For
+        /// finding allocation sites in benches; the capture itself allocates,
+        /// hence the re-entrancy flag.
+        static SAMPLE_EVERY: Cell<u64> = const { Cell::new(0) };
+        static IN_SAMPLE: Cell<bool> = const { Cell::new(false) };
+        static SAMPLES: std::cell::RefCell<Vec<std::backtrace::Backtrace>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Armed allocations at least this large are always sampled (0 = off).
+        static BIG_AT: Cell<usize> = const { Cell::new(0) };
+        static BIG: std::cell::RefCell<Vec<(usize, std::backtrace::Backtrace)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Bytes requested while armed.
+        static BYTES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    fn note_size(size: usize) {
+        let armed = STATE.try_with(|s| s.get().0).unwrap_or(false);
+        if !armed {
+            return;
+        }
+        let _ = BYTES.try_with(|b| b.set(b.get() + size as u64));
+        let big = BIG_AT.try_with(|c| c.get()).unwrap_or(0);
+        if big > 0 && size >= big && !IN_SAMPLE.try_with(|c| c.get()).unwrap_or(true) {
+            let _ = IN_SAMPLE.try_with(|c| c.set(true));
+            let bt = std::backtrace::Backtrace::force_capture();
+            let _ = BIG.try_with(|v| v.borrow_mut().push((size, bt)));
+            let _ = IN_SAMPLE.try_with(|c| c.set(false));
+        }
+    }
+
+    /// Always sample armed allocations of at least `bytes` (0 = off).
+    #[allow(dead_code)]
+    pub fn sample_big(bytes: usize) {
+        BIG_AT.with(|c| c.set(bytes));
+    }
+
+    /// The large allocations sampled so far on this thread, taken.
+    #[allow(dead_code)]
+    pub fn take_big() -> Vec<(usize, std::backtrace::Backtrace)> {
+        IN_SAMPLE.with(|c| c.set(true));
+        let v = BIG.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        IN_SAMPLE.with(|c| c.set(false));
+        v
+    }
+
+    /// Bytes requested while armed on this thread since the last call.
+    #[allow(dead_code)]
+    pub fn take_bytes() -> u64 {
+        BYTES.with(|b| b.replace(0))
+    }
+
     #[inline]
     fn note() {
         // `try_with` rather than `with`: during thread-local destruction the
         // slot is gone, and panicking inside the allocator is not recoverable.
-        let _ = STATE.try_with(|s| {
+        let n = STATE.try_with(|s| {
             let (armed, n) = s.get();
             if armed {
                 s.set((true, n + 1));
+                n + 1
+            } else {
+                0
             }
         });
+        if let Ok(n) = n
+            && n > 0
+        {
+            let every = SAMPLE_EVERY.try_with(|c| c.get()).unwrap_or(0);
+            if every > 0 && n % every == 0 && !IN_SAMPLE.try_with(|c| c.get()).unwrap_or(true) {
+                let _ = IN_SAMPLE.try_with(|c| c.set(true));
+                let bt = std::backtrace::Backtrace::force_capture();
+                let _ = SAMPLES.try_with(|v| v.borrow_mut().push(bt));
+                let _ = IN_SAMPLE.try_with(|c| c.set(false));
+            }
+        }
+    }
+
+    /// Sample a backtrace every `every`th armed allocation on this thread.
+    #[allow(dead_code)]
+    pub fn sample_every(every: u64) {
+        SAMPLE_EVERY.with(|c| c.set(every));
+    }
+
+    /// The backtraces sampled so far on this thread, taken.
+    #[allow(dead_code)]
+    pub fn take_samples() -> Vec<std::backtrace::Backtrace> {
+        IN_SAMPLE.with(|c| c.set(true));
+        let v = SAMPLES.with(|v| std::mem::take(&mut *v.borrow_mut()));
+        IN_SAMPLE.with(|c| c.set(false));
+        v
     }
 
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
             note();
+            note_size(l.size());
             unsafe { System.alloc(l) }
         }
         unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
             note();
+            note_size(l.size());
             unsafe { System.alloc_zeroed(l) }
         }
         unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
             note();
+            note_size(new);
             unsafe { System.realloc(p, l, new) }
         }
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -182,9 +270,14 @@ mod fonts;
 mod frame_log;
 #[macro_use]
 mod log;
+mod crash_report;
 mod lyrics;
 mod media_controls;
+mod panels;
+mod settings_search;
 mod shell;
+mod shader_bg;
+mod shortcuts;
 mod spectrum;
 mod tags;
 
@@ -200,6 +293,7 @@ use std::collections::HashMap;
 use std::collections::{HashSet, VecDeque};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The single source of colour truth, all derived from the app's identity:
@@ -318,15 +412,128 @@ const CJK_SCRIPTS: &[(&str, &[&str])] = &[
     ]),
 ];
 
+/// Read-only memory-map a system font on a local fixed drive for the lifetime
+/// of the process (zero private heap bytes, shared OS page cache, byte-for-byte
+/// identical to `std::fs::read`).
+///
+/// Safety invariants:
+/// * Only maps paths on `DRIVE_FIXED` (3) — never network shares or removable
+///   media where a disconnect could fault.
+/// * Opens with `FILE_SHARE_READ` ONLY (no `FILE_SHARE_WRITE` / `FILE_SHARE_DELETE`)
+///   and intentionally keeps the file handle open for process lifetime so the OS
+///   prevents concurrent writes or truncation of the mapped view.
+/// * Falls back to `None` (caller uses `std::fs::read`) on any error.
+#[cfg(windows)]
+fn mmap_fixed_drive_static(path: &Path) -> Option<&'static [u8]> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const DRIVE_FIXED: u32 = 3;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const MAX_FONT_BYTES: i64 = 128 * 1024 * 1024;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sa: *const c_void,
+            disp: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn GetFileSizeEx(file: isize, size: *mut i64) -> i32;
+        fn CreateFileMappingW(
+            file: isize,
+            sa: *const c_void,
+            protect: u32,
+            max_hi: u32,
+            max_lo: u32,
+            name: *const u16,
+        ) -> isize;
+        fn MapViewOfFile(
+            mapping: isize,
+            access: u32,
+            off_hi: u32,
+            off_lo: u32,
+            bytes: usize,
+        ) -> *const c_void;
+        fn CloseHandle(h: isize) -> i32;
+    }
+
+    // Require an explicit drive-letter root (`X:\...`) on a fixed local drive.
+    let s = path.to_str()?;
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || (bytes[2] != b'\\' && bytes[2] != b'/') {
+        return None;
+    }
+    let root: [u16; 4] = [bytes[0] as u16, b':' as u16, b'\\' as u16, 0];
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        if GetDriveTypeW(root.as_ptr()) != DRIVE_FIXED {
+            return None;
+        }
+        let hfile = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+        );
+        if hfile == INVALID_HANDLE_VALUE || hfile == 0 {
+            return None;
+        }
+        let mut size: i64 = 0;
+        if GetFileSizeEx(hfile, &mut size) == 0 || size <= 0 || size > MAX_FONT_BYTES {
+            CloseHandle(hfile);
+            return None;
+        }
+        let hmap = CreateFileMappingW(hfile, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        if hmap == 0 {
+            CloseHandle(hfile);
+            return None;
+        }
+        let view = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(hmap);
+        if view.is_null() {
+            CloseHandle(hfile);
+            return None;
+        }
+        // `hfile` is intentionally kept open for the life of the process so the
+        // `FILE_SHARE_READ` non-write/non-delete lock remains enforced for `'static`.
+        Some(std::slice::from_raw_parts(view as *const u8, size as usize))
+    }
+}
+
+#[cfg(not(windows))]
+fn mmap_fixed_drive_static(_path: &Path) -> Option<&'static [u8]> {
+    None
+}
+
 /// The CJK fallback fonts found on this machine. `leak` keeps the bytes for
-/// the life of the process and lends them to egui: epaint copies owned font
-/// data when it builds its font cache, so owned bytes are held twice.
+/// the life of the process and lends them to egui: on Windows fixed drives
+/// (`C:\Windows\Fonts\*`) they are read-only memory-mapped so they occupy zero
+/// private heap pages and only fault touched tables; otherwise they fall back
+/// to `std::fs::read` + `Box::leak`.
 fn read_cjk_fallbacks_parallel(leak: bool) -> Vec<(&'static str, std::sync::Arc<egui::FontData>)> {
     use rayon::prelude::*;
     CJK_SCRIPTS
         .par_iter()
         .filter_map(|&(name, paths)| {
             for path in paths {
+                if leak && let Some(mapped) = mmap_fixed_drive_static(Path::new(path)) {
+                    return Some((name, std::sync::Arc::from(egui::FontData::from_static(mapped))));
+                }
                 if let Ok(data) = std::fs::read(path) {
                     let data = if leak {
                         egui::FontData::from_static(Box::leak(data.into_boxed_slice()))
@@ -341,6 +548,24 @@ fn read_cjk_fallbacks_parallel(leak: bool) -> Vec<(&'static str, std::sync::Arc<
         .collect()
 }
 
+fn read_ui_font_cached(path: &Path) -> Option<std::borrow::Cow<'static, [u8]>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, &'static [u8]>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock()
+        && let Some(&bytes) = g.get(path)
+    {
+        return Some(std::borrow::Cow::Borrowed(bytes));
+    }
+    if let Some(mapped) = mmap_fixed_drive_static(path) {
+        if let Ok(mut g) = cache.lock() {
+            g.insert(path.to_path_buf(), mapped);
+        }
+        return Some(std::borrow::Cow::Borrowed(mapped));
+    }
+    std::fs::read(path).ok().map(std::borrow::Cow::Owned)
+}
+
 fn cjk_fallbacks_cached() -> &'static [(&'static str, std::sync::Arc<egui::FontData>)] {
     static CJK_FALLBACKS: std::sync::OnceLock<Vec<(&'static str, std::sync::Arc<egui::FontData>)>> =
         std::sync::OnceLock::new();
@@ -349,7 +574,55 @@ fn cjk_fallbacks_cached() -> &'static [(&'static str, std::sync::Arc<egui::FontD
     CJK_FALLBACKS.get_or_init(|| read_cjk_fallbacks_parallel(true))
 }
 
+/// The order the CJK faces join the general fallback chain, by the system's
+/// locale name ("zh-TW", "ja-JP", ...). egui takes each glyph from the first
+/// face that has it, so the first one decides the forms of every shared Han
+/// character in the UI: 骨 直 海 drawn in Japanese forms read wrong to a
+/// Traditional Chinese reader. Traditional locales put JhengHei first,
+/// Simplified ones YaHei; everything else, Japanese included, keeps Meiryo
+/// first as before. Kana-bearing names still go to Meiryo either way.
+fn cjk_order(locale: &str) -> [&'static str; 5] {
+    let l = locale.to_ascii_lowercase().replace('_', "-");
+    let traditional = ["zh-tw", "zh-hk", "zh-mo", "zh-hant"].iter().any(|p| l.starts_with(p));
+    if traditional {
+        ["zh_tw", "zh_cn", "jp", "ko", "cjk"]
+    } else if l.starts_with("zh") {
+        ["zh_cn", "zh_tw", "jp", "ko", "cjk"]
+    } else {
+        ["jp", "zh_tw", "zh_cn", "ko", "cjk"]
+    }
+}
+
+/// The user's locale name, e.g. "zh-TW"; empty when unknown.
+fn system_locale() -> String {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
+        }
+        let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+        // SAFETY: `buf` is writable and its length is passed.
+        let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if n > 1 {
+            return String::from_utf16_lossy(&buf[..n as usize - 1]);
+        }
+        String::new()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default()
+    }
+}
+
 fn build_font_definitions(chosen: Option<&str>, fresh_parallel: bool) -> egui::FontDefinitions {
+    static ORDER: std::sync::OnceLock<[&'static str; 5]> = std::sync::OnceLock::new();
+    // Tests see the same chain on every machine, whatever its locale.
+    let locale = if cfg!(test) { String::new() } else { system_locale() };
+    build_font_definitions_ordered(chosen, fresh_parallel, ORDER.get_or_init(|| cjk_order(&locale)))
+}
+
+fn build_font_definitions_ordered(chosen: Option<&str>, fresh_parallel: bool, order: &[&str]) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
 
     // The chosen font goes in front of egui's own, so it is what the UI reads
@@ -358,11 +631,11 @@ fn build_font_definitions(chosen: Option<&str>, fresh_parallel: bool) -> egui::F
     // for any glyph the first face lacks.
     if let Some(name) = chosen
         && let Some(entry) = fonts::find(name)
-        && let Ok(data) = std::fs::read(&entry.path)
+        && let Some(font) = read_ui_font_cached(&entry.path)
     {
         let key = "ui_choice".to_string();
         fonts.font_data.insert(key.clone(), std::sync::Arc::new(egui::FontData {
-            font: std::borrow::Cow::Owned(data),
+            font,
             index: entry.index,
             tweak: Default::default(),
         }));
@@ -380,8 +653,13 @@ fn build_font_definitions(chosen: Option<&str>, fresh_parallel: bool) -> egui::F
     };
     for (name, data) in cjk {
         fonts.font_data.insert((*name).to_string(), std::sync::Arc::clone(data));
+    }
+    let rank = |n: &str| order.iter().position(|o| *o == n).unwrap_or(order.len());
+    let mut chain: Vec<&str> = cjk.iter().map(|(n, _)| *n).collect();
+    chain.sort_by_key(|n| rank(n));
+    for name in chain {
         for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(fam).or_default().push((*name).to_string());
+            fonts.families.entry(fam).or_default().push(name.to_string());
         }
     }
 
@@ -510,11 +788,44 @@ mod v163r2_piece8_tests {
     }
 
     #[test]
+    fn r7_cjk_chain_follows_the_locale() {
+        assert_eq!(cjk_order("zh-TW")[0], "zh_tw");
+        assert_eq!(cjk_order("zh-HK")[0], "zh_tw");
+        assert_eq!(cjk_order("zh_TW.UTF-8")[0], "zh_tw");
+        assert_eq!(cjk_order("zh-Hant-TW")[0], "zh_tw");
+        assert_eq!(cjk_order("zh-CN")[0], "zh_cn");
+        assert_eq!(cjk_order("ja-JP")[0], "jp");
+        assert_eq!(cjk_order("en-US"), cjk_order(""));
+        assert_eq!(cjk_order("en-US")[0], "jp");
+        // Toasts draw through `name_font`: a Chinese title inside an English
+        // message still gets the Chinese family.
+        let style = toast::ToastStyle { font: name_font, ..toast::ToastStyle::from_theme(true, Color32::WHITE) };
+        assert_eq!((style.font)("Deleted \"周杰倫 - 晴天\"", 13.0).family,
+            egui::FontFamily::Name(lyrics::ui::ZH_HANT.into()));
+        assert_eq!((style.font)("Deleted \"Song\"", 13.0), egui::FontId::proportional(13.0));
+        // The chain itself: Traditional first, Japanese after both Chinese faces.
+        let f = build_font_definitions_ordered(None, false, &cjk_order("zh-TW"));
+        let chain = &f.families[&egui::FontFamily::Proportional];
+        let at = |k: &str| chain.iter().position(|n| n == k);
+        if let (Some(tw), Some(jp)) = (at("zh_tw"), at("jp")) {
+            assert!(tw < jp, "{chain:?}");
+        }
+        let f = build_font_definitions_ordered(None, false, &cjk_order("ja-JP"));
+        let chain = &f.families[&egui::FontFamily::Proportional];
+        let at = |k: &str| chain.iter().position(|n| n == k);
+        if let (Some(tw), Some(jp)) = (at("zh_tw"), at("jp")) {
+            assert!(jp < tw, "{chain:?}");
+        }
+    }
+
+    #[test]
     fn v163r2_piece8_startup_fonts_and_youtube_parity() {
         // 1. Font definitions byte-for-byte & family-list parity vs verbatim 3a03dc0:
         let old_f = old_3a03dc0_font_definitions(None);
-        let par_f = build_font_definitions(None, true);
-        let cached_f = build_font_definitions(None, false);
+        // The 3a03dc0 chain is Japanese first, the order for a non-Chinese locale.
+        let jp_first = cjk_order("ja-JP");
+        let par_f = build_font_definitions_ordered(None, true, &jp_first);
+        let cached_f = build_font_definitions_ordered(None, false, &jp_first);
         for candidate in [&par_f, &cached_f] {
             assert_eq!(old_f.font_data.len(), candidate.font_data.len());
             for (k, v_old) in &old_f.font_data {
@@ -1014,16 +1325,577 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     mlog!("theme   applied {}", if dark { "dark" } else { "light" });
 }
 
-/// Raise the Windows system timer resolution to 1 ms. The default (~15.6 ms)
-/// would clamp the frame limiter's `thread::sleep` to ~64 fps; 1 ms keeps it
-/// accurate up to high-refresh rates. Windows restores the default on process
-/// exit, so no matching `timeEndPeriod` is needed.
-#[cfg(windows)]
-fn raise_timer_resolution() {
-    unsafe { windows_sys::Win32::Media::timeBeginPeriod(1); }
+/// Dynamically holds Windows' 1 ms system timer resolution only while high-rate
+/// frame pacing or active audio playback needs it, releasing it back to the OS
+/// default (~15.6 ms) after 2 seconds of idle/stopped state and on Drop.
+#[derive(Default)]
+struct TimerResGuard {
+    active: bool,
+    idle_since: Option<Instant>,
 }
+
+impl TimerResGuard {
+    fn set_high(&mut self, on: bool) {
+        if on == self.active {
+            return;
+        }
+        #[cfg(windows)]
+        unsafe {
+            if on {
+                windows_sys::Win32::Media::timeBeginPeriod(1);
+            } else {
+                windows_sys::Win32::Media::timeEndPeriod(1);
+            }
+        }
+        self.active = on;
+    }
+
+    fn update(&mut self, need_high: bool) {
+        if need_high {
+            self.idle_since = None;
+            self.set_high(true);
+        } else if self.active {
+            let since = *self.idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(2) {
+                self.set_high(false);
+                self.idle_since = None;
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.idle_since = None;
+        self.set_high(false);
+    }
+
+    #[cfg(test)]
+    fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for TimerResGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Axis-aligned integer screen rectangle `[l, r) × [t, b)` for window occlusion tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IRect {
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+}
+
+impl IRect {
+    fn is_empty(self) -> bool {
+        self.r <= self.l || self.b <= self.t
+    }
+
+    fn inset(self, px: i32) -> Self {
+        Self { l: self.l + px, t: self.t + px, r: self.r - px, b: self.b - px }
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        let ir = Self {
+            l: self.l.max(other.l),
+            t: self.t.max(other.t),
+            r: self.r.min(other.r),
+            b: self.b.min(other.b),
+        };
+        (!ir.is_empty()).then_some(ir)
+    }
+}
+
+/// Subtract `blocker` from `a`, appending up to 4 non-overlapping remaining pieces into `out`.
+fn subtract_rect(a: IRect, b: IRect, out: &mut Vec<IRect>) {
+    let il = a.l.max(b.l);
+    let it = a.t.max(b.t);
+    let ir = a.r.min(b.r);
+    let ib = a.b.min(b.b);
+    if il >= ir || it >= ib {
+        out.push(a);
+        return;
+    }
+    if a.t < it {
+        out.push(IRect { l: a.l, t: a.t, r: a.r, b: it });
+    }
+    if ib < a.b {
+        out.push(IRect { l: a.l, t: ib, r: a.r, b: a.b });
+    }
+    if a.l < il {
+        out.push(IRect { l: a.l, t: it, r: il, b: ib });
+    }
+    if ir < a.r {
+        out.push(IRect { l: ir, t: it, r: a.r, b: ib });
+    }
+}
+
+/// DPI-scaled rounded-corner inset in physical pixels: Windows 11 rounds non-maximized
+/// top-level corners by 8 DIPs (8 px @ 100%, 10 px @ 125%, 12 px @ 150%, 16 px @ 200%).
+#[inline]
+fn rounded_corner_inset_px(dpi: u32) -> i32 {
+    let d = dpi.clamp(96, 480);
+    ((8 * d + 95) / 96).max(8) as i32
+}
+
+/// Intersect `target` with the union of active display monitors (handling multi-monitor
+/// negative virtual desktop coordinates and partially off-screen windows).
+/// If `monitors` is empty (API unavailable), falls back to `[target]`.
+fn clip_target_to_monitors(target: IRect, monitors: &[IRect]) -> Vec<IRect> {
+    if target.is_empty() {
+        return Vec::new();
+    }
+    if monitors.is_empty() {
+        return vec![target];
+    }
+    let mut pieces = Vec::new();
+    for &m in monitors {
+        if let Some(inter) = target.intersect(m) {
+            pieces.push(inter);
+        }
+    }
+    pieces
+}
+
+/// Extended window style flags relevant to occlusion eligibility.
+const OCCL_EX_TOPMOST: u32 = 0x0000_0008;
+const OCCL_EX_TRANSPARENT: u32 = 0x0000_0020;
+const OCCL_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const OCCL_EX_LAYERED: u32 = 0x0008_0000;
+const OCCL_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
+const OCCL_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+/// Metadata for one candidate occluder above the target in z-order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OccluderInfo {
+    rect: IRect,
+    dpi: u32,
+    zoomed: bool,
+    visible: bool,
+    iconic: bool,
+    cloaked: bool,
+    ex_style: u32,
+    /// When `WS_EX_LAYERED` is set: true ONLY if `GetLayeredWindowAttributes`
+    /// succeeded with no colorkey and alpha == 255 (or no `LWA_ALPHA` flag).
+    layered_opaque: bool,
+    /// True if `GetWindowRgnBox` reports a non-rectangular `COMPLEXREGION` or a
+    /// clip region strictly smaller than the window bounds.
+    shaped_region: bool,
+    /// True for a `WorkerW` / `Progman` desktop shell window that owns
+    /// `SHELLDLL_DefView` (raised above normal windows by `Win+D`).
+    is_desktop_shell: bool,
+}
+
+/// Effective opaque rectangle contributed by `occ` toward covering a target
+/// window (whose own topmost flag is `target_topmost`). Returns `None` if `occ`
+/// is invisible, translucent, DirectComposition/UWP overlay, shaped, tool
+/// palette, or in a lower z-band than an always-on-top target.
+fn occluder_opaque_rect(occ: &OccluderInfo, target_topmost: bool) -> Option<IRect> {
+    if !occ.visible || occ.iconic || occ.cloaked || occ.shaped_region {
+        return None;
+    }
+    let occ_topmost = occ.ex_style & OCCL_EX_TOPMOST != 0;
+    if target_topmost && !occ_topmost {
+        return None;
+    }
+    if occ.is_desktop_shell {
+        // Win+D raises the desktop shell (`WorkerW`/`Progman` hosting `SHELLDLL_DefView`)
+        // over normal windows; it may carry `WS_EX_TOOLWINDOW` or `WS_EX_NOACTIVATE`
+        // depending on Windows build, yet covers the entire monitor opaquely.
+        return (!occ.rect.is_empty()).then_some(occ.rect);
+    }
+    if occ.ex_style
+        & (OCCL_EX_TRANSPARENT
+            | OCCL_EX_NOACTIVATE
+            | OCCL_EX_NOREDIRECTIONBITMAP
+            | OCCL_EX_TOOLWINDOW)
+        != 0
+    {
+        return None;
+    }
+    if occ.ex_style & OCCL_EX_LAYERED != 0 && !occ.layered_opaque {
+        return None;
+    }
+    let r = if occ.zoomed {
+        occ.rect
+    } else {
+        occ.rect.inset(rounded_corner_inset_px(occ.dpi))
+    };
+    (!r.is_empty()).then_some(r)
+}
+
+/// Pure multi-monitor occlusion solver shared by Win32 queries and unit tests.
+/// Clips `target` to active `monitors` and subtracts each eligible occluder's
+/// DPI-inset opaque rectangle. Conservatively returns `false` if `target` has
+/// no on-screen portion or fragments past 64 pieces.
+fn rects_fully_covered_on_monitors(
+    target: IRect,
+    target_topmost: bool,
+    monitors: &[IRect],
+    occluders: &[OccluderInfo],
+) -> bool {
+    let mut rem = clip_target_to_monitors(target, monitors);
+    if rem.is_empty() {
+        return false;
+    }
+    let mut next = Vec::new();
+    for occ in occluders {
+        let Some(br) = occluder_opaque_rect(occ, target_topmost) else {
+            continue;
+        };
+        next.clear();
+        for &r in &rem {
+            subtract_rect(r, br, &mut next);
+            if next.len() > 64 {
+                return false;
+            }
+        }
+        std::mem::swap(&mut rem, &mut next);
+        if rem.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `blockers` completely cover `target`. Conservatives out (returns `false`)
+/// if the uncovered region fragments beyond 64 rectangles.
+#[cfg(test)]
+fn rects_fully_covered(target: IRect, blockers: &[IRect]) -> bool {
+    let occs: Vec<OccluderInfo> = blockers
+        .iter()
+        .map(|&rect| OccluderInfo {
+            rect,
+            dpi: 96,
+            zoomed: true,
+            visible: true,
+            iconic: false,
+            cloaked: false,
+            ex_style: 0,
+            layered_opaque: true,
+            shaped_region: false,
+            is_desktop_shell: false,
+        })
+        .collect();
+    rects_fully_covered_on_monitors(target, false, &[], &occs)
+}
+
+/// Pure state-machine step for occlusion caching and the "never stay throttled
+/// once visible again" invariant.
+///
+/// Key rule: when `was_occluded` is ALREADY `true`, NEVER trust a stale cached
+/// `true` across any wake (`WM_PAINT`, `Win+D` restore, timer, media key) —
+/// always re-query immediately so uncovering clears throttling on the very first
+/// wake frame and triggers an immediate repaint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OcclusionStepResult {
+    occluded: bool,
+    queried: bool,
+    uncovered_now: bool,
+}
+
+fn step_occlusion_state(
+    was_occluded: bool,
+    cache_expired: bool,
+    clear_immediately: bool,
+    probe: impl FnOnce() -> bool,
+) -> OcclusionStepResult {
+    if clear_immediately {
+        return OcclusionStepResult {
+            occluded: false,
+            queried: false,
+            uncovered_now: was_occluded,
+        };
+    }
+    // Always re-verify when currently throttled (`was_occluded`) so an uncover
+    // event (`Win+D` restore, closing the covering window) can NEVER be masked
+    // by the 200 ms probe throttle while visible.
+    if was_occluded || cache_expired {
+        let now_occluded = probe();
+        return OcclusionStepResult {
+            occluded: now_occluded,
+            queried: true,
+            uncovered_now: was_occluded && !now_occluded,
+        };
+    }
+    OcclusionStepResult {
+        occluded: false,
+        queried: false,
+        uncovered_now: false,
+    }
+}
+
+/// Pure tray-minimize / OS-minimize state tracker.
+///
+/// A window hidden to the system tray via `ShowWindow(SW_HIDE)` clears
+/// `WS_VISIBLE` (`visible == false`) WITHOUT setting `IsIconic` (`iconic == false`).
+/// Tracking `ever_visible` prevents false throttling before the window is first
+/// shown (or in headless tests) while catching both taskbar-minimize and
+/// hide-to-tray, and immediately clearing once `visible && !iconic` returns.
+fn update_hidden_or_minimized(ever_visible: &mut bool, visible: bool, iconic: bool) -> bool {
+    if iconic {
+        return true;
+    }
+    if visible {
+        *ever_visible = true;
+        return false;
+    }
+    *ever_visible
+}
+
+#[cfg(windows)]
+fn hwnd_dpi(hwnd: windows_sys::Win32::Foundation::HWND) -> u32 {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    type GetDpiFn = unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND) -> u32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+    }
+    static FN: OnceLock<Option<GetDpiFn>> = OnceLock::new();
+    let f = *FN.get_or_init(|| unsafe {
+        let name: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let m = GetModuleHandleW(name.as_ptr());
+        if m.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(m, b"GetDpiForWindow\0".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const c_void, GetDpiFn>(p))
+        }
+    });
+    match f {
+        Some(get_dpi) => {
+            let d = unsafe { get_dpi(hwnd) };
+            if d >= 96 { d } else { 96 }
+        }
+        None => 96,
+    }
+}
+
+#[cfg(windows)]
+fn active_monitor_rects() -> Vec<IRect> {
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+
+    unsafe extern "system" fn cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let out = &mut *(data as *mut Vec<IRect>);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let r = mi.rcMonitor;
+                let ir = IRect { l: r.left, t: r.top, r: r.right, b: r.bottom };
+                if !ir.is_empty() {
+                    out.push(ir);
+                }
+            }
+            1
+        }
+    }
+
+    let mut rects = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(cb),
+            (&mut rects as *mut Vec<IRect>) as LPARAM,
+        );
+    }
+    rects
+}
+
+#[cfg(windows)]
+fn is_desktop_shell_window(w: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW};
+    let mut cls = [0u16; 64];
+    let n = unsafe { GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32) };
+    if n <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&cls[..n as usize]);
+    if name != "WorkerW" && name != "Progman" {
+        return false;
+    }
+    // Only count a WorkerW / Progman that actually hosts `SHELLDLL_DefView`
+    // (the opaque Win+D desktop surface), never empty transparent WorkerW helpers.
+    let child: Vec<u16> = "SHELLDLL_DefView\0".encode_utf16().collect();
+    let found = unsafe {
+        FindWindowExW(w, std::ptr::null_mut(), child.as_ptr(), std::ptr::null())
+    };
+    !found.is_null()
+}
+
+/// Direct Win32 check for taskbar-minimized (`IsIconic`) OR minimized-to-tray
+/// (`SW_HIDE`, i.e. `IsWindowVisible == 0` after the window was previously visible).
+#[cfg(windows)]
+fn hwnd_hidden_or_minimized(hwnd_raw: isize, ever_visible: &mut bool) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        let visible = IsWindowVisible(hwnd) != 0;
+        let iconic = IsIconic(hwnd) != 0;
+        update_hidden_or_minimized(ever_visible, visible, iconic)
+    }
+}
+
 #[cfg(not(windows))]
-fn raise_timer_resolution() {}
+fn hwnd_hidden_or_minimized(_hwnd_raw: isize, _ever_visible: &mut bool) -> bool {
+    false
+}
+
+/// Conservative check on Windows whether `hwnd` is completely obscured by opaque,
+/// visible windows above it in z-order (or cloaked on another Virtual Desktop),
+/// accounting for multi-monitor bounds, DPI-scaled rounded corners, always-on-top
+/// bands, DirectComposition/layered/shaped overlays, and `Win+D`.
+#[cfg(windows)]
+fn is_hwnd_fully_occluded(hwnd_raw: isize) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{GetWindowRgnBox, COMPLEXREGION, SIMPLEREGION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetLayeredWindowAttributes, GetWindow, GetWindowLongW,
+        GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GW_HWNDPREV,
+        LWA_ALPHA, LWA_COLORKEY, WS_EX_LAYERED, WS_EX_TOPMOST,
+    };
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = hwnd_raw as HWND;
+    // SAFETY: read-only Win32 queries on top-level window handles.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        if GetForegroundWindow() == hwnd {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+        {
+            return true;
+        }
+        let dwm_rect = |w: HWND| -> Option<IRect> {
+            let mut r: RECT = std::mem::zeroed();
+            if DwmGetWindowAttribute(
+                w,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                &mut r as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            ) != 0
+            {
+                return None;
+            }
+            let ir = IRect { l: r.left, t: r.top, r: r.right, b: r.bottom };
+            (!ir.is_empty()).then_some(ir)
+        };
+        let target = dwm_rect(hwnd).or_else(|| {
+            let mut r: RECT = std::mem::zeroed();
+            (GetWindowRect(hwnd, &mut r) != 0)
+                .then_some(IRect { l: r.left, t: r.top, r: r.right, b: r.bottom })
+                .filter(|ir| !ir.is_empty())
+        });
+        let Some(target) = target else { return false };
+        let target_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST != 0;
+        let monitors = active_monitor_rects();
+        let mut occluders = Vec::new();
+        let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+        let mut steps = 0usize;
+        while !cur.is_null() && steps < 256 {
+            steps += 1;
+            let w = cur;
+            cur = GetWindow(w, GW_HWNDPREV);
+            let visible = IsWindowVisible(w) != 0;
+            let iconic = IsIconic(w) != 0;
+            if !visible || iconic {
+                continue;
+            }
+            let mut w_cloaked: u32 = 0;
+            let cloaked = DwmGetWindowAttribute(
+                w,
+                DWMWA_CLOAKED as u32,
+                &mut w_cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            ) == 0
+                && w_cloaked != 0;
+            if cloaked {
+                continue;
+            }
+            // For blockers, NEVER fall back to `GetWindowRect` (which includes
+            // invisible 7-14 px DWM drop-shadow borders that can falsely cover a
+            // visible sliver of Moosik).
+            let Some(rect) = dwm_rect(w) else { continue };
+            let ex_style = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+            let layered_opaque = if ex_style & WS_EX_LAYERED != 0 {
+                let (mut key, mut alpha, mut flags) = (0u32, 0u8, 0u32);
+                GetLayeredWindowAttributes(w, &mut key, &mut alpha, &mut flags) != 0
+                    && (flags & LWA_COLORKEY == 0)
+                    && (flags & LWA_ALPHA == 0 || alpha == 255)
+            } else {
+                true
+            };
+            let mut rgn_rc: RECT = std::mem::zeroed();
+            let rgn_kind = GetWindowRgnBox(w, &mut rgn_rc);
+            let shaped_region = match rgn_kind {
+                k if k == COMPLEXREGION as i32 => true,
+                k if k == SIMPLEREGION as i32 => {
+                    let rw = rgn_rc.right - rgn_rc.left;
+                    let rh = rgn_rc.bottom - rgn_rc.top;
+                    rw < (rect.r - rect.l) || rh < (rect.b - rect.t)
+                }
+                _ => false,
+            };
+            let is_desktop_shell = is_desktop_shell_window(w);
+            let zoomed = IsZoomed(w) != 0;
+            let dpi = if zoomed || is_desktop_shell { 96 } else { hwnd_dpi(w) };
+            occluders.push(OccluderInfo {
+                rect,
+                dpi,
+                zoomed,
+                visible,
+                iconic,
+                cloaked,
+                ex_style,
+                layered_opaque,
+                shaped_region,
+                is_desktop_shell,
+            });
+        }
+        rects_fully_covered_on_monitors(target, target_topmost, &monitors, &occluders)
+    }
+}
+
+#[cfg(not(windows))]
+fn is_hwnd_fully_occluded(_hwnd_raw: isize) -> bool {
+    false
+}
 
 /// The primary monitor's current refresh rate in Hz, if it can be determined.
 /// Used to default the spectrum window's Max FPS so the animation runs as
@@ -1251,7 +2123,9 @@ fn cap_worker_threads() {
 fn main() -> eframe::Result {
     log::init();
     log::install_panic_hook();
-    raise_timer_resolution();
+    // Before anything slow: what the last run left behind, then this run's
+    // own "running" marker.
+    crash_report::start();
     cap_worker_threads();
     let icon = eframe::icon_data::from_png_bytes(
         include_bytes!("../assets/icon.png")
@@ -1320,6 +2194,76 @@ impl Track {
             codec: m.codec, lossless: m.lossless,
             rg_track_gain: m.rg_track_gain, rg_album_gain: m.rg_album_gain,
             rg_track_peak: m.rg_track_peak, rg_album_peak: m.rg_album_peak,
+        }
+    }
+
+    /// Fast startup track built from already-loaded `library.json` metadata
+    /// without opening the audio file on disk. Audio properties (`sample_rate`,
+    /// `bit_depth`, ReplayGain) are filled in shortly after Frame 1 by
+    /// `moosik-playlist-hydrate` (or synchronously in `play_index` if played first).
+    fn from_library_song(path: PathBuf, song: &library::Song) -> Self {
+        let codec = if dsd::is_dsd_path(&path) { "DSD" } else { codec_name(&path) };
+        let lossless = match codec {
+            "FLAC" | "WAV" | "AIFF" | "ALAC" | "APE" | "WavPack" | "DSD" => Some(true),
+            "MP3" | "AAC" | "M4A" | "OGG" | "Opus" | "WebM" => Some(false),
+            _ => None,
+        };
+        Track {
+            path,
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            album: song.album.clone(),
+            year: song.year,
+            genre: song.genre.clone(),
+            track_number: song.track,
+            duration: song.seconds.filter(|s| s.is_finite() && *s > 0.0).map(Duration::from_secs_f32),
+            sample_rate: None,
+            channels: None,
+            bit_depth: None,
+            bitrate: None,
+            file_size: song.size,
+            codec,
+            lossless,
+            rg_track_gain: None,
+            rg_album_gain: None,
+            rg_track_peak: None,
+            rg_album_peak: None,
+        }
+    }
+
+    /// Minimal startup stub for a path not yet indexed in `library.json`.
+    fn stub(path: PathBuf) -> Self {
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown")
+            .to_string();
+        let codec = if dsd::is_dsd_path(&path) { "DSD" } else { codec_name(&path) };
+        let lossless = match codec {
+            "FLAC" | "WAV" | "AIFF" | "ALAC" | "APE" | "WavPack" | "DSD" => Some(true),
+            "MP3" | "AAC" | "M4A" | "OGG" | "Opus" | "WebM" => Some(false),
+            _ => None,
+        };
+        Track {
+            path,
+            title,
+            artist: "Unknown Artist".to_string(),
+            album: "Unknown Album".to_string(),
+            year: None,
+            genre: None,
+            track_number: None,
+            duration: None,
+            sample_rate: None,
+            channels: None,
+            bit_depth: None,
+            bitrate: None,
+            file_size: 0,
+            codec,
+            lossless,
+            rg_track_gain: None,
+            rg_album_gain: None,
+            rg_track_peak: None,
+            rg_album_peak: None,
         }
     }
 
@@ -1402,6 +2346,17 @@ fn probe_tagged(path: &Path) -> Option<lofty::file::TaggedFile> {
     } else {
         Probe::open(path).ok()?.read().ok()
     }
+}
+
+/// Tags only, for a text tag such as lyrics: no audio properties and no cover
+/// picture, which the default options read in full. Every reader lofty has for
+/// the formats played (FLAC, MPEG, MP4, Ogg, WAV, AIFF) reads its tags the same
+/// with both off. DSD is read exactly as `probe_tagged` reads it.
+fn probe_tags_only(path: &Path) -> Option<lofty::file::TaggedFile> {
+    if dsd::is_dsd_path(path) { return probe_tagged(path); }
+    Probe::open(path).ok()?
+        .options(lofty::config::ParseOptions::new().read_cover_art(false).read_properties(false))
+        .read().ok()
 }
 
 /// Tag + property probe that skips decoding/allocating embedded cover art blobs.
@@ -1513,7 +2468,7 @@ fn read_metadata(path: &PathBuf) -> TrackMeta {
 /// supplied tags + duration, while preserving exact `Track::load` field values.
 pub(crate) fn read_library_song(
     path: &Path,
-) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<f32>) {
+) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<u32>, Option<f32>) {
     let fallback_title = path.file_stem()
         .and_then(|s| s.to_str()).unwrap_or("Unknown").to_string();
     let dsd_info = dsd::is_dsd_path(path).then(|| dsd::parse_file(path).ok()).flatten();
@@ -1563,7 +2518,14 @@ pub(crate) fn read_library_song(
     } else {
         probed.as_ref().and_then(|p| p.duration)
     };
-    (title, artist, album, None, year, genre, track_number, duration.map(|d| d.as_secs_f32()))
+    let tag = tagged.as_ref().and_then(|t| t.primary_tag().or_else(|| t.first_tag()));
+    let (album_artist, disc) = (tag.and_then(tag_album_artist), tag.and_then(|t| t.disk()));
+    (title, artist, album, album_artist, year, genre, track_number, disc, duration.map(|d| d.as_secs_f32()))
+}
+
+/// The album artist a tag names; the library files albums under it.
+fn tag_album_artist(tag: &lofty::tag::Tag) -> Option<String> {
+    tag.get_string(&lofty::tag::ItemKey::AlbumArtist).map(str::to_string)
 }
 
 // ---------------------------------------------------------------------------
@@ -1691,6 +2653,30 @@ fn frame_time(frames: u64, rate: u32) -> Duration {
     Duration::from_secs_f64(frames as f64 / rate.max(1) as f64)
 }
 
+struct DownloadClock {
+    progress: Arc<youtube::stream::PlaybackProgress>,
+    rate: u32,
+    base: Duration,
+}
+
+impl DownloadClock {
+    fn for_source(source: &youtube::stream::Playback, base: Duration) -> Option<Self> {
+        Some(Self { progress: source.progress()?, rate: source.sample_rate(), base })
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.base + frame_time(self.progress.frames(), self.rate)
+    }
+
+    fn log_underruns(&self) {
+        let frames = self.progress.silent_frames();
+        if frames > 0 {
+            mlog!("YouTube decode ahead: {frames} silent frames ({:.3}s) waiting for input",
+                frame_time(frames, self.rate).as_secs_f64());
+        }
+    }
+}
+
 /// What the seek worker produces: a decoder, where it actually landed, and
 /// what the source turned out to be.
 ///
@@ -1701,7 +2687,7 @@ fn frame_time(frames: u64, rate: u32) -> Duration {
 /// the file does not contain and the track ended immediately, which read as a
 /// track that had failed.
 struct SeekLanding {
-    decoder: Decoder<BufReader<youtube::stream::Source>>,
+    decoder: youtube::stream::Playback,
     /// Where the decoder is, which is not always where it was asked to go.
     landed: Duration,
     /// What the file actually is — carried from the thread that opened it, so
@@ -1874,6 +2860,10 @@ struct Engine {
     /// stale entry can cost a label and can never put an unrepresentable
     /// sample on the wire.
     q31_cache: bitperfect::q31::Q31Cache,
+    /// Scans that failed during this run (not persisted to disk), keyed on
+    /// the file's identity so seeking or replaying an unreadable/corrupt file
+    /// does not repeatedly spawn failing scans.
+    q31_failed: std::collections::HashMap<bitperfect::q31::Q31Key, String>,
     /// True while the loaded track is DSD, played via DoP on `bp` — always
     /// bit-perfect regardless of the `bit_perfect` (PCM) toggle, since DoP is
     /// the only path that can carry it at all. Volume/EQ are hard-bypassed.
@@ -1927,6 +2917,11 @@ struct Engine {
     pub dsd_fallback_target: u32,
     /// "DSD64" / "DSD128" / … label for the currently loaded DSD track.
     pub dsd_label: Option<String>,
+    /// The last DSD file put on the shared sink through the decimator (started
+    /// or gaplessly appended), with what a gapless DSD successor needs to
+    /// continue its filters, and whether it itself continued the one before.
+    /// Cleared whenever the sink is made or dropped, or a PCM track is queued.
+    dsd_tail: Option<(PathBuf, dsd::decimate::Continuity, bool)>,
     /// Selected bit-perfect output device name; None = system default.
     pub bp_device: Option<String>,
     /// The source format most recently established by decoding, and the file
@@ -1984,6 +2979,10 @@ struct Engine {
     /// ReplayGain factor (linear) applied on the rodio path only; 1.0 = off.
     /// Never applied on the bit-perfect path (a gain multiply breaks bit-perfect).
     replay_gain: f32,
+    shared_gain: Option<Arc<std::sync::atomic::AtomicU32>>,
+    shared_next_gain: Option<Arc<std::sync::atomic::AtomicU32>>,
+    download_clock: Option<DownloadClock>,
+    next_download_clock: Option<DownloadClock>,
     /// In-flight background seek (rodio slow path); None when idle.
     pending_seek: Option<PendingSeek>,
     /// The shared-route track appended behind the one playing, and what it is.
@@ -2037,26 +3036,36 @@ impl Engine {
     /// upsampler when that is on and has a filter ready, to the rate the
     /// stream really runs at. `gapless`: queued behind the track playing,
     /// which then hands its filter state on.
-    fn shared_append<S: Source<Item = f32> + Send + 'static>(&self, sink: &Sink, src: S, gapless: bool) {
+    fn shared_append<S: Source<Item = f32> + Send + 'static>(
+        &self, sink: &Sink, src: S, gapless: bool, gain: &Arc<std::sync::atomic::AtomicU32>,
+    ) {
         match self.upsample {
             Some((keep, phase)) => {
-                let Ok(mut link) = self.up_link.lock() else { return sink.append(src) };
+                let Ok(mut link) = self.up_link.lock() else { return sink.append_with_replay_gain(src, gain.clone()) };
                 let prev = if gapless { link.take() } else { None };
-                *link = upsample::play::wrap(src, self.shared_rate(), keep, phase, &moosik_dir().join("cache"), prev, |s| sink.append(s));
+                *link = upsample::play::wrap(src, self.shared_rate(), keep, phase, &moosik_dir().join("cache"), prev, |s| sink.append_with_replay_gain(s, gain.clone()));
             }
             None => {
                 self.drop_up_link();
-                sink.append(src)
+                sink.append_with_replay_gain(src, gain.clone())
             }
         }
+    }
+
+    fn prepare_shared_gain(&mut self, sink: &Sink) -> Arc<std::sync::atomic::AtomicU32> {
+        let gain = Arc::new(std::sync::atomic::AtomicU32::new(self.replay_gain.to_bits()));
+        self.shared_gain = Some(gain.clone());
+        self.shared_next_gain = None;
+        sink.set_volume(self.volume);
+        gain
     }
 
     /// The processing tail of every shared-route source: EQ, Practice, then
     /// Labs. One place, so the play/seek/gapless/DSD sites stay in step.
     /// Labs with everything off hands the samples on bit for bit.
-    fn processed<S: Source<Item = f32>>(&self, src: S, eq: &EqStateHandle) -> labs::LabsSource<crate::practice::Practice<EqSource<S>>> {
+    fn processed<S: Source<Item = f32>>(&self, src: S, eq: &EqStateHandle, path: &Path) -> labs::LabsSource<crate::practice::Practice<EqSource<S>>> {
         labs::LabsSource::new(
-            crate::practice::Practice::new(EqSource::new(src, eq.clone()), self.practice.clone()),
+            crate::practice::Practice::new(EqSource::new(src, eq.clone()).with_track(path), self.practice.clone()),
             self.labs.clone(),
         )
     }
@@ -2110,6 +3119,7 @@ impl Engine {
                 }
                 c
             },
+            q31_failed: std::collections::HashMap::new(),
             bit_perfect: false,
             dsd_mode: false,
             dsd_native: false,
@@ -2129,6 +3139,7 @@ impl Engine {
             dsd_fallback_note: None,
             dsd_fallback_target: dsd::decimate::DEFAULT_FALLBACK_RATE,
             dsd_label: None,
+            dsd_tail: None,
             bp_device: None,
             last_prepared: None,
             current: None,
@@ -2148,6 +3159,10 @@ impl Engine {
             upsample: None,
             up_link: Default::default(),
             replay_gain: 1.0,
+            shared_gain: None,
+            shared_next_gain: None,
+            download_clock: None,
+            next_download_clock: None,
             pending_seek: None,
             queued_next: None,
             bp_audio_gen: 0,
@@ -2183,6 +3198,7 @@ impl Engine {
             self.release_upsampled();
             self.rodio_stream_dirty = false;
         }
+        self.drop_dead_shared_output();
         let open = self.upsampled_rate();
         let want = match (self.up_out_wanted(), from) {
             (None, _) => None,
@@ -2214,6 +3230,29 @@ impl Engine {
             self.rodio_out = Some((stream, handle));
         }
         Ok(self.rodio_out.as_ref().unwrap().1.clone())
+    }
+
+    /// Whether the shared output can carry nothing more: the device stream
+    /// reported an error and stopped pulling the mixer (a DAC unplugged,
+    /// headphones switched off), or the upsampled render loop exited. A sink
+    /// on it never empties and a seek on it is never performed.
+    fn shared_output_dead(&self) -> bool {
+        let mixer = self.rodio_out.as_ref().is_some_and(|(_, h)| h.is_dead());
+        #[cfg(windows)]
+        let up = self.up_stream.as_ref().is_some_and(|u| !u.alive());
+        #[cfg(not(windows))]
+        let up = false;
+        mixer || up
+    }
+
+    /// Let go of a dead shared output so the next open makes a new one,
+    /// rather than handing every later track to a stream nothing plays.
+    fn drop_dead_shared_output(&mut self) {
+        if self.shared_output_dead() {
+            crate::mlog!("output  the shared output stream died; reopening");
+            self.rodio_out = None;
+            self.release_upsampled();
+        }
     }
 
     /// Upsampled output as asked for, unless bit-perfect is (which owns the device).
@@ -2434,6 +3473,13 @@ impl Engine {
             released = true;
         }
         self.drop_up_link();
+        self.dsd_tail = None;
+        self.shared_gain = None;
+        self.shared_next_gain = None;
+        if let Some(clock) = self.download_clock.take() {
+            clock.log_underruns();
+        }
+        self.next_download_clock = None;
         #[cfg(test)]
         {
             released |= self.held_sink.take().is_some();
@@ -2504,13 +3550,39 @@ impl Engine {
     /// Returns where the route actually landed, which is not always what was
     /// asked for — a FLAC without a seek table lands on the nearest frame it
     /// can reach — and it is the landing the seek bar and the spectrum follow.
+    /// Release everything the outgoing track holds before a manual change:
+    /// the shared sink, the upsampler, the q31 scan, and the exclusive and
+    /// native streams (kept streams let the old track's last device buffer
+    /// play after the click, and ignored a policy changed since they opened).
+    fn prepare_for_switch(&mut self) {
+        self.cancel_seek_worker();
+        self.pending_seek = None;
+        let ended_shared_route = self.release_sink();
+        self.release_upsampled();
+        self.retire_q31_scan();
+
+        self.release_bp();
+        self.native_close();
+        if !ended_shared_route {
+            spectrum::invalidate_live_pcm_route(&self.stereo_buf, &self.sample_buf);
+        }
+        self.dsd_mode = false;
+        self.dsd_native = false;
+        self.dsd_fallback = false;
+        self.dsd_fallback_note = None;
+        self.bp_base = Duration::ZERO;
+        self.started_at = None;
+        self.paused_elapsed = Duration::ZERO;
+        self.current_duration = None;
+    }
+
     fn play_file_at(
         &mut self,
         path: &PathBuf,
         duration: Option<Duration>,
         opening: Opening,
     ) -> Result<Duration, bitperfect::OpenError> {
-        self.stop();
+        self.prepare_for_switch();
         if dsd::is_dsd_path(path) {
             // Best transport first: native DSD (ASIO on Windows, ALSA on
             // Linux, with an output selected — the only route to DSD512),
@@ -2564,6 +3636,10 @@ impl Engine {
                         )));
                     }
                     Err(dop_err) => {
+                        // Ensure no exclusive stream remains open before falling
+                        // back to the shared decimated-PCM mixer.
+                        self.release_bp();
+                        self.native_close();
                         let reason = match native_err {
                             Some(n) => format!("{n}; DoP: {}", dop_err.message()),
                             None => dop_err.message().to_string(),
@@ -2614,7 +3690,10 @@ impl Engine {
         // answer, which can be seconds from the request on a file with no seek
         // table; the DSD routes are byte-addressable and land exactly.
         let landed = self.bp_base;
-        self.started_at = Some(Instant::now());
+        // A route opened paused has no clock running: `pause()` only takes
+        // `started_at` from an unpaused route, so starting it here left the
+        // seek bar moving under a paused transport.
+        self.started_at = if opening.paused { None } else { Some(Instant::now()) };
         self.paused_elapsed = landed;
         self.current_duration = duration;
         Ok(landed)
@@ -2640,12 +3719,21 @@ impl Engine {
         opening: Opening,
     ) -> Result<Duration, String> {
         let start = opening.at;
-        let file = crate::youtube::stream::open(path).map_err(|e| format!("Open failed: {e}"))?;
-        let decoder = Decoder::new(BufReader::new(file))
-            .map_err(|e| format!("Decode failed: {e}"))?;
-        let handle = self.rodio_handle_for(Some(decoder.sample_rate()))?;
-        let sink = Sink::try_new(&handle)
-            .map_err(|e| format!("Sink failed: {e}"))?;
+        let decoder = youtube::stream::Playback::open(path, start)?;
+        let clock = DownloadClock::for_source(&decoder, start);
+        // The test seam's idle sink under test; the device otherwise.
+        #[cfg(test)]
+        let idle = self.idle_output.then(|| Sink::new_idle().0);
+        #[cfg(not(test))]
+        let idle: Option<Sink> = None;
+        let sink = match idle {
+            Some(s) => s,
+            None => {
+                let handle = self.rodio_handle_for(Some(decoder.sample_rate()))?;
+                Sink::try_new(&handle)
+                    .map_err(|e| format!("Sink failed: {e}"))?
+            }
+        };
         // Silent until it is where it is meant to be, and — if the listener
         // was paused — silent afterwards too. A `rodio` sink plays the moment
         // a source is appended, so this is the only place the decision can be
@@ -2653,20 +3741,25 @@ impl Engine {
         if opening.paused || start > Duration::ZERO {
             sink.pause();
         }
-        sink.set_volume(self.rodio_volume());
+        let gain = self.prepare_shared_gain(&sink);
         self.last_sample_rate = decoder.sample_rate();
         let sink_channels = decoder.channels();
         let tapped = SpectrumSource::new(decoder, self.sample_buf.clone(), self.stereo_buf.clone());
         if let Some(ref eq) = self.eq {
-            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), false);
+            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq, path.as_ref()), false, &gain);
         } else if self.upsample.is_some() {
-            self.shared_append(&sink, tapped.convert_samples::<f32>(), false);
+            self.shared_append(&sink, tapped.convert_samples::<f32>(), false, &gain);
         } else {
             self.drop_up_link();
-            sink.append(tapped);
+            sink.append_with_replay_gain(tapped, gain.clone());
         }
         // And now, with the source in place and nothing audible yet, move it.
-        let landed = if start > Duration::ZERO {
+        let landed = if clock.is_some() {
+            if !opening.paused {
+                sink.play();
+            }
+            start
+        } else if start > Duration::ZERO {
             match sink.try_seek(start) {
                 Ok(()) => {
                     // Released only if it was never asked to stay paused.
@@ -2685,6 +3778,7 @@ impl Engine {
         } else {
             Duration::ZERO
         };
+        self.download_clock = clock;
         self.sink = Some(sink);
         // Ordinary shared playback: EQ, ReplayGain and the volume slider
         // are all in the path, and the badge says so. With the preference
@@ -2715,7 +3809,8 @@ impl Engine {
             } else {
                 "bit-perfect output is off"
             });
-        self.started_at = Some(Instant::now());
+        // The sink was held paused above; so is the clock.
+        self.started_at = if opening.paused { None } else { Some(Instant::now()) };
         self.paused_elapsed = landed;
         self.current_duration = duration;
         Ok(landed)
@@ -2752,14 +3847,15 @@ fn open_pcm_route(
     // The ladder rule lives in `walk_ladder`, which knows nothing about
     // devices — so the routing that decides what an integer-only DAC is
     // offered for a Float32 file can be exercised without one.
-    let stream = bitperfect::walk_ladder(source.kind, policy, |plan| {
-        let r = bitperfect::BpStream::open(
+    let stream = bitperfect::walk_ladder_with_last(source.kind, policy, |plan, is_last| {
+        let r = bitperfect::BpStream::open_with_probe_hint(
             device.as_deref(),
             source,
             plan,
             false,
             sample_buf.clone(),
             stereo_buf.clone(),
+            is_last,
         );
         if let Err(ref e) = r
             && e.is_device_limitation()
@@ -2812,24 +3908,19 @@ fn open_pcm_route(
         // made a changed Windows default endpoint invisible: the key was built
         // from the stream and then compared back to it, so the comparison
         // could only ever succeed.
-        let target = bitperfect::resolve_endpoint(self.bp_device.as_deref());
-
-        // The whole negotiated format has to still prove the claim for this
-        // source, not merely share a rate and a channel count with it. A
-        // 16-bit stream carried a following 24-bit track and truncated it,
-        // silently, with the diamond lit; a DoP stream could never carry PCM
-        // at all. `StreamKey::can_carry` is the single predicate, and the
-        // gapless queue asks it too.
-        let reuse = match (&self.bp, &target) {
-            (Some(s), Some(t)) =>
-                // A backend whose thread has ended can carry nothing, whatever
-                // the session state believes.
-                !s.backend_dead()
+        // Only resolve the Windows default endpoint when we actually hold an
+        // open stream that might be reused (avoids a 1.3–4.0 ms COM query on
+        // every cold open, since `open_pcm_route` resolves the device itself).
+        let reuse = match &self.bp {
+            Some(s)
+                if !s.dop
+                    && !s.backend_dead()
                     && self.bp_state.backend_alive
-                    && s.requested_device == self.bp_device
-                    && s.can_carry(&s.key_for(t, &prep.source)),
-            // An endpoint that cannot be resolved is not a licence to keep
-            // using the old one.
+                    && s.requested_device == self.bp_device =>
+            {
+                bitperfect::resolve_endpoint(self.bp_device.as_deref())
+                    .is_some_and(|t| s.can_carry(&s.key_for(&t, &prep.source)))
+            }
             _ => false,
         };
         if !reuse {
@@ -3016,14 +4107,16 @@ fn open_pcm_route(
         );
         let media = if dsd_truncated { media.truncated() } else { media };
 
-        let target = bitperfect::resolve_endpoint(self.bp_device.as_deref());
-        let reuse = match (&self.bp, &target) {
-            (Some(s), Some(t)) =>
-                s.dop
+        let reuse = match &self.bp {
+            Some(s)
+                if s.dop
                     && !s.backend_dead()
                     && self.bp_state.backend_alive
-                    && s.requested_device == self.bp_device
-                    && s.can_carry(&s.key_for(t, &dop_carrier_format)),
+                    && s.requested_device == self.bp_device =>
+            {
+                bitperfect::resolve_endpoint(self.bp_device.as_deref())
+                    .is_some_and(|t| s.can_carry(&s.key_for(&t, &dop_carrier_format)))
+            }
             _ => false,
         };
         if !reuse {
@@ -3167,6 +4260,7 @@ fn open_pcm_route(
             let decode_eof = Arc::clone(&decode_eof);
             let stop = Arc::clone(&session_stop);
             let lsb = stream.lsb_first;
+            let (paused, pause_wake) = stream.pause_gate();
             let status = std::sync::Arc::clone(&self.feed_status);
             let generation = status.begin_generation();
             // The session is installed only once its feeder exists; a thread
@@ -3181,7 +4275,7 @@ fn open_pcm_route(
                     // reports a failure and the playlist does not advance
                     // into the same file again.
                     if let Err(e) = feed_loop(
-                        reader, lsb, prod, done, decode_eof, stop, status, generation,
+                        reader, lsb, prod, done, decode_eof, stop, status, generation, paused, pause_wake,
                     ) {
                         crate::mlog!("[native-dsd] feed ended early: {e:?}");
                     }
@@ -3357,6 +4451,7 @@ fn open_pcm_route(
             let decode_eof = Arc::clone(&decode_eof);
             let stop = Arc::clone(&session_stop);
             let lsb = stream.lsb_first;
+            let (paused, pause_wake) = stream.pause_gate();
             let status = std::sync::Arc::clone(&self.feed_status);
             let generation = status.begin_generation();
             // The session is installed only once its feeder exists; a thread
@@ -3371,7 +4466,7 @@ fn open_pcm_route(
                     // reports a failure and the playlist does not advance
                     // into the same file again.
                     if let Err(e) = feed_loop(
-                        reader, lsb, prod, done, decode_eof, stop, status, generation,
+                        reader, lsb, prod, done, decode_eof, stop, status, generation, paused, pause_wake,
                     ) {
                         crate::mlog!("[native-dsd] feed ended early: {e:?}");
                     }
@@ -3463,6 +4558,7 @@ fn open_pcm_route(
 
     /// A sink on the shared mixer (the test seam's idle sink under test).
     fn new_shared_sink(&mut self, from: Option<u32>) -> Result<Sink, String> {
+        self.dsd_tail = None;
         #[cfg(test)]
         if self.idle_output {
             return Ok(Sink::new_idle().0);
@@ -3536,21 +4632,23 @@ fn open_pcm_route(
         }
         self.dsd_label = dsd::parse_file(path).ok().map(|i| i.rate_label());
         self.last_sample_rate = src.out_rate();
+        let tail = src.continuity();
         let sink = self.new_shared_sink(Some(src.out_rate()))?;
+        self.dsd_tail = Some((path.to_path_buf(), tail, false));
         // Before the append, because that is when a `rodio` sink starts.
         if opening.paused {
             sink.pause();
         }
-        sink.set_volume(self.rodio_volume());
+        let gain = self.prepare_shared_gain(&sink);
         let tapped = SpectrumSource::new(
             DsdRodioSource(src), self.sample_buf.clone(), self.stereo_buf.clone());
         if let Some(ref eq) = self.eq {
-            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), false);
+            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq, path.as_ref()), false, &gain);
         } else if self.upsample.is_some() {
-            self.shared_append(&sink, tapped.convert_samples::<f32>(), false);
+            self.shared_append(&sink, tapped.convert_samples::<f32>(), false, &gain);
         } else {
             self.drop_up_link();
-            sink.append(tapped);
+            sink.append_with_replay_gain(tapped, gain.clone());
         }
         self.sink = Some(sink);
         Ok(())
@@ -3909,14 +5007,13 @@ fn bp_note_opened(&mut self, source: bitperfect::state::MediaSource) {
 /// it exactly where it is with an accurate reason.
 fn begin_q31_scan(&mut self, path: &Path) {
     use bitperfect::q31::Q31Key;
-    // Retire every earlier scan before starting this one. Cancelling the old
-    // worker *and* dropping its receiver, on every track transition, is what
-    // stops a result computed for a previous file arriving here at all.
-    self.retire_q31_scan();
 
     let generation = self.bp_state.generation;
     let audio_generation = self.bp_audio_gen;
     let Some(key) = Q31Key::of(path, 0) else {
+        // Retire any earlier scan before reporting that this file has no
+        // readable identity.
+        self.retire_q31_scan();
         // No identity, so no cache entry could ever be validated and no
         // verdict could ever be trusted. Say so rather than leaving the panel
         // waiting.
@@ -3925,10 +5022,31 @@ fn begin_q31_scan(&mut self, path: &Path) {
         return;
     };
 
+    // A seek within the same unchanged file does not change its whole-track
+    // value-exactness; keep the scan already in flight and rebind it to this
+    // session generation instead of cancelling and starting over.
+    if let Some(existing) = self.q31_rx.as_mut()
+        && existing.key == key
+    {
+        existing.generation = generation;
+        existing.audio_generation = audio_generation;
+        return;
+    }
+
+    // Retire every earlier scan before starting this one. Cancelling the old
+    // worker *and* dropping its receiver, on every track transition, is what
+    // stops a result computed for a previous file arriving here at all.
+    self.retire_q31_scan();
+
     if let Some(verdict) = self.q31_cache.get(&key) {
         // A cached verdict still does not put a sample on the wire: the
         // conversion re-checks every packet regardless.
         self.apply_q31_verdict(generation, audio_generation, verdict);
+        return;
+    }
+
+    if let Some(why) = self.q31_failed.get(&key).cloned() {
+        self.note_q31_unresolved(why);
         return;
     }
 
@@ -4027,7 +5145,9 @@ fn poll_q31_scan(&mut self, path: Option<&Path>) {
         // is coming, and the session must stop saying a check is under way.
         Err(TryRecvError::Disconnected) => {
             self.q31_rx = None;
-            self.note_q31_unresolved("the exactness scan ended without a result");
+            let why = "the exactness scan ended without a result".to_string();
+            self.q31_failed.insert(key, why.clone());
+            self.note_q31_unresolved(why);
             return;
         }
     };
@@ -4035,9 +5155,14 @@ fn poll_q31_scan(&mut self, path: Option<&Path>) {
 
     match outcome {
         Q31Outcome::Failed(why) => {
-            self.note_q31_unresolved(format!("the exactness scan could not finish: {why}"));
+            let msg = format!("the exactness scan could not finish: {why}");
+            if why != "scan cancelled" {
+                self.q31_failed.insert(key, msg.clone());
+            }
+            self.note_q31_unresolved(msg);
         }
         Q31Outcome::Verdict(verdict) => {
+            self.q31_failed.remove(&key);
             // Cached under the key the scan was *started* with. Rebuilding the
             // key from whatever is playing now is how one file's verdict got
             // filed under another file's identity.
@@ -4632,6 +5757,15 @@ fn completion(&self) -> bitperfect::Completion {
     let Some(sink) = self.sink.as_ref() else {
         return bitperfect::Completion::Running;
     };
+    // A dead output never drains the sink, so without this the track ran
+    // forever: the clock past the end, the playlist stuck, and every seek
+    // waiting on an audio thread that was gone.
+    if self.shared_output_dead() {
+        return bitperfect::Completion::Failed {
+            reason: bitperfect::fault::BACKEND_DEAD,
+            generation: self.bp_state.generation,
+        };
+    }
     shared_completion(
         sink.empty(),
         !(self.started_at.is_none() && self.paused_elapsed == Duration::ZERO),
@@ -4662,6 +5796,9 @@ fn completion(&self) -> bitperfect::Completion {
             // Sample-accurate: frames delivered to the device, less the frames
             // that belonged to earlier gapless tracks in this session.
             return self.bp_base + bp.played().saturating_sub(self.bp_played_at_track_start);
+        }
+        if let Some(clock) = &self.download_clock {
+            return clock.elapsed();
         }
         let running = self.started_at.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
         self.paused_elapsed + running.mul_f32(self.shared_tempo())
@@ -4800,11 +5937,15 @@ fn completion(&self) -> bitperfect::Completion {
         let want = self.rodio_volume();
         self.sink_volume_held = false;
         let Some(ref sink) = self.sink else { return };
-        if want > sink.volume() && !sink.empty() && !self.labs.comp_ready_for(20.0 * want.log10()) {
+        let prior = self.shared_gain.as_ref().map_or(1.0, |g| f32::from_bits(g.load(std::sync::atomic::Ordering::Relaxed)));
+        if want > sink.volume() * prior && !sink.empty() && !self.labs.comp_ready_for(20.0 * want.log10()) {
             self.sink_volume_held = true;
             return;
         }
-        sink.set_volume(want);
+        sink.set_volume(self.volume);
+        if let Some(gain) = &self.shared_gain {
+            gain.store(self.replay_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Whether the volume control has anything to act on right now.
@@ -4843,7 +5984,8 @@ fn completion(&self) -> bitperfect::Completion {
     /// decoder is opened here so the hand-off never underruns. A DSD `path`
     /// is appended as its decimated-PCM fallback source (used when the current
     /// session is already on the rodio path — e.g. DSD fallback → DSD).
-    fn append_next(&mut self, path: &Path) -> Result<(), String> {
+    fn append_next(&mut self, path: &Path, replay_gain: f32) -> Result<(), String> {
+        let gain = Arc::new(std::sync::atomic::AtomicU32::new(replay_gain.to_bits()));
         use bitperfect::state::TransformDescription;
         let source = self.queued_source_for(path);
         let sink = self.sink.as_ref().ok_or("no sink")?;
@@ -4853,20 +5995,28 @@ fn completion(&self) -> bitperfect::Completion {
                              ReplayGain are all in the path, and the samples are \
                              converted to float before the OS mixes them";
         if dsd::is_dsd_path(path) {
-            let src = self.open_fallback_pcm(path)?;
+            let mut src = self.open_fallback_pcm(path)?;
             // The rate the decimator actually produced, not the one that was
             // asked for.
             let pcm_rate = src.out_rate();
             self.same_output_rate(pcm_rate)?;
+            // Continue the previous DSD file's decimator, so the join is the
+            // PCM of the two files' DSD decoded as one stream. Anything that
+            // does not match (rate, channels, decimation, a seek, a file too
+            // short to replay) leaves `src` exactly as opened.
+            let carried = self.dsd_tail.as_ref().is_some_and(|(prev, cont, _)| {
+                dsd::open_reader(prev).is_ok_and(|r| src.continue_from(r, cont))
+            });
+            let tail = src.continuity();
             let tapped = SpectrumSource::new(
                 DsdRodioSource(src), self.sample_buf.clone(), self.stereo_buf.clone());
             if let Some(ref eq) = self.eq {
-                self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), true);
+                self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq, path.as_ref()), true, &gain);
             } else if self.upsample.is_some() {
-                self.shared_append(&sink, tapped.convert_samples::<f32>(), true);
+                self.shared_append(&sink, tapped.convert_samples::<f32>(), true, &gain);
             } else {
-                self.drop_up_link();
-            sink.append(tapped);
+                    self.drop_up_link();
+                sink.append_with_replay_gain(tapped, gain.clone());
             }
             self.queued_next = Some(QueuedShared {
                 path: path.to_path_buf(),
@@ -4874,20 +6024,22 @@ fn completion(&self) -> bitperfect::Completion {
                 transform: TransformDescription::DsdDecimated { pcm_rate },
                 reason: format!("decimated to {pcm_rate} Hz PCM, then {MIXER}"),
             });
+            self.next_download_clock = None;
+            self.shared_next_gain = Some(gain);
+            self.dsd_tail = Some((path.to_path_buf(), tail, carried));
             return Ok(());
         }
-        let file = crate::youtube::stream::open(path).map_err(|e| format!("Open failed: {e}"))?;
-        let decoder = Decoder::new(BufReader::new(file))
-            .map_err(|e| format!("Decode failed: {e}"))?;
+        let decoder = youtube::stream::Playback::open(path, Duration::ZERO)?;
+        let clock = DownloadClock::for_source(&decoder, Duration::ZERO);
         self.same_output_rate(decoder.sample_rate())?;
         let tapped = SpectrumSource::new(decoder, self.sample_buf.clone(), self.stereo_buf.clone());
         if let Some(ref eq) = self.eq {
-            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), true);
+            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq, path.as_ref()), true, &gain);
         } else if self.upsample.is_some() {
-            self.shared_append(&sink, tapped.convert_samples::<f32>(), true);
+            self.shared_append(&sink, tapped.convert_samples::<f32>(), true, &gain);
         } else {
             self.drop_up_link();
-            sink.append(tapped);
+            sink.append_with_replay_gain(tapped, gain.clone());
         }
         // Held until the device crosses into it. The shared route has no
         // frame-exact boundary to report, so the queue is where the
@@ -4901,12 +6053,16 @@ fn completion(&self) -> bitperfect::Completion {
             None => format!("{MIXER}; and this build cannot read the container, so what \
                              the file is could not be established"),
         };
+        // A PCM successor ends the DSD chain.
+        self.dsd_tail = None;
         self.queued_next = Some(QueuedShared {
             path: path.to_path_buf(),
             source,
             transform: TransformDescription::Identity,
             reason,
         });
+        self.next_download_clock = clock;
+        self.shared_next_gain = Some(gain);
         Ok(())
     }
 
@@ -4975,6 +6131,15 @@ fn completion(&self) -> bitperfect::Completion {
         else {
             return;
         };
+        if let Some(gain) = self.shared_next_gain.take() {
+            self.replay_gain = f32::from_bits(gain.load(std::sync::atomic::Ordering::Relaxed));
+            self.shared_gain = Some(gain);
+            self.feed_labs_volume();
+        }
+        if let Some(clock) = self.download_clock.take() {
+            clock.log_underruns();
+        }
+        self.download_clock = self.next_download_clock.take();
         // The track has changed whether or not its identity is known.
         self.note_current(&path, source.clone(), Duration::ZERO);
 
@@ -5122,12 +6287,25 @@ fn completion(&self) -> bitperfect::Completion {
             return Ok(landed);
         }
 
-        let was_paused = self.sink.as_ref().map(|s| s.is_paused()).unwrap_or(false);
+        // While a slow seek (or an async restart) is in flight there is no
+        // sink, and the pause intent lives only in `pending_seek` — `pause()`
+        // and `resume()` write it there. Reading only the sink lost it: a
+        // second seek before the first landed started the music under a
+        // Paused transport. With neither, nothing is playing (a released
+        // sink after a failed seek), and a seek does not start playback.
+        let was_paused = match (&self.pending_seek, &self.sink) {
+            (Some(ps), _) => ps.was_paused,
+            (None, Some(s)) => s.is_paused(),
+            (None, None) => true,
+        };
 
         // --- Fast path: in-place seek via Sink::try_seek ---
-        let fast_ok = self.sink.as_ref().is_some_and(|sink| {
-            sink.try_seek(target).is_ok()
-        });
+        // Not on a stream still downloading: the container seek runs on the
+        // audio thread and its read waits there for the bytes to arrive —
+        // seconds on a slow connection, with the UI waiting on it too. The
+        // worker below waits instead, and gives up when superseded.
+        let fast_ok = self.download_clock.is_none() && !crate::youtube::stream::downloading(path)
+            && self.sink.as_ref().is_some_and(|sink| sink.try_seek(target).is_ok());
 
         if fast_ok {
             if let Some(ref _sink) = self.sink {
@@ -5296,8 +6474,15 @@ fn completion(&self) -> bitperfect::Completion {
             .name("rodio-seek".into())
             .spawn(move || {
                 let seeked = (|| -> Result<SeekLanding, SeekError> {
-                    let file = crate::youtube::stream::open(&path_c)
+                    // A download still arriving is waited for here, off every
+                    // thread that matters, and the wait ends when this seek is
+                    // superseded. A local file reads exactly as `open` does.
+                    let stop = std::sync::Arc::clone(&cancel);
+                    let file = crate::youtube::stream::open_until(&path_c, move || {
+                        stop.load(std::sync::atomic::Ordering::Relaxed)
+                    })
                         .map_err(|e| SeekError::Open(e.to_string()))?;
+                    let growing = file.is_growing();
                     let mut decoder = Decoder::new(BufReader::new(file))
                         .map_err(|e| SeekError::Decode(e.to_string()))?;
                     let rate = decoder.sample_rate();
@@ -5341,6 +6526,8 @@ fn completion(&self) -> bitperfect::Completion {
                         }
                         n += 1;
                     }
+                    let decoder = youtube::stream::Playback::new(decoder, growing.then(|| cancel.clone()))
+                        .map_err(|e| SeekError::Spawn(e.to_string()))?;
                     Ok(SeekLanding {
                         // Every sample the worker discarded is a sample the
                         // decoder is now past, so this is where it is — not
@@ -5563,6 +6750,7 @@ fn completion(&self) -> bitperfect::Completion {
             }
         };
         let SeekLanding { decoder, landed, source } = landing;
+        self.download_clock = DownloadClock::for_source(&decoder, landed);
         // What the *file* is, not what `rodio` hands back.
         //
         // The worker reports `Float32` because that is what its decoder
@@ -5594,19 +6782,19 @@ fn completion(&self) -> bitperfect::Completion {
         if was_paused {
             sink.pause();
         }
-        sink.set_volume(self.rodio_volume());
+        let gain = self.prepare_shared_gain(&sink);
         let tapped = SpectrumSource::new(
             decoder,
             self.sample_buf.clone(),
             self.stereo_buf.clone(),
         );
         if let Some(ref eq) = self.eq {
-            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq), false);
+            self.shared_append(&sink, self.processed(tapped.convert_samples::<f32>(), eq, path.as_ref()), false, &gain);
         } else if self.upsample.is_some() {
-            self.shared_append(&sink, tapped.convert_samples::<f32>(), false);
+            self.shared_append(&sink, tapped.convert_samples::<f32>(), false, &gain);
         } else {
             self.drop_up_link();
-            sink.append(tapped);
+            sink.append_with_replay_gain(tapped, gain.clone());
         }
         if was_paused {
             self.started_at = None;
@@ -6692,17 +7880,15 @@ impl Default for PlayerPrefs {
 }
 
 fn load_player_prefs(dir: &Path) -> PlayerPrefs {
-    std::fs::read_to_string(dir.join("player.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<PlayerPrefs>(&s).ok())
-        .map(|mut p| { p.volume = p.volume.clamp(0.0, 1.0); p })
+    load_settings::<PlayerPrefs>(&dir.join("player.json"))
+        .map(|mut p| { p.volume = if p.volume.is_finite() { p.volume.clamp(0.0, 1.0) } else { default_volume() }; p })
         .unwrap_or_default()
 }
 
 fn save_player_prefs(dir: &Path, p: &PlayerPrefs) {
     let _ = std::fs::create_dir_all(dir);
     if let Ok(json) = serde_json::to_string_pretty(p) {
-        let _ = std::fs::write(dir.join("player.json"), json);
+        let _ = write_atomic(&dir.join("player.json"), json);
     }
 }
 
@@ -6746,13 +7932,12 @@ struct PlayStats {
 
 impl PlayStats {
     fn load(dir: &Path) -> Self {
-        std::fs::read_to_string(dir.join("stats.json"))
-            .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        load_json(&dir.join("stats.json"))
     }
     fn save(&self, dir: &Path) {
         let _ = std::fs::create_dir_all(dir);
         if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(dir.join("stats.json"), json);
+            let _ = write_atomic(&dir.join("stats.json"), json);
         }
     }
     fn record(&mut self, path: &Path) {
@@ -6775,13 +7960,12 @@ struct Bookmarks {
 
 impl Bookmarks {
     fn load(dir: &Path) -> Self {
-        std::fs::read_to_string(dir.join("bookmarks.json"))
-            .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        load_json(&dir.join("bookmarks.json"))
     }
     fn save(&self, dir: &Path) {
         let _ = std::fs::create_dir_all(dir);
         if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(dir.join("bookmarks.json"), json);
+            let _ = write_atomic(&dir.join("bookmarks.json"), json);
         }
     }
     fn for_track(&self, path: &Path) -> Option<&Vec<f32>> {
@@ -6836,17 +8020,42 @@ impl Default for RgSettings {
     fn default() -> Self { Self { mode: RgMode::Off, prevent_clip: true } }
 }
 
+impl RgSettings {
+    fn gain_for(&self, t: &Track, analysis: Option<&spectrum::TrackAnalysis>) -> f32 {
+        if self.mode == RgMode::Off {
+            return 1.0;
+        }
+        // Prefer the requested tag (other as fallback); else Moosik's measured LUFS.
+        let (tag_gain, tag_peak) = match self.mode {
+            RgMode::Album => (t.rg_album_gain.or(t.rg_track_gain), t.rg_album_peak.or(t.rg_track_peak)),
+            _ => (t.rg_track_gain.or(t.rg_album_gain), t.rg_track_peak.or(t.rg_album_peak)),
+        };
+
+        let (mut gain_db, peak_db) = if let Some(g) = tag_gain {
+            (g, tag_peak.map(|p| 20.0 * p.log10()))
+        } else if let Some(a) = analysis.filter(|a| a.integrated_lufs.is_finite()) {
+            (RG_TARGET_LUFS - a.integrated_lufs, Some(a.peak_dbfs))
+        } else {
+            return 1.0; // measurement not ready yet — unity until it lands
+        };
+
+        if self.prevent_clip
+            && let Some(pk) = peak_db {
+            gain_db = gain_db.min(-pk); // keep peak ≤ 0 dBFS
+        }
+        gain_db = gain_db.clamp(-24.0, 12.0);
+        10f32.powf(gain_db / 20.0)
+    }
+}
+
 fn load_rg_settings(dir: &Path) -> RgSettings {
-    std::fs::read_to_string(dir.join("replaygain.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_settings(&dir.join("replaygain.json")).unwrap_or_default()
 }
 
 fn save_rg_settings(dir: &Path, s: &RgSettings) {
     let _ = std::fs::create_dir_all(dir);
     if let Ok(json) = serde_json::to_string(s) {
-        let _ = std::fs::write(dir.join("replaygain.json"), json);
+        let _ = write_atomic(&dir.join("replaygain.json"), json);
     }
 }
 
@@ -6913,6 +8122,7 @@ struct Appearance {
     #[serde(default)] crossfeed: Option<usize>,
     /// Room correction: the impulse response file, or none.
     #[serde(default)] room_fir: Option<PathBuf>,
+    #[serde(default)] eq_auto_preamp: bool,
     /// Upsampling on the shared route (1.6.3): off, or 1 stopband,
     /// 2 keep the originals, 3 apodizing; and minimum phase.
     #[serde(default)] upsample_mode: u8,
@@ -6924,6 +8134,8 @@ struct Appearance {
     /// Music videos: the tallest picture fetched, how bright they show
     /// behind Listen and the spectrum (0–1), and where.
     #[serde(default = "default_video_height")] video_height: u32,
+    /// Music videos kept in the YouTube cache, the latest first (1.6.4).
+    #[serde(default = "default_videos_kept")] youtube_videos_kept: u32,
     #[serde(default = "default_video_brightness")] video_brightness: f32,
     #[serde(default = "default_true")] video_listen: bool,
     #[serde(default = "default_true")] video_spectrum: bool,
@@ -6937,11 +8149,14 @@ struct Appearance {
     #[serde(default = "default_true")] lyrics_auto: bool,
     /// AutoEq's headphone list is checked for changes when Moosik starts.
     #[serde(default = "default_true")] autoeq_check: bool,
+    /// The "EQ is bypassed by bit-perfect output" note was folded away.
+    #[serde(default)] eq_bypass_note_hidden: bool,
     /// Labs prototypes on the shared route (all off by default).
     #[serde(default)] labs: labs::LabsSettings,
 }
 
 fn default_video_height() -> u32 { 720 }
+fn default_videos_kept() -> u32 { 10 }
 fn default_video_brightness() -> f32 { 0.6 }
 
 impl Default for Appearance {
@@ -6960,11 +8175,13 @@ impl Default for Appearance {
             youtube_dir: None,
             crossfeed: None,
             room_fir: None,
+            eq_auto_preamp: false,
             upsample_mode: 0,
             upsample_min_phase: false,
             upsample_out: 0,
             youtube_video: false,
             video_height: default_video_height(),
+            youtube_videos_kept: default_videos_kept(),
             video_brightness: default_video_brightness(),
             video_listen: true,
             video_spectrum: true,
@@ -6973,6 +8190,7 @@ impl Default for Appearance {
             youtube_sign_in: None,
             lyrics_auto: true,
             autoeq_check: true,
+            eq_bypass_note_hidden: false,
             labs: labs::LabsSettings::default(),
         }
     }
@@ -7031,17 +8249,15 @@ const UI_SCALE_MIN: f32 = 0.7;
 const UI_SCALE_MAX: f32 = 1.6;
 
 fn load_appearance(dir: &Path) -> Appearance {
-    std::fs::read_to_string(dir.join("appearance.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Appearance>(&s).ok())
-        .map(|mut a| { a.ui_scale = a.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX); a })
+    load_settings::<Appearance>(&dir.join("appearance.json"))
+        .map(|mut a| { a.ui_scale = if a.ui_scale.is_finite() { a.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX) } else { 1.0 }; a })
         .unwrap_or_default()
 }
 
 fn save_appearance(dir: &Path, a: &Appearance) {
     let _ = std::fs::create_dir_all(dir);
     if let Ok(json) = serde_json::to_string_pretty(a) {
-        let _ = std::fs::write(dir.join("appearance.json"), json);
+        let _ = write_atomic(&dir.join("appearance.json"), json);
     }
 }
 
@@ -7143,6 +8359,18 @@ struct ArtCache {
     used: HashMap<PathBuf, Instant>,
     /// Covers uploaded in this pass (`cumulative_pass_nr`, count).
     uploads: (u64, usize),
+    /// 1-entry fast path for the active track (queried 3-4x/frame across
+    /// `get_or_load`, `accent`, and `ambient`), avoiding repeated `PathBuf`
+    /// hashing and `HashMap` lookups.
+    last_hit: Option<ArtLastHit>,
+}
+
+struct ArtLastHit {
+    path: PathBuf,
+    art: Option<(egui::TextureId, u32, u32)>,
+    accent: Option<Color32>,
+    ambient: Option<egui::TextureId>,
+    used_stamped: Instant,
 }
 
 /// ponytail: covers uploaded per frame; each is two textures of up to
@@ -7194,7 +8422,24 @@ pub(crate) fn mix_rebuild_due(built: Option<(usize, Instant)>, done: usize, read
 const ART_CAP: usize = 256;
 
 impl ArtCache {
-    fn new() -> Self { Self { entries: HashMap::new(), worker: None, used: HashMap::new(), uploads: (0, 0) } }
+    fn new() -> Self {
+        Self { entries: HashMap::new(), worker: None, used: HashMap::new(), uploads: (0, 0), last_hit: None }
+    }
+
+    #[cfg(test)]
+    fn memory_breakdown_for_test(&self) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut tex_bytes = 0usize;
+        for e in self.entries.values() {
+            if let ArtEntry::Loaded { texture, ambient, .. } = e {
+                count += 1;
+                let [w1, h1] = texture.size();
+                let [w2, h2] = ambient.size();
+                tex_bytes += (w1 * h1 + w2 * h2) * 4;
+            }
+        }
+        (count, tex_bytes)
+    }
 
     /// Over `ART_CAP`, forget covers not asked for in the last 5 s; a cover
     /// still on screen is asked for every frame and stays. Pending decodes
@@ -7208,6 +8453,12 @@ impl ArtCache {
             || used.get(p).is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(5)));
         let entries = &self.entries;
         self.used.retain(|p, _| entries.contains_key(p));
+        self.last_hit = None;
+    }
+
+    /// Asked for and still being decoded: what a loading placeholder stands for.
+    fn is_pending(&self, path: &Path) -> bool {
+        matches!(self.entries.get(path), Some(ArtEntry::Pending))
     }
 
     /// Returns `(TextureId, width, height)` if art is available. The first
@@ -7220,6 +8471,15 @@ impl ArtCache {
     ) -> Option<(egui::TextureId, u32, u32)> {
         self.poll(ctx);
         let now = Instant::now();
+        if let Some(hit) = &mut self.last_hit && hit.path == path {
+            if now.saturating_duration_since(hit.used_stamped) >= Duration::from_secs(1) {
+                hit.used_stamped = now;
+                if let Some(t) = self.used.get_mut(path) {
+                    *t = now;
+                }
+            }
+            return hit.art;
+        }
         match self.used.get_mut(path) {
             Some(t) => *t = now,
             None => { self.used.insert(path.to_path_buf(), now); }
@@ -7231,10 +8491,27 @@ impl ArtCache {
         let legacy = false;
 
         match self.entries.get(path) {
-            Some(ArtEntry::Loaded { texture, width, height, .. }) => {
-                return Some((texture.id(), *width, *height));
+            Some(ArtEntry::Loaded { texture, width, height, accent, ambient }) => {
+                let res = Some((texture.id(), *width, *height));
+                self.last_hit = Some(ArtLastHit {
+                    path: path.to_path_buf(),
+                    art: res,
+                    accent: Some(*accent),
+                    ambient: Some(ambient.id()),
+                    used_stamped: now,
+                });
+                return res;
             }
-            Some(ArtEntry::NoArt) => return None,
+            Some(ArtEntry::NoArt) => {
+                self.last_hit = Some(ArtLastHit {
+                    path: path.to_path_buf(),
+                    art: None,
+                    accent: None,
+                    ambient: None,
+                    used_stamped: now,
+                });
+                return None;
+            }
             Some(ArtEntry::Pending) => {
                 if !legacy && let Some(pool) = &self.worker {
                     let (lock, _) = &*pool.state;
@@ -7425,10 +8702,12 @@ impl ArtCache {
                         None => ArtEntry::NoArt,
                     };
                     self.entries.insert(path, entry);
+                    self.last_hit = None;
                 }
                 ArtDone::Skipped(path) => {
                     if matches!(self.entries.get(&path), Some(ArtEntry::Pending)) {
                         self.entries.remove(&path);
+                        self.last_hit = None;
                         if self.used.get(&path).is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
                             ctx.request_repaint();
                         }
@@ -7442,6 +8721,9 @@ impl ArtCache {
     /// The per-track UI accent derived from the cover art (a tint of the brand
     /// accent), or `None` if the track has no art or isn't loaded yet.
     fn accent(&self, path: &Path) -> Option<Color32> {
+        if let Some(hit) = &self.last_hit && hit.path == path {
+            return hit.accent;
+        }
         match self.entries.get(path)? {
             ArtEntry::Loaded { accent, .. } => Some(*accent),
             ArtEntry::NoArt | ArtEntry::Pending => None,
@@ -7450,6 +8732,9 @@ impl ArtCache {
 
     /// The blurred backdrop for a loaded cover.
     fn ambient(&self, path: &Path) -> Option<egui::TextureId> {
+        if let Some(hit) = &self.last_hit && hit.path == path {
+            return hit.ambient;
+        }
         match self.entries.get(path)? {
             ArtEntry::Loaded { ambient, .. } => Some(ambient.id()),
             ArtEntry::NoArt | ArtEntry::Pending => None,
@@ -7918,6 +9203,39 @@ fn toast_for(msg: &str) -> toast::Toast {
     }
 }
 
+/// Everything besides the waveform's values that shapes the seek bar's bars.
+#[derive(Clone, Copy, PartialEq)]
+struct WaveMeshKey {
+    row_rect: egui::Rect,
+    clip_rect: egui::Rect,
+    ppp: f32,
+    options: egui::epaint::TessellationOptions,
+    /// Bars drawn in the played colour.
+    played: usize,
+    played_col: Color32,
+    unplayed_col: Color32,
+}
+
+impl WaveMeshKey {
+    fn same_geometry_and_colors(&self, other: &Self) -> bool {
+        self.row_rect == other.row_rect
+            && self.clip_rect == other.clip_rect
+            && self.ppp == other.ppp
+            && self.options == other.options
+            && self.played_col == other.played_col
+            && self.unplayed_col == other.unplayed_col
+    }
+}
+
+struct WaveMeshCache {
+    key: WaveMeshKey,
+    wf: Vec<f32>,
+    bar_vtx_ranges: Vec<(usize, usize)>,
+    tess: egui::epaint::Tessellator,
+    scratch: egui::Mesh,
+    mesh: std::sync::Arc<egui::Mesh>,
+}
+
 struct MoosikApp {
     playlist: Vec<Track>,
     current_index: Option<usize>,
@@ -7934,6 +9252,7 @@ struct MoosikApp {
     /// Reserved: the seek notice below is the only remaining flag.
     /// rendered from.
     spectrum_window: SpectrumWindow,
+    preamp_analysis: spectrum::eq_preamp::Controller,
     lyrics_window: lyrics::ui::LyricsWindow,
     tag_window: tags::ui::TagWindow,
     info_open: bool,
@@ -7943,6 +9262,11 @@ struct MoosikApp {
     /// Last (volume, loop_mode) written to player.json, for change detection.
     saved_player: PlayerPrefs,
     player_save_at: Option<Instant>,
+    /// The queue and resume point are also saved every 30 s when they changed,
+    /// so a crash, a kill or a power cut does not lose the session's queue:
+    /// when last checked, and (queue hash, pickup) as last written.
+    session_save_at: Option<Instant>,
+    saved_session: Option<(u64, Option<(usize, PathBuf, f32)>)>,
     /// Sleep timer: stop playback at this instant, or at the end of the current
     /// track (when `sleep_end_of_track`).
     sleep_deadline: Option<Instant>,
@@ -7958,9 +9282,9 @@ struct MoosikApp {
     /// The song the last session stopped in and where: the first Play of it
     /// goes on from there.
     pickup: Option<(usize, Duration)>,
-    /// The queue before the last Clear All or removal, what that was, and
-    /// the playing row then (a file queued twice comes back to its own row).
-    undo: Option<(Vec<Track>, String, Option<usize>)>,
+    /// What the last Clear All, removal, move or delete took away, for
+    /// Undo (one step only).
+    undo: Option<Undo>,
     last_clicked: Option<usize>,
     /// Playlist filter query (title / artist / album substring). Empty = no filter.
     filter_query: String,
@@ -8005,12 +9329,32 @@ struct MoosikApp {
     /// The seek bar's track as last drawn, in physical pixels: how far the
     /// fill must move before a frame shows it moving.
     seek_px: f32,
+    /// The waveform seek bar's ~1000 bars, tessellated once and reused while
+    /// nothing that shapes them changes (see `WaveMeshKey`).
+    wave_mesh: Option<WaveMeshCache>,
     // OS media controls (media keys + now-playing) and change-tracking so we
     // only push updates to the OS when something actually changes.
     media: media_controls::MediaOs,
     media_last_index: Option<usize>,
     media_last_state: Option<media_controls::PlaybackState>,
     media_last_push: Option<Instant>,
+    media_last_progress_sec: Option<u64>,
+    /// Native root window handle (`HWND` on Windows) for z-order occlusion checks.
+    root_hwnd: isize,
+    root_occluded: bool,
+    root_ever_visible: bool,
+    was_hidden_or_min: bool,
+    occluded_checked: Option<Instant>,
+    occluded_last_track: Option<usize>,
+    occluded_dirty: bool,
+    #[cfg(test)]
+    occluded_override: Option<bool>,
+    /// Test-only stand-in for the Win32 `(IsWindowVisible, IsIconic)` pair, so a
+    /// headless harness can drive the hide-to-tray path without an HWND.
+    #[cfg(test)]
+    win32_flags_override: Option<(bool, bool)>,
+    /// Dynamic 1 ms timer-resolution guard (`timeBeginPeriod(1)` / `timeEndPeriod(1)`).
+    timer_res: TimerResGuard,
     // Appearance (palette, UI scale, accent source) — optional/persisted.
     appearance: Appearance,
     /// Labs prototypes, shared with the engine's shared-route sources.
@@ -8048,6 +9392,63 @@ struct MoosikApp {
     shell: shell::ShellState,
     /// A box of the whole-track view being heard (1.6.3).
     audition: Option<audition::Player>,
+    /// Background hydration stream for startup `last_playlist` tracks whose
+    /// tags came from `library.json` before Frame 1.
+    playlist_hydrate_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Track)>>,
+    /// Deferred AutoEq background check fired after Frame 1 so stale network
+    /// setup never races the initial frame.
+    autoeq_deferred: bool,
+    startup_frames: u32,
+}
+
+/// Hydrate `saved_paths` rapidly for cold start: synchronously `Track::load`
+/// the active/pickup track (or all tracks when fewer than 4), populate the rest
+/// from `init_lib` (zero audio-file disk opens), and return any paths needing
+/// background full metadata hydration.
+fn hydrate_startup_playlist(
+    saved_paths: Vec<PathBuf>,
+    init_lib: &library::Library,
+    active_idx: Option<usize>,
+) -> (Vec<Track>, Vec<PathBuf>) {
+    if saved_paths.len() < 4 {
+        let playlist = saved_paths.into_iter().map(Track::load).collect();
+        return (playlist, Vec::new());
+    }
+    let by_path: HashMap<&Path, &library::Song> =
+        init_lib.songs.iter().map(|s| (s.path.as_path(), s)).collect();
+    let sync_idx = active_idx.filter(|&i| i < saved_paths.len()).unwrap_or(0);
+    let mut playlist = Vec::with_capacity(saved_paths.len());
+    let mut to_hydrate = Vec::with_capacity(saved_paths.len().saturating_sub(1));
+    for (i, p) in saved_paths.into_iter().enumerate() {
+        if i == sync_idx {
+            playlist.push(Track::load(p));
+        } else {
+            to_hydrate.push(p.clone());
+            match by_path.get(p.as_path()) {
+                Some(song) => playlist.push(Track::from_library_song(p, song)),
+                None => playlist.push(Track::stub(p)),
+            }
+        }
+    }
+    (playlist, to_hydrate)
+}
+
+fn spawn_playlist_hydrator(paths: Vec<PathBuf>) -> Option<std::sync::mpsc::Receiver<(PathBuf, Track)>> {
+    if paths.is_empty() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("moosik-playlist-hydrate".into())
+        .spawn(move || {
+            for p in paths {
+                let t = Track::load(p.clone());
+                if tx.send((p, t)).is_err() {
+                    break;
+                }
+            }
+        });
+    Some(rx)
 }
 
 impl MoosikApp {
@@ -8057,32 +9458,40 @@ impl MoosikApp {
         // Install the chosen UI font before anything draws, so the window never
         // flashes the default face on the way to the chosen one.
         setup_fonts(&cc.egui_ctx, appearance.ui_font.as_deref());
-        // Give the ASIO host the real main-window handle for driver init —
-        // drivers parent hidden notification windows to it.
-        #[cfg(all(windows, feature = "asio-dsd"))]
-        {
+        // Capture the root native window handle (used for ASIO init and occlusion checks).
+        #[cfg(windows)]
+        let root_hwnd = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let mut raw = 0isize;
             if let Ok(h) = cc.window_handle()
-                && let RawWindowHandle::Win32(w) = h.as_raw() {
-                bitperfect::asio_dsd::set_app_hwnd(w.hwnd.get() as *mut std::ffi::c_void);
+                && let RawWindowHandle::Win32(w) = h.as_raw()
+            {
+                raw = w.hwnd.get();
+                #[cfg(feature = "asio-dsd")]
+                bitperfect::asio_dsd::set_app_hwnd(raw as *mut std::ffi::c_void);
             }
-        }
-        // AutoEq's headphone list, in the background (Settings can turn it off).
-        if appearance.autoeq_check && !cfg!(test) {
-            autoeq::refresh_in_background();
-        }
+            raw
+        };
+        #[cfg(not(windows))]
+        let root_hwnd = 0isize;
+        // Defer AutoEq's background check until after Frame 1 so stale network
+        // setup never competes with initial launch rendering.
+        let autoeq_deferred = appearance.autoeq_check && !cfg!(test);
         youtube::set_sign_in(appearance.youtube_sign_in.clone());
         if appearance.console {
             set_console(true);
         }
         apply_theme(&cc.egui_ctx, appearance.theme.is_dark());
         let mut spectrum_window = SpectrumWindow::new();
+        spectrum_window.analyzer.async_cache_load = true;
+        spectrum_window.analyzer.warm_store_in_background();
         if let Some(gl) = &cc.gl {
             spectrum_window.paint_eq_curves_with_gl(gl);
         }
         {
             let mut eq = spectrum_window.eq_state.lock().unwrap();
             eq.crossfeed = crossfeed_of(appearance.crossfeed);
+            eq.auto_preamp = appearance.eq_auto_preamp;
             // A room correction that no longer loads is left off, not an error at start.
             eq.fir = appearance.room_fir.as_deref().and_then(|p| spectrum::fir::load(p).ok()).map(std::sync::Arc::new);
         }
@@ -8095,15 +9504,21 @@ impl MoosikApp {
             e.up_out = upsample::play::OutRate::from_setting(appearance.upsample_out);
         }
         let saved_paths = load_last_playlist();
-        let playlist: Vec<Track> = if saved_paths.len() >= 8 {
-            use rayon::prelude::*;
-            saved_paths.into_par_iter().map(Track::load).collect()
-        } else {
-            saved_paths.into_iter().map(Track::load).collect()
-        };
-        // Where the last session stopped, if that song is still in its place.
-        let pickup = load_pickup().filter(|(i, p, _)| playlist.get(*i).is_some_and(|t| &t.path == p))
-            .map(|(i, _, s)| (i, Duration::from_secs_f32(s)));
+        let raw_pickup = load_pickup();
+        let pickup = raw_pickup
+            .as_ref()
+            .filter(|(i, p, _)| saved_paths.get(*i).is_some_and(|sp| sp == p))
+            .map(|(i, _, s)| (*i, Duration::from_secs_f32(*s)));
+        // Load library.json once and reuse it both to hydrate `last_playlist`
+        // without opening 100+ audio files before Frame 1 and to make the
+        // Library view usable immediately.
+        let init_lib = library::load(&dir);
+        let (playlist, hydrate_paths) =
+            hydrate_startup_playlist(saved_paths, &init_lib, pickup.map(|p| p.0));
+        let playlist_hydrate_rx = spawn_playlist_hydrator(hydrate_paths);
+        let mut shell = shell::ShellState::default();
+        shell.install_preloaded_library(init_lib);
+        shell.shader_bg = cc.gl.as_deref().and_then(shader_bg::ShaderBg::new);
         let playlist_store = load_playlist_store();
         let bp_settings = bitperfect::load_settings(&dir);
         if let Some(ref mut e) = engine {
@@ -8141,6 +9556,7 @@ impl MoosikApp {
             status: StatusLine::default(),
             seek_notice: false,
             spectrum_window,
+            preamp_analysis: spectrum::eq_preamp::Controller::default(),
             lyrics_window: {
                 let mut w = lyrics::ui::LyricsWindow::default();
                 w.translation_display = appearance.lyrics_translation;
@@ -8153,6 +9569,8 @@ impl MoosikApp {
             loop_mode: player_prefs.loop_mode,
             saved_player: player_prefs,
             player_save_at: None,
+            session_save_at: None,
+            saved_session: None,
             sleep_deadline: None,
             sleep_end_of_track: false,
             ab_a: None,
@@ -8191,10 +9609,24 @@ impl MoosikApp {
             appearance_dirty: false,
             appearance_saved_at: None,
             seek_px: 0.0,
+            wave_mesh: None,
             media: media_controls::MediaOs::new(cc),
             media_last_index: None,
             media_last_state: None,
             media_last_push: None,
+            media_last_progress_sec: None,
+            root_hwnd,
+            root_occluded: false,
+            root_ever_visible: false,
+            was_hidden_or_min: false,
+            occluded_checked: None,
+            occluded_last_track: None,
+            occluded_dirty: false,
+            #[cfg(test)]
+            occluded_override: None,
+            #[cfg(test)]
+            win32_flags_override: None,
+            timer_res: TimerResGuard::default(),
             appearance,
             labs,
             toasts: toast::Toasts::new(),
@@ -8207,8 +9639,11 @@ impl MoosikApp {
             gapless_tried: None,
             font_list: Vec::new(),
             font_filter: String::new(),
-            shell: shell::ShellState::default(),
+            shell,
             audition: None,
+            playlist_hydrate_rx,
+            autoeq_deferred,
+            startup_frames: 0,
         }
     }
 
@@ -8231,27 +9666,31 @@ impl MoosikApp {
     /// direction. The currently-playing track is followed to its new position;
     /// selection and any queued gapless track are cleared since indices change.
     fn sort_playlist(&mut self, key: SortKey) {
+        self.forget_queue_undo();
         let asc = if self.sort_key == Some(key) { !self.sort_asc } else { !key.default_desc() };
-        let cur_path = self.current_index
-            .and_then(|i| self.playlist.get(i))
-            .map(|t| t.path.clone());
-        // Snapshot the stats so the comparator doesn't borrow self while the
-        // playlist is being sorted in place.
-        let stats = self.stats.clone();
+        // Keys computed once per track (stable sort, so ties keep their
+        // order exactly as the old comparator's `o.reverse()` did). Rows are
+        // sorted, not tracks, so the playing row is followed exactly (a file
+        // queued twice keeps its own copy).
+        fn by<K: Ord>(list: &[Track], asc: bool, key: impl Fn(&Track) -> K) -> Vec<usize> {
+            let mut rows: Vec<usize> = (0..list.len()).collect();
+            if asc { rows.sort_by_cached_key(|&i| key(&list[i])) } else { rows.sort_by_cached_key(|&i| std::cmp::Reverse(key(&list[i]))) }
+            rows
+        }
+        let stats = &self.stats;
         let stat = |p: &Path| stats.get(p).cloned().unwrap_or_default();
-        self.playlist.sort_by(|a, b| {
-            let o = match key {
-                SortKey::Title    => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-                SortKey::Artist   => a.artist.to_lowercase().cmp(&b.artist.to_lowercase()),
-                SortKey::Album    => a.album.to_lowercase().cmp(&b.album.to_lowercase()),
-                SortKey::Duration => a.duration.cmp(&b.duration),
-                SortKey::Plays    => stat(&a.path).count.cmp(&stat(&b.path).count),
-                SortKey::Recent   => stat(&a.path).last.cmp(&stat(&b.path).last),
-            };
-            if asc { o } else { o.reverse() }
-        });
-        self.current_index = cur_path
-            .and_then(|p| self.playlist.iter().position(|t| t.path == p));
+        let list = &self.playlist;
+        let rows = match key {
+            SortKey::Title    => by(list, asc, |t| t.title.to_lowercase()),
+            SortKey::Artist   => by(list, asc, |t| t.artist.to_lowercase()),
+            SortKey::Album    => by(list, asc, |t| t.album.to_lowercase()),
+            SortKey::Duration => by(list, asc, |t| t.duration),
+            SortKey::Plays    => by(list, asc, |t| stat(&t.path).count),
+            SortKey::Recent   => by(list, asc, |t| stat(&t.path).last),
+        };
+        let mut old: Vec<Option<Track>> = std::mem::take(&mut self.playlist).into_iter().map(Some).collect();
+        self.playlist = rows.iter().filter_map(|&i| old[i].take()).collect();
+        self.current_index = self.current_index.and_then(|c| rows.iter().position(|&i| i == c));
         self.selected.clear();
         self.last_clicked = None;
         self.flush_gapless();
@@ -8262,13 +9701,14 @@ impl MoosikApp {
     /// Shuffle the queue: the playing song first, the rest at random, with
     /// one artist's songs kept apart where the queue allows.
     fn shuffle_playlist(&mut self) {
-        let cur_path = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
+        self.forget_queue_undo();
         let artists: Vec<String> = self.playlist.iter().map(|t| t.artist.to_lowercase()).collect();
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
         let order = spread_shuffle(&artists, self.current_index, seed);
         let mut old: Vec<Option<Track>> = std::mem::take(&mut self.playlist).into_iter().map(Some).collect();
-        self.playlist = order.into_iter().filter_map(|i| old[i].take()).collect();
-        self.current_index = cur_path.and_then(|p| self.playlist.iter().position(|t| t.path == p));
+        self.playlist = order.iter().filter_map(|&i| old[i].take()).collect();
+        // The playing row itself, not the first copy of its file.
+        self.current_index = self.current_index.and_then(|c| order.iter().position(|&i| i == c));
         self.selected.clear();
         self.last_clicked = None;
         self.flush_gapless();
@@ -8288,6 +9728,50 @@ impl MoosikApp {
             self.saved_player = cur;
             self.player_save_at = Some(Instant::now());
         }
+    }
+
+    /// Mid-song, past the first seconds and short of the last: picked up next time.
+    /// A pick-up from last time not played yet is kept as it is.
+    fn pickup_now(&self) -> Option<(usize, PathBuf, f32)> {
+        if let Some((i, at)) = self.pickup.filter(|p| self.current_index == Some(p.0)) {
+            return self.playlist.get(i).map(|t| (i, t.path.clone(), at.as_secs_f32()));
+        }
+        self.current_index.filter(|_| self.play_state != PlayState::Stopped).and_then(|i| {
+            let at = self.elapsed().as_secs_f32();
+            let t = self.playlist.get(i)?;
+            (at >= 5.0 && t.duration.is_none_or(|d| at < d.as_secs_f32() - 10.0)).then(|| (i, t.path.clone(), at))
+        })
+    }
+
+    /// Every 30 s: write the queue and the resume point if they changed
+    /// (`on_exit` alone misses a crash or a kill). One `Instant` compare per
+    /// frame otherwise; the first check is 30 s after start.
+    fn persist_session_if_due(&mut self) {
+        let due = self.session_save_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(30));
+        if self.session_save_at.is_none() || due {
+            self.session_save_at = Some(Instant::now());
+        }
+        if due {
+            self.persist_session(&moosik_dir());
+        }
+    }
+
+    fn persist_session(&mut self, dir: &Path) {
+        let queue = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.playlist.iter().for_each(|t| t.path.hash(&mut h));
+            h.finish()
+        };
+        let pickup = self.pickup_now();
+        let (old_queue, old_pickup) = self.saved_session.take().map_or((None, None), |(q, p)| (Some(q), Some(p)));
+        if old_queue != Some(queue) {
+            save_last_playlist(dir, &self.playlist);
+        }
+        if old_pickup.as_ref() != Some(&pickup) {
+            save_pickup(dir, &pickup);
+        }
+        self.saved_session = Some((queue, pickup));
     }
 
     /// Write appearance.json for a Labs change once the pointer is let go,
@@ -8327,18 +9811,33 @@ impl MoosikApp {
         }
     }
 
+    /// Read the full details of the queue's tracks that do not have them
+    /// yet, in the background, as at startup (playing one reads it at once).
+    pub(crate) fn hydrate_later(&mut self) {
+        let mut seen = HashSet::new();
+        let waiting: Vec<PathBuf> = self.playlist.iter()
+            .filter(|t| t.sample_rate.is_none() && seen.insert(t.path.as_path()))
+            .map(|t| t.path.clone()).collect();
+        self.playlist_hydrate_rx = spawn_playlist_hydrator(waiting);
+    }
+
     /// A file for the queue; a playlist file adds the songs it names, a
     /// folder the audio under it.
     fn enqueue(&mut self, p: PathBuf) {
+        self.forget_queue_undo();
         if p.is_dir() {
-            for f in audio_files_under(p) { self.playlist.push(Track::load(f)); }
+            let tracks = self.tracks_later(audio_files_under(p));
+            self.playlist.extend(tracks);
+            self.hydrate_later();
         } else if m3u::is_playlist(&p) {
             match m3u::read(&p) {
                 Ok(list) => {
                     let n = list.len();
                     let found: Vec<PathBuf> = list.into_iter().filter(|x| x.is_file()).collect();
                     let missing = n - found.len();
-                    for f in found { self.playlist.push(Track::load(f)); }
+                    let tracks = self.tracks_later(found);
+                    self.playlist.extend(tracks);
+                    self.hydrate_later();
                     if missing > 0 {
                         self.set_transient(format!("{missing} of {n} songs in the playlist were not found"));
                     }
@@ -8372,6 +9871,16 @@ impl MoosikApp {
         if idx >= self.playlist.len() {
             return;
         }
+        // Never carry a stale occluded flag into a newly started track.
+        self.root_occluded = false;
+        self.occluded_checked = None;
+        // If this track was hydrated from library.json at startup and hasn't
+        // finished background probing yet, load its exact audio properties /
+        // ReplayGain synchronously now (single file, < 1 ms).
+        if self.playlist[idx].sample_rate.is_none() {
+            let p = self.playlist[idx].path.clone();
+            self.playlist[idx] = Track::load(p);
+        }
         // Explicit track change rebuilds the stream — drop any gapless queue.
         self.gapless_next = None;
         self.gapless_tried = None;
@@ -8379,6 +9888,7 @@ impl MoosikApp {
         let track = &self.playlist[idx];
         let path = track.path.clone();
         let duration = track.duration;
+        let gain = self.rg.gain_for(track, self.spectrum_window.track_analysis_for(&path));
         let is_dsd = dsd::is_dsd_path(&path);
         let title = self.playlist[idx].title.clone();
         let rate = playback_fallback_rate(&self.spectrum_window);
@@ -8388,6 +9898,8 @@ impl MoosikApp {
             return;
         };
         // The spectrum learns the tap's actual rate from the engine below.
+        engine.replay_gain = gain;
+        engine.feed_labs_volume();
         arm_dsd_fallback(engine, rate);
         // The orchestration the restart uses, at position zero. Starting a
         // track was the one open outside it: the policy ladder was written out
@@ -8510,6 +10022,7 @@ impl MoosikApp {
         now_playing_status(presentation.as_ref(), &title)
     }
 
+    #[cfg(test)]
     fn now_playing_line(&self, idx: usize) -> String {
         self.now_playing_pair(idx).0
     }
@@ -8961,6 +10474,8 @@ impl MoosikApp {
     }
 
     fn toggle_play_pause(&mut self) {
+        self.root_occluded = false;
+        self.occluded_checked = None;
         match self.play_state {
             PlayState::Playing => {
                 if let Some(ref mut engine) = self.engine {
@@ -9024,8 +10539,15 @@ impl MoosikApp {
         // Decide exactly once for this track, whatever the outcome.
         self.gapless_tried = Some(cur);
         let Some(next) = self.upcoming_index() else { return };
+        // Same guard as play_index: a gapless successor still waiting on the
+        // startup hydrator would otherwise roll over without its ReplayGain tags.
+        if self.playlist[next].sample_rate.is_none() {
+            let p = self.playlist[next].path.clone();
+            self.playlist[next] = Track::load(p);
+        }
         let path = self.playlist[next].path.clone();
         let next_is_dsd = dsd::is_dsd_path(&path);
+        let gain = self.rg.gain_for(&self.playlist[next], self.spectrum_window.track_analysis_for(&path));
         let armed = self.engine.as_mut().map(|e| {
             if e.dsd_native {
                 // Native DSD (ASIO/ALSA): no gapless queue yet (first
@@ -9041,7 +10563,7 @@ impl MoosikApp {
                 // Fallback sink: another DSD track appends as decimated PCM.
                 // A PCM successor restarts cleanly instead (play_index resets
                 // the DSD flags and, with 💎 on, reclaims the device).
-                next_is_dsd && e.append_next(&path).is_ok()
+                next_is_dsd && e.append_next(&path, gain).is_ok()
             } else if bp {
                 // PCM bit-perfect stream: DSD can't ride it.
                 !next_is_dsd && e.bp_queue_next(&path)
@@ -9049,7 +10571,7 @@ impl MoosikApp {
                 // Plain rodio: PCM only — a DSD successor restarts through
                 // play_index so it gets its DoP-first treatment and the
                 // right status/flags rather than silently degrading.
-                !next_is_dsd && e.append_next(&path).is_ok()
+                !next_is_dsd && e.append_next(&path, gain).is_ok()
             }
         }).unwrap_or(false);
         if armed { self.gapless_next = Some(next); }
@@ -9118,6 +10640,8 @@ impl MoosikApp {
     fn flush_gapless(&mut self) {
         if let Some(e) = self.engine.as_mut() {
             e.queued_next = None;
+            e.shared_next_gain = None;
+            e.next_download_clock = None;
         }
         if self.gapless_next.take().is_none() { return; }
         self.gapless_tried = None;
@@ -9338,11 +10862,20 @@ impl MoosikApp {
             self.media_last_state = None; // force a playback push to follow
         }
 
-        let due = self.media_last_push.map(|t| t.elapsed().as_millis() >= 1000).unwrap_or(true);
+        let progress = (state != PlaybackState::Stopped).then(|| self.elapsed());
+        let progress_sec = progress.map(|d| d.as_secs());
+        // Only push periodic 1 Hz updates while actually playing; while paused
+        // push on state transition or when a seek moved the position, and while
+        // stopped push only on the transition (0 WinRT SMTC calls while idle).
+        let due = match state {
+            PlaybackState::Playing => self.media_last_push.is_none_or(|t| t.elapsed().as_millis() >= 1000),
+            PlaybackState::Paused => progress_sec != self.media_last_progress_sec,
+            PlaybackState::Stopped => false,
+        };
         if self.media_last_state != Some(state) || due {
             self.media_last_state = Some(state);
             self.media_last_push = Some(Instant::now());
-            let progress = (state != PlaybackState::Stopped).then(|| self.elapsed());
+            self.media_last_progress_sec = progress_sec;
             self.media.set_playback(state, progress);
         }
     }
@@ -9364,27 +10897,7 @@ impl MoosikApp {
         }
         let Some(t) = self.current_index.and_then(|i| self.playlist.get(i)) else { return 1.0 };
 
-        // Prefer the requested tag (other as fallback); else Moosik's measured LUFS.
-        let (tag_gain, tag_peak) = match self.rg.mode {
-            RgMode::Album => (t.rg_album_gain.or(t.rg_track_gain), t.rg_album_peak.or(t.rg_track_peak)),
-            _ => (t.rg_track_gain.or(t.rg_album_gain), t.rg_track_peak.or(t.rg_album_peak)),
-        };
-
-        let analysis = self.spectrum_window.track_analysis.as_ref();
-        let (mut gain_db, peak_db) = if let Some(g) = tag_gain {
-            (g, tag_peak.map(|p| 20.0 * p.log10()))
-        } else if let Some(a) = analysis.filter(|a| a.integrated_lufs.is_finite()) {
-            (RG_TARGET_LUFS - a.integrated_lufs, Some(a.peak_dbfs))
-        } else {
-            return 1.0; // measurement not ready yet — unity until it lands
-        };
-
-        if self.rg.prevent_clip
-            && let Some(pk) = peak_db {
-            gain_db = gain_db.min(-pk); // keep peak ≤ 0 dBFS
-        }
-        gain_db = gain_db.clamp(-24.0, 12.0);
-        10f32.powf(gain_db / 20.0)
+        self.rg.gain_for(t, self.spectrum_window.track_analysis_for(&t.path))
     }
 
     /// Recompute and, if changed, apply the ReplayGain factor. Cheap enough to
@@ -9392,9 +10905,17 @@ impl MoosikApp {
     /// toggle, and the measured LUFS arriving mid-track.
     fn update_replay_gain(&mut self) {
         let g = self.compute_replay_gain();
-        if (g - self.rg_last_applied).abs() > 1e-4 {
-            self.rg_last_applied = g;
-            if let Some(ref mut e) = self.engine { e.set_replay_gain(g); }
+        self.rg_last_applied = g;
+        if let Some(e) = &mut self.engine {
+            if (g - e.replay_gain).abs() > 1e-4 {
+                e.set_replay_gain(g);
+            }
+            if let Some(gain) = &e.shared_next_gain
+                && let Some(t) = self.gapless_next.and_then(|i| self.playlist.get(i))
+            {
+                let queued = self.rg.gain_for(t, self.spectrum_window.track_analysis_for(&t.path));
+                gain.store(queued.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -9434,10 +10955,34 @@ impl MoosikApp {
         // --- Seek bar (custom painter — full panel width, reliable click/drag) ---
         let elapsed = self.elapsed_display();
         let total = self.current_duration();
-        let elapsed_str = Self::format_duration(elapsed);
-        let total_str = total
-            .map(Self::format_duration)
-            .unwrap_or_else(|| "--:--".to_string());
+        struct DurBuf { buf: [u8; 24], len: usize }
+        impl DurBuf {
+            fn format(d: Duration) -> Self {
+                use std::fmt::Write as _;
+                let mut s = Self { buf: [0u8; 24], len: 0 };
+                let secs = d.as_secs();
+                let _ = write!(s, "{:02}:{:02}", secs / 60, secs % 60);
+                s
+            }
+            fn as_str(&self) -> &str {
+                std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+            }
+        }
+        impl std::fmt::Write for DurBuf {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let b = s.as_bytes();
+                if self.len + b.len() > self.buf.len() {
+                    return Err(std::fmt::Error);
+                }
+                self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+                self.len += b.len();
+                Ok(())
+            }
+        }
+        let elapsed_buf = DurBuf::format(elapsed);
+        let elapsed_str = elapsed_buf.as_str();
+        let total_buf = total.map(DurBuf::format);
+        let total_str = total_buf.as_ref().map_or("--:--", DurBuf::as_str);
 
         // Allocate the full available width for the seek row.
         let seek_bar_h = if self.spectrum_window.waveform.is_some() { 48.0_f32 } else { 22.0_f32 };
@@ -9484,23 +11029,110 @@ impl MoosikApp {
             let track_w = track_x1 - track_x0;
             let cy = track_y;
             let max_half_h = (row_rect.height() / 2.0 - 4.0).max(1.0);
-            for (i, &rms) in wf.iter().enumerate() {
+            let seek_pos = self.seek_pos;
+            let played_col = self.track_accent;
+            let unplayed_col = pal::wave_unplayed(dark);
+            let bar = |i: usize, rms: f32| {
                 let x0 = track_x0 + (i as f32 / n as f32) * track_w;
                 let x1 = (track_x0 + ((i + 1) as f32 / n as f32) * track_w).max(x0 + 1.0);
                 let half_h = (rms * max_half_h).max(1.0);
                 let col_frac = (i as f32 + 0.5) / n as f32;
-                let color = if col_frac <= self.seek_pos {
-                    self.track_accent
-                } else {
-                    pal::wave_unplayed(dark)
-                };
-                painter.rect_filled(
+                let color = if col_frac <= seek_pos { played_col } else { unplayed_col };
+                egui::epaint::RectShape::filled(
                     egui::Rect::from_min_max(
                         egui::Pos2::new(x0, cy - half_h),
                         egui::Pos2::new(x1, cy + half_h),
                     ),
                     0.0, color,
-                );
+                )
+            };
+            // Painter fade (disabled ui) and opacity recolour each shape as it
+            // is added, before tessellation; a pre-tessellated mesh would not
+            // match exactly, so those cases keep one shape per bar.
+            if !ui.is_enabled() || painter.opacity() < 1.0 {
+                for (i, &rms) in wf.iter().enumerate() {
+                    painter.add(bar(i, rms));
+                }
+            } else {
+                let ctx = ui.ctx();
+                let key = WaveMeshKey {
+                    row_rect,
+                    clip_rect: painter.clip_rect(),
+                    ppp: ctx.pixels_per_point(),
+                    options: ctx.tessellation_options(|o| *o),
+                    // Exactly the played/unplayed test above; it only grows with i.
+                    played: (0..n).take_while(|&i| (i as f32 + 0.5) / n as f32 <= seek_pos).count(),
+                    played_col,
+                    unplayed_col,
+                };
+                let same_wf = |c: &[f32]| c.len() == wf.len() && c.iter().zip(wf).all(|(a, b)| a.to_bits() == b.to_bits());
+                let mut need_full = true;
+                if let Some(cache) = &mut self.wave_mesh {
+                    if cache.key == key && same_wf(&cache.wf) {
+                        need_full = false;
+                    } else if cache.key.same_geometry_and_colors(&key)
+                        && same_wf(&cache.wf)
+                        && cache.bar_vtx_ranges.len() == n
+                    {
+                        // Only `played` moved: re-tessellate just the changed bars into
+                        // `scratch` and overwrite their exact vertex ranges in-place.
+                        let lo = cache.key.played.min(key.played);
+                        let hi = cache.key.played.max(key.played).min(n);
+                        let mesh = std::sync::Arc::make_mut(&mut cache.mesh);
+                        cache.tess.set_clip_rect(key.clip_rect);
+                        let mut ok = true;
+                        for (i, &rms) in wf.iter().enumerate().take(hi).skip(lo) {
+                            cache.scratch.clear();
+                            cache.tess.tessellate_shape(egui::Shape::Rect(bar(i, rms)), &mut cache.scratch);
+                            let (v0, v1) = cache.bar_vtx_ranges[i];
+                            if cache.scratch.vertices.len() == v1 - v0 {
+                                mesh.vertices[v0..v1].copy_from_slice(&cache.scratch.vertices);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            cache.key.played = key.played;
+                            need_full = false;
+                        }
+                    }
+                }
+                if need_full {
+                    // The same shapes, in the same order, through the same
+                    // tessellator settings (and culling against the same clip)
+                    // the frame's own tessellation would use for them.
+                    let font_tex_size = ctx.fonts(|f| f.font_image_size());
+                    let mut tess = egui::epaint::Tessellator::new(
+                        key.ppp, key.options, font_tex_size, Vec::new(),
+                    );
+                    tess.set_clip_rect(key.clip_rect);
+                    let mut ranges = Vec::with_capacity(n);
+                    let mut mesh = self.wave_mesh.take().map(|mut c| {
+                        let mut m = std::sync::Arc::try_unwrap(c.mesh).unwrap_or_default();
+                        m.clear();
+                        c.bar_vtx_ranges.clear();
+                        ranges = c.bar_vtx_ranges;
+                        m
+                    }).unwrap_or_default();
+                    for (i, &rms) in wf.iter().enumerate() {
+                        let v0 = mesh.vertices.len();
+                        tess.tessellate_shape(egui::Shape::Rect(bar(i, rms)), &mut mesh);
+                        ranges.push((v0, mesh.vertices.len()));
+                    }
+                    self.wave_mesh = Some(WaveMeshCache {
+                        key,
+                        wf: wf.to_vec(),
+                        bar_vtx_ranges: ranges,
+                        tess,
+                        scratch: egui::Mesh::default(),
+                        mesh: std::sync::Arc::new(mesh),
+                    });
+                }
+                if let Some(cache) = &self.wave_mesh
+                    && !cache.mesh.is_empty() {
+                    painter.add(egui::Shape::Mesh(cache.mesh.clone()));
+                }
             }
             // Clip markers
             if let Some(ref analysis) = self.spectrum_window.track_analysis {
@@ -9559,12 +11191,14 @@ impl MoosikApp {
                         egui::Stroke::new(1.5, pal::amber(dark)));
                 }
             }
-            // Playhead line
+            // Playhead line (the shell's lively thumb draws its own)
+            if !self.shell.own_playhead {
             painter.line_segment(
                 [egui::Pos2::new(fill_x, row_rect.top() + 2.0),
                  egui::Pos2::new(fill_x, row_rect.bottom() - 2.0)],
                 egui::Stroke::new(2.0, self.track_accent_bright()),
             );
+            }
         } else {
             // Fallback: thin bar
             painter.rect_filled(
@@ -9587,21 +11221,23 @@ impl MoosikApp {
             }
             let hot = seek_resp.hovered() || seek_resp.dragged();
             let handle_r = if hot { 8.0_f32 } else { 6.0_f32 };
-            painter.circle_filled(egui::Pos2::new(fill_x, track_y), handle_r,
-                if hot { self.track_accent_bright() } else { pal::text_strong(dark) });
+            if !self.shell.own_playhead {
+                painter.circle_filled(egui::Pos2::new(fill_x, track_y), handle_r,
+                    if hot { self.track_accent_bright() } else { pal::text_strong(dark) });
+            }
         }
         // Time labels
-        painter.text(
+        painter.text_str(
             egui::Pos2::new(row_rect.left() + h_pad, track_y),
             egui::Align2::LEFT_CENTER,
-            &elapsed_str,
+            elapsed_str,
             egui::FontId::monospace(11.0),
             pal::text(dark),
         );
-        painter.text(
+        painter.text_str(
             egui::Pos2::new(row_rect.right() - h_pad, track_y),
             egui::Align2::RIGHT_CENTER,
-            &total_str,
+            total_str,
             egui::FontId::monospace(11.0),
             pal::text(dark),
         );
@@ -9617,7 +11253,7 @@ impl MoosikApp {
                      egui::Pos2::new(x, row_rect.bottom() - 3.0)],
                     egui::Stroke::new(2.0, col),
                 );
-                painter.text(egui::Pos2::new(x, row_rect.top() + 1.0),
+                painter.text_str(egui::Pos2::new(x, row_rect.top() + 1.0),
                     egui::Align2::CENTER_TOP, label, egui::FontId::monospace(9.0), col);
             };
             let ab_col = pal::amber(dark);
@@ -10392,7 +12028,7 @@ impl MoosikApp {
         ui.label(RichText::new("Labs (prototypes)").strong());
         ui.label(RichText::new("Experimental. Off = untouched audio. Never on bit-perfect output.")
             .size(11.0).color(pal::text_faint(dark)));
-        ui.checkbox(&mut s.limiter, "Safety limiter")
+        crate::panels::toggle(ui, &mut s.limiter, "Safety limiter")
             .on_hover_text("Turns down only the loudest peaks, so no sample leaving Labs goes past the ceiling. The volume, upsampling and the DAC's own reconstruction come after it and can still add a little. Switching it on or off never moves the music in time.");
         if s.limiter {
             ui.indent("labs_limiter", |ui| {
@@ -10400,14 +12036,14 @@ impl MoosikApp {
                     .on_hover_text("The highest level a sample may reach, below full scale.");
             });
         }
-        ui.checkbox(&mut s.mono, "Mono")
+        crate::panels::toggle(ui, &mut s.mono, "Mono")
             .on_hover_text("Plays the same mix of left and right on both sides.");
         let bal = ui.add(Slider::new(&mut s.balance_db, -12.0..=12.0).step_by(0.5).suffix(" dB").text("balance"))
             .on_hover_text("Turns one side down: minus moves the sound left, plus moves it right. Double-click to centre.");
         if bal.double_clicked() {
             s.balance_db = 0.0;
         }
-        ui.checkbox(&mut s.width_on, "Stereo width")
+        crate::panels::toggle(ui, &mut s.width_on, "Stereo width")
             .on_hover_text("Narrows or widens the stereo image. 1 = as recorded, 0 = mono. Above 1 the peaks can get louder, so turn the limiter on.");
         if s.width_on {
             ui.indent("labs_width", |ui| {
@@ -10418,7 +12054,7 @@ impl MoosikApp {
                 }
             });
         }
-        ui.checkbox(&mut s.bass_mono, "Bass mono")
+        crate::panels::toggle(ui, &mut s.bass_mono, "Bass mono")
             .on_hover_text("Gradually takes away the left/right difference in the deep bass, so bass panned to one side stops pulling on headphones: −6 dB at the cutoff, about −38 dB two octaves below (40 Hz at 120 Hz). Everything well above the cutoff stays stereo. While on, the whole signal goes through a phase shift (all-pass); the level of every frequency stays the same.");
         if s.bass_mono {
             ui.indent("labs_bass_mono", |ui| {
@@ -10426,7 +12062,23 @@ impl MoosikApp {
                     .on_hover_text("Bass under this frequency goes to both ears equally. 80–150 Hz is typical.");
             });
         }
-        ui.checkbox(&mut s.loudness_comp, "Loudness compensation at low volume")
+        crate::panels::toggle(ui, &mut s.tube, "Tube color")
+            .on_hover_text("Adds what a valve amplifier adds: mostly the second harmonic (an octave up, warm), a little third, a gentle rounding of the loudest peaks, and the slightly fuller bass, forward upper mids and softer top a valve amp's output gives a typical speaker. Changes the sound; off is untouched.");
+        if s.tube {
+            ui.indent("labs_tube", |ui| {
+                ui.add(Slider::new(&mut s.tube_warmth, 0.0..=2.0).step_by(0.05).text("warmth"))
+                    .on_hover_text("1 is a typical valve amp played up: about 1.5 % second harmonic on a moderately loud note and a 1.5 dB bass bump. Above 1 is exaggerated, to learn what to listen for. Real valve amps are subtle; on speakers their own distortion hides much of it.");
+            });
+        }
+        crate::panels::toggle(ui, &mut s.digital, "Early-digital color")
+            .on_hover_text("Fewer bits and no dither, like early digital: the rounding error follows the music as a grainy distortion. Changes the sound; off is untouched.");
+        if s.digital {
+            ui.indent("labs_digital", |ui| {
+                ui.add(Slider::new(&mut s.digital_bits, 6.0..=16.0).step_by(1.0).suffix(" bit").text("bits"))
+                    .on_hover_text("16 is CD (still no dither); 12 was early samplers; 8 is plainly gritty.");
+            });
+        }
+        crate::panels::toggle(ui, &mut s.loudness_comp, "Loudness compensation at low volume")
             .on_hover_text("Adds back the bass and a little of the treble that ears lose when the volume is turned down.");
         if s.loudness_comp {
             ui.indent("labs_loudness", |ui| {
@@ -10434,7 +12086,7 @@ impl MoosikApp {
                     .on_hover_text("The volume the music sounds right at; anything quieter gets compensated.");
             });
         }
-        ui.checkbox(&mut s.meters, "Live meters")
+        crate::panels::toggle(ui, &mut s.meters, "Live meters")
             .on_hover_text("Shows how loud the music is (LUFS) and how alike the left and right channels are.");
         if s.meters {
             // Tell the audio side the meters are on screen; it stops
@@ -10454,8 +12106,11 @@ impl MoosikApp {
             let fill = egui::Rect::from_x_y_ranges(mid.min(x)..=mid.max(x), rect.y_range());
             painter.rect_filled(fill, 3.0, if c < 0.0 { pal::amber(dark) } else { self.track_accent });
             painter.vline(mid, rect.y_range(), egui::Stroke::new(1.0, pal::text_faint(dark)));
-            resp.on_hover_text(format!(
-                "Correlation {c:+.2}: +1 is the same on both sides, 0 unrelated, below 0 partly cancels in mono."));
+            resp.on_hover_ui(|ui| {
+                ui.label(format!(
+                    "Correlation {c:+.2}: +1 is the same on both sides, 0 unrelated, below 0 partly cancels in mono."
+                ));
+            });
             // ~10 updates a second while this is on screen; nothing when it is not drawn.
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
@@ -10475,6 +12130,30 @@ impl MoosikApp {
     /// Settings → Headphones: crossfeed.
     pub(crate) fn crossfeed_ui(&mut self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
+        let mut auto = self.appearance.eq_auto_preamp;
+        if crate::panels::toggle(ui, &mut auto, "Auto preamp")
+            .on_hover_text("Adjusts headroom using each track's peak after EQ. While measuring, protects the EQ output as it plays. Applies to shared playback.")
+            .changed()
+        {
+            self.appearance.eq_auto_preamp = auto;
+            if let Ok(mut eq) = self.spectrum_window.eq_state.lock() {
+                eq.auto_preamp = auto;
+                eq.bump();
+            }
+            save_appearance(&moosik_dir(), &self.appearance);
+        }
+        if auto {
+            let path = self.current_index.and_then(|i| self.playlist.get(i)).map(|t| t.path.as_path());
+            let status = self.spectrum_window.eq_state.lock().ok().and_then(|eq| eq.preamp_status(path));
+            if self.engine.as_ref().is_some_and(|e| e.on_bp_stream() || e.on_native_stream()) {
+                ui.label("Auto preamp is bypassed on the current output.");
+            } else if let Some((factor, measured)) = status {
+                let label = if measured { "Track peak" } else { "Filter estimate" };
+                ui.label(format!("{label} · {:+.1} dB", 20.0 * factor.log10()));
+            } else {
+                ui.label("Waiting for a track and EQ settings.");
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Crossfeed");
             let mut pick = None;
@@ -10483,7 +12162,7 @@ impl MoosikApp {
             }
             for (i, (name, f, d)) in spectrum::eq::CROSSFEED.iter().enumerate() {
                 if ui.selectable_label(self.appearance.crossfeed == Some(i), *name)
-                    .on_hover_text(format!("{d} dB of the other channel below {f:.0} Hz"))
+                    .on_hover_ui(|ui| { ui.label(format!("{d} dB of the other channel below {f:.0} Hz")); })
                     .clicked()
                 {
                     pick = Some(Some(i));
@@ -10556,7 +12235,7 @@ impl MoosikApp {
             }
         });
         ui.add_enabled_ui(self.appearance.upsample_mode == 1, |ui| {
-            ui.checkbox(&mut self.appearance.upsample_min_phase, "Minimum phase").on_hover_text("Its energy comes after a transient, very little before. Proven for Stopband at ×2 and a few other rate pairs only (not 44.1 → 48 or 96 kHz); elsewhere the linear-phase filter plays.").on_disabled_hover_text("Needs Stopband. Its energy comes after a transient, very little before. Proven for Stopband at ×2 and a few other rate pairs only (not 44.1 → 48 or 96 kHz); elsewhere the linear-phase filter plays.");
+            crate::panels::toggle(ui, &mut self.appearance.upsample_min_phase, "Minimum phase").on_hover_text("Its energy comes after a transient, very little before. Proven for Stopband at ×2 and a few other rate pairs only (not 44.1 → 48 or 96 kHz); elsewhere the linear-phase filter plays.").on_disabled_hover_text("Needs Stopband. Its energy comes after a transient, very little before. Proven for Stopband at ×2 and a few other rate pairs only (not 44.1 → 48 or 96 kHz); elsewhere the linear-phase filter plays.");
         });
         if self.appearance.upsample_mode != 1 {
             self.appearance.upsample_min_phase = false;
@@ -10610,7 +12289,7 @@ impl MoosikApp {
             }
         }
         ui.separator();
-        if ui.checkbox(&mut self.rg.prevent_clip, "Prevent clipping (cap gain by peak)").changed() {
+        if crate::panels::toggle(ui, &mut self.rg.prevent_clip, "Prevent clipping (cap gain by peak)").changed() {
             changed = true;
         }
         ui.separator();
@@ -10664,17 +12343,7 @@ impl MoosikApp {
             .on_disabled_hover_text(log_why)
             .clicked()
         {
-            let dir = log::dir();
-            let _ = std::fs::create_dir_all(&dir);
-            #[cfg(windows)]
-            // Never while a local translation runtime's pipe ends are
-            // inheritable, or Explorer could hold them open.
-            let _ = crate::lyrics::local_ai::contain::ordinary_spawn(
-                std::process::Command::new("explorer").arg(&dir));
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&dir).spawn();
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+            crash_report::open_log_folder();
         }
     }
 
@@ -10698,7 +12367,7 @@ impl MoosikApp {
         let ctx = &ctx;
         let mut changed = false;
 
-        changed |= ui.checkbox(&mut self.appearance.visual.modern,
+        changed |= crate::panels::toggle(ui, &mut self.appearance.visual.modern,
             "1.6.0 layout (off = classic)").changed();
         ui.add_space(4.0);
 
@@ -10735,7 +12404,7 @@ impl MoosikApp {
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.font_filter)
                    .desired_width(150.0).hint_text("filter…"));
-            if ui.small_button("✖").clicked() { self.font_filter.clear(); }
+            if ui.small_button("✕").on_hover_text("Clear").clicked() { self.font_filter.clear(); }
         });
         egui::ScrollArea::vertical().max_height(190.0)
             .id_salt("ui_font_list")
@@ -10798,7 +12467,7 @@ impl MoosikApp {
 
         ui.add_space(6.0);
         ui.separator();
-        if ui.checkbox(&mut self.appearance.art_accent,
+        if crate::panels::toggle(ui, &mut self.appearance.art_accent,
             "Tint UI with album-art accent").changed() {
             changed = true;
         }
@@ -10807,12 +12476,12 @@ impl MoosikApp {
 
         ui.add_space(6.0);
         ui.separator();
-        if ui.checkbox(&mut self.appearance.show_play_count,
+        if crate::panels::toggle(ui, &mut self.appearance.show_play_count,
             "Show play counts in playlist").changed() {
             changed = true;
         }
         #[cfg(windows)]
-        if ui.checkbox(&mut self.appearance.console, "Debug console window")
+        if crate::panels::toggle(ui, &mut self.appearance.console, "Debug console window")
             .on_hover_text("Shows what Moosik prints while it runs, as earlier versions did.                             Its close button is off: closing a console would close Moosik too.")
             .changed() {
             set_console(self.appearance.console);
@@ -10874,8 +12543,10 @@ impl MoosikApp {
     /// Loads saved playlist `i` in place of the queue.
     pub(crate) fn load_saved_playlist(&mut self, i: usize) {
         let paths = self.playlist_store[i].paths.clone();
+        self.forget_queue_undo();
         self.stop();
-        self.playlist = paths.into_iter().map(Track::load).collect();
+        self.playlist = self.tracks_later(paths);
+        self.hydrate_later();
         self.current_index = None;
         self.selected.clear();
         self.last_clicked = None;
@@ -10887,6 +12558,13 @@ impl MoosikApp {
     pub(crate) fn save_named_playlist(&mut self) {
         let name = self.playlist_name_buf.trim().to_string();
         if !name.is_empty() {
+            // An Undo of an earlier playlist delete or update would put back
+            // the list without this one: it is dropped.
+            if self.undo.as_ref().is_some_and(|u| matches!(u.kept, Kept::Playlists { .. }))
+                && let Some(id) = self.undo.take().and_then(|u| u.toast)
+            {
+                self.toasts.dismiss(id, toast::Leave::Fade, self.last_time);
+            }
             let paths = self.playlist.iter().map(|t| t.path.clone()).collect();
             self.playlist_store.push(SavedPlaylist { name, paths });
             self.active_saved_playlist = Some(self.playlist_store.len() - 1);
@@ -10926,17 +12604,13 @@ impl MoosikApp {
                 if !self.playlist.is_empty()
                     && ui.small_button("🔄 Update").on_hover_text("Overwrite saved playlist").clicked()
                 {
-                    let paths: Vec<PathBuf> = self.playlist.iter().map(|t| t.path.clone()).collect();
-                    self.playlist_store[idx].paths = paths;
-                    save_playlist_store(&self.playlist_store);
+                    self.update_saved_playlist(idx);
                 }
                 ui.add_space(2.0);
                 if ui.small_button(RichText::new("🗑").color(Color32::from_rgb(200, 80, 80)))
                     .on_hover_text("Delete saved playlist").clicked()
                 {
-                    self.playlist_store.remove(idx);
-                    self.active_saved_playlist = None;
-                    save_playlist_store(&self.playlist_store);
+                    self.delete_saved_playlist(idx);
                 }
                 ui.add_space(4.0);
             }
@@ -10991,42 +12665,49 @@ impl MoosikApp {
                 .size(13.0).color(pal::text_dim(ui.visuals().dark_mode)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                if let Some(what) = self.undo.as_ref().map(|u| u.1.clone())
-                    && ui.small_button("Undo").on_hover_text(format!("Undo {what} (Ctrl+Z)")).clicked()
+                if let Some(what) = self.undo.as_ref().map(|u| u.what.clone())
+                    && ui.small_button("Undo")
+                        .on_hover_ui(|ui| { ui.label(format!("Undo {what} (Ctrl+Z)")); })
+                        .clicked()
                 {
-                    self.undo_queue();
+                    self.undo_last();
                 }
                 if !self.playlist.is_empty()
                     && ui.small_button(RichText::new("Clear All").color(Color32::from_rgb(200, 80, 80))).clicked()
                 {
+                    let n = self.playlist.len();
                     self.snapshot("Clear All");
+                    self.keep_stopped();
                     self.stop();
                     self.shell_playlist_cleared();
                     self.playlist.clear();
                     self.current_index = None;
                     self.selected.clear();
                     self.active_saved_playlist = None;
+                    self.offer_undo(if n == 1 { "Cleared the queue (1 song)".to_string() } else { format!("Cleared the queue ({n} songs)") });
                 }
                 if n_sel > 0 {
                     ui.add_space(4.0);
                     let del_label = format!("Delete {n_sel} selected");
                     if ui.small_button(RichText::new(del_label).color(Color32::from_rgb(220, 100, 60))).clicked() {
                         self.snapshot(format!("removing {n_sel} songs"));
-                        let current_removed = self.current_index
-                            .map(|ci| self.selected.contains(&ci)).unwrap_or(false);
                         let mut to_remove: Vec<usize> = self.selected.drain().collect();
                         to_remove.sort_unstable();
+                        let current_removed = self.current_index.is_some_and(|ci| to_remove.binary_search(&ci).is_ok());
+                        if current_removed {
+                            self.keep_stopped();
+                        }
                         retain_sorted_playlist_rows(&mut self.playlist, &to_remove);
                         if current_removed {
                             self.stop();
                             self.current_index = None;
-                        } else if let Some(ci) = self.current_index {
-                            let removed_before = to_remove.iter().filter(|&&r| r < ci).count();
-                            self.current_index = Some(ci - removed_before);
+                        } else {
+                            self.current_index = current_after_removal(self.current_index, &to_remove);
                             // The armed gapless successor is an index into the old order.
                             self.flush_gapless();
                         }
                         self.last_clicked = None;
+                        self.offer_undo(if n_sel == 1 { "Removed 1 song".to_string() } else { format!("Removed {n_sel} songs") });
                     }
                 }
             });
@@ -11110,18 +12791,18 @@ impl MoosikApp {
         let q = self.filter_query.trim().to_lowercase();
         let filtering = !q.is_empty();
         let visible: Vec<usize> = if filtering {
+            let (ascii, mut scratch) = (q.is_ascii(), String::new());
             (0..n).filter(|&i| {
                 let t = &self.playlist[i];
-                t.title.to_lowercase().contains(&q)
-                    || t.artist.to_lowercase().contains(&q)
-                    || t.album.to_lowercase().contains(&q)
+                [&t.title, &t.artist, &t.album].into_iter()
+                    .any(|f| library::field_contains_lower(f, &q, ascii, &mut scratch))
             }).collect()
         } else {
             (0..n).collect()
         };
         let vn = visible.len();
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, vn, |ui, rows| {
+        let scroll_out = egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_H, vn, |ui, rows| {
             if self.playlist.is_empty() {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
@@ -11181,6 +12862,10 @@ impl MoosikApp {
                 let is_selected       = self.selected.contains(&i);
                 let is_being_dragged  = self.drag_rows.binary_search(&i).is_ok();
                 let dark = ui.visuals().dark_mode;
+                // A file gone from disk (checked off-frame, see `file_missing`).
+                let missing = self.file_missing(&self.playlist[i].path);
+                let moved_name = missing.then(|| self.moved_to(&self.playlist[i].path)
+                    .and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())).flatten();
 
                 let base_color = if is_selected {
                     pal::row_selected(dark)
@@ -11214,6 +12899,11 @@ impl MoosikApp {
                         rect, 0.0,
                         Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
                     );
+                    // Polished rows: the playing track is tinted with its accent.
+                    let fx = self.song_rows_fx();
+                    if fx && is_current && !is_being_dragged {
+                        ui.painter().rect_filled(rect, 0.0, self.row_playing_tint());
+                    }
                     // A slim accent bar marks the track that's playing.
                     if is_current {
                         let bar = egui::Rect::from_min_max(
@@ -11228,7 +12918,8 @@ impl MoosikApp {
 
                     // Drag handle — 2×3 dot grid, no font dependency. The
                     // shell has the playing row dance there instead.
-                    if !(is_current && self.shell_row_eq(ui.painter(), egui::Pos2::new(inner.min.x + 6.0, cy))) {
+                    // (Polished rows dance in the number's place instead.)
+                    if !(is_current && !fx && self.shell_row_eq(ui.painter(), egui::Pos2::new(inner.min.x + 6.0, cy))) {
                         for col in [0.0f32, 4.0] {
                             for row in [-4.0f32, 0.0, 4.0] {
                                 ui.painter().circle_filled(
@@ -11322,21 +13013,28 @@ impl MoosikApp {
                         }
                     }
 
-                    // Track number
-                    ui.painter().text(
-                        egui::Pos2::new(inner.min.x + 24.0 + art_offset, cy),
-                        egui::Align2::CENTER_CENTER,
-                        format!("{}", i + 1),
-                        egui::FontId::proportional(12.0),
-                        if is_current { self.track_accent } else { pal::text_faint(dark) },
-                    );
+                    // Track number; the playing track's gives way to its bars.
+                    let num_at = egui::Pos2::new(inner.min.x + 24.0 + art_offset, cy);
+                    if !fx {
+                        ui.painter().text(
+                            num_at,
+                            egui::Align2::CENTER_CENTER,
+                            format!("{}", i + 1),
+                            egui::FontId::proportional(12.0),
+                            if is_current { self.track_accent } else { pal::text_faint(dark) },
+                        );
+                    } else if !(is_current && self.paint_row_glyph(ui.painter(), num_at, 12.0)) {
+                        shell::paint_tabular(ui.painter(), num_at, egui::Align2::CENTER_CENTER, &(i + 1).to_string(),
+                            egui::FontId::proportional(12.0), if is_current { self.track_accent } else { pal::text_faint(dark) });
+                    }
 
                     // Title
                     let title_x = inner.min.x + 42.0 + art_offset;
                     let title_w = (inner.width() * 0.45 - art_offset).max(0.0);
                     paint_one_line(ui, egui::Pos2::new(title_x, cy), &track_title,
                         name_font(&track_title, 13.0),
-                        if is_current { pal::text_strong(dark) } else { pal::text(dark) }, title_w);
+                        if missing { pal::text_faint(dark) } else if is_current && fx { self.row_playing_ink(pal::text_strong(dark)) }
+                        else if is_current { pal::text_strong(dark) } else { pal::text(dark) }, title_w);
 
                     // Play count (optional) — sits left of the duration.
                     let dur_right = if show_count { inner.max.x - 52.0 } else { inner.max.x - 8.0 };
@@ -11344,7 +13042,7 @@ impl MoosikApp {
                     // Artist, up to the duration.
                     let artist_x = title_x + title_w + 8.0;
                     paint_one_line(ui, egui::Pos2::new(artist_x, cy), &track_artist,
-                        name_font(&track_artist, 12.0), pal::text_dim(dark), dur_right - 48.0 - artist_x);
+                        name_font(&track_artist, 12.0), if missing { pal::text_faint(dark) } else { pal::text_dim(dark) }, dur_right - 48.0 - artist_x);
                     if show_count {
                         ui.painter().text(
                             egui::Pos2::new(inner.max.x - 8.0, cy),
@@ -11357,24 +13055,44 @@ impl MoosikApp {
 
                     // Duration
                     if let Some(dur) = track_dur {
-                        ui.painter().text(
-                            egui::Pos2::new(dur_right, cy),
-                            egui::Align2::RIGHT_CENTER,
-                            Self::format_duration(dur),
-                            egui::FontId::monospace(12.0),
-                            pal::text_faint(dark),
-                        );
+                        if fx {
+                            shell::paint_tabular(ui.painter(), egui::Pos2::new(dur_right, cy), egui::Align2::RIGHT_CENTER,
+                                &Self::format_duration(dur), egui::FontId::proportional(12.0), pal::text_faint(dark));
+                        } else {
+                            ui.painter().text(
+                                egui::Pos2::new(dur_right, cy),
+                                egui::Align2::RIGHT_CENTER,
+                                Self::format_duration(dur),
+                                egui::FontId::monospace(12.0),
+                                pal::text_faint(dark),
+                            );
+                        }
                     }
 
-                    if response.hovered() && !is_being_dragged {
-                        let hl = if dark {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 8)
-                        } else {
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 12)
-                        };
+                    let hl = if dark {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 12)
+                    };
+                    if fx {
+                        // Eased in and out, and a touch stronger than the classic veil.
+                        let h = self.row_hover(ctx, response.id.with("row_hover"), response.hovered() && !is_being_dragged);
+                        if h > 0.0 {
+                            ui.painter().rect_filled(rect, 0.0, hl.gamma_multiply(1.6 * h));
+                        }
+                    } else if response.hovered() && !is_being_dragged {
                         ui.painter().rect_filled(rect, 0.0, hl);
                     }
                 }
+
+                let response = if missing {
+                    response.on_hover_text(match &moved_name {
+                        Some(n) => format!("File not found. It seems to have moved to {n}; right-click to use it."),
+                        None => "File not found. Right-click → Find it again…".to_string(),
+                    })
+                } else {
+                    response
+                };
 
                 // Drag start (reorder is disabled while filtering — a subset
                 // has no unambiguous drop position in the full list).
@@ -11398,6 +13116,13 @@ impl MoosikApp {
                             ui.close_menu();
                         }
                     };
+                    if missing {
+                        if let Some(n) = &moved_name {
+                            pick(ui, RowMenu::UseMoved, &format!("Use the moved file ({n})"), true);
+                        }
+                        pick(ui, RowMenu::FindAgain, "Find it again…", true);
+                        ui.separator();
+                    }
                     pick(ui, RowMenu::Next, "Play next", !is_current);
                     pick(ui, RowMenu::Similar, "Play songs like this", true);
                     pick(ui, RowMenu::Remove, &if many > 1 { format!("Remove {many} songs") } else { "Remove from the queue".into() }, !is_current || many > 1);
@@ -11438,6 +13163,20 @@ impl MoosikApp {
                 }
             }
         });
+        if self.appearance.visual.modern && self.appearance.visual.scroll_fades {
+            let fade_bg = if self.appearance.theme.is_dark() {
+                Color32::from_rgb(0x0a, 0x0c, 0x10)
+            } else {
+                Color32::from_rgb(0xf3, 0xf3, 0xf1)
+            };
+            shell::paint_scroll_fades(
+                ui.painter(),
+                scroll_out.inner_rect,
+                fade_bg,
+                scroll_out.state.offset.y,
+                scroll_out.content_size.y,
+            );
+        }
 
         // ── Apply drag start ─────────────────────────────────────────
         if let Some((i, rect)) = drag_started_at {
@@ -11564,11 +13303,17 @@ impl MoosikApp {
                     self.go_to_artist(a);
                 }
                 RowMenu::Folder => show_in_folder(&self.playlist[i].path),
+                RowMenu::FindAgain => self.find_again(i),
+                RowMenu::UseMoved => {
+                    if let Some(p) = self.moved_to(&self.playlist[i].path).map(Path::to_path_buf) {
+                        self.repoint(i, p);
+                    }
+                }
                 RowMenu::Upsample => self.shell.upsample = Some(upsample::ui::Dialog::new(self.playlist[i].path.clone())),
                 RowMenu::Similar => {
                     let t = &self.playlist[i];
                     let seed = library::Song { path: t.path.clone(), size: 0, mtime: 0, title: t.title.clone(), artist: t.artist.clone(),
-                        album: t.album.clone(), album_artist: None, year: t.year, genre: t.genre.clone(), track: None, seconds: None, added: 0 };
+                        album: t.album.clone(), album_artist: None, year: t.year, genre: t.genre.clone(), disc: None, track: None, seconds: None, added: 0 };
                     let p = seed.path.clone();
                     self.play_similar(&p, Some(seed));
                 }
@@ -11593,25 +13338,174 @@ impl MoosikApp {
         left.clamp(0.0, 1.0).powi(2)
     }
 
-    /// Keep the queue as it is, for Undo.
-    fn snapshot(&mut self, what: impl Into<String>) {
-        self.undo = Some((self.playlist.clone(), what.into(), self.current_index));
+    /// Keep the queue as it is, for Undo. Quiet: `offer_undo` puts up the
+    /// toast for the actions that destroy something.
+    pub(crate) fn snapshot(&mut self, what: impl Into<String>) {
+        self.keep_for_undo(what, Kept::Queue {
+            tracks: self.playlist.clone(),
+            current: self.current_index,
+            selected: self.selected.clone(),
+            active_saved: self.active_saved_playlist,
+            stopped: None,
+        });
     }
 
-    /// Put the queue back as it was before the last Clear All or removal.
-    /// What is playing now keeps playing, at its place in the old queue.
-    pub(crate) fn undo_queue(&mut self) {
-        let Some((old, what, was_current)) = self.undo.take() else { return };
-        let playing = self.current_index.filter(|_| self.play_state != PlayState::Stopped)
-            .and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
-        let queued = self.queued_successor();
-        self.playlist = old;
-        self.current_index = restored_current(&self.playlist, |t| t.path.as_path(),was_current, playing.as_deref());
-        self.selected.clear();
-        self.last_clicked = None;
-        self.sort_key = None;
-        self.requeue_gapless(queued);
+    /// The queue changed in a way Undo does not keep (a new queue, songs
+    /// added, sorted, shuffled, moved up next): a queue kept for Undo earlier
+    /// would now put back a queue from before this change, so it goes.
+    pub(crate) fn forget_queue_undo(&mut self) {
+        if self.undo.as_ref().is_some_and(|u| matches!(u.kept, Kept::Queue { .. }))
+            && let Some(id) = self.undo.take().and_then(|u| u.toast)
+        {
+            self.toasts.dismiss(id, toast::Leave::Fade, self.last_time);
+        }
+    }
+
+    /// The one step Undo can take back is now `kept`; an older one is gone,
+    /// and so is its toast.
+    fn keep_for_undo(&mut self, what: impl Into<String>, kept: Kept) {
+        if let Some(id) = self.undo.take().and_then(|u| u.toast) {
+            self.toasts.dismiss(id, toast::Leave::Fade, self.last_time);
+        }
+        self.undo = Some(Undo { what: what.into(), kept, toast: None });
+    }
+
+    /// The queue snapshot just kept: the song playing (or paused) now is
+    /// about to be stopped by the action, so Undo should bring it back
+    /// where it was. Call before `stop`.
+    fn keep_stopped(&mut self) {
+        let now = self.current_index.filter(|_| self.play_state != PlayState::Stopped)
+            .and_then(|i| self.playlist.get(i))
+            .map(|t| (t.path.clone(), self.elapsed(), self.play_state == PlayState::Paused));
+        if let Some(Undo { kept: Kept::Queue { stopped, .. }, .. }) = self.undo.as_mut() {
+            *stopped = now;
+        }
+    }
+
+    /// A toast saying `done`, with an Undo button, for `UNDO_SECS`.
+    fn offer_undo(&mut self, done: impl Into<String>) {
+        if self.undo.is_none() {
+            return;
+        }
+        let t = toast::Toast::info(done).with_action("Undo").with_ttl(UNDO_SECS);
+        let id = self.toasts.push(t, self.last_time);
+        if let Some(u) = self.undo.as_mut() {
+            u.toast = Some(id);
+        }
+    }
+
+    /// Ctrl+Z may take the step back: while its toast is up, and for the
+    /// queue (whose Undo button stays in the list header) at any time.
+    fn undo_by_key(&self) -> bool {
+        self.undo.as_ref().is_some_and(|u| matches!(u.kept, Kept::Queue { .. }) || u.toast.is_some_and(|id| self.toasts.alive(id)))
+    }
+
+    /// Put back what the last Clear All, removal, move or delete took away,
+    /// and save it again where the action had saved. What is playing now
+    /// keeps playing, at its place in the old queue; a song the action
+    /// stopped plays again from where it was (paused: Play picks up there).
+    pub(crate) fn undo_last(&mut self) {
+        let Some(Undo { what, kept, toast: shown }) = self.undo.take() else { return };
+        if let Some(id) = shown {
+            self.toasts.dismiss(id, toast::Leave::Fade, self.last_time);
+        }
+        match kept {
+            Kept::Queue { mut tracks, current, selected, active_saved, stopped } => {
+                let playing = self.current_index.filter(|_| self.play_state != PlayState::Stopped)
+                    .and_then(|i| self.playlist.get(i)).map(|t| t.path.clone());
+                // The song playing now was not in the kept queue (it came in
+                // by a change Undo does not keep): it stays, at the end, so
+                // it keeps its row.
+                if let Some(p) = &playing
+                    && !tracks.iter().any(|t| &t.path == p)
+                    && let Some(t) = self.current_index.and_then(|i| self.playlist.get(i))
+                {
+                    tracks.push(t.clone());
+                }
+                let queued = self.queued_successor();
+                let plan = undo_queue_plan(&tracks, |t| t.path.as_path(), current, playing.as_deref(),
+                    stopped.as_ref().map(|(p, at, paused)| (p.as_path(), *at, *paused)));
+                self.playlist = tracks;
+                self.selected = selected.into_iter().filter(|&i| i < self.playlist.len()).collect();
+                self.last_clicked = None;
+                self.sort_key = None;
+                self.active_saved_playlist = active_saved.filter(|&a| a < self.playlist_store.len());
+                match plan {
+                    UndoPlay::Keep(c) => {
+                        self.current_index = c;
+                        self.requeue_gapless(queued);
+                    }
+                    UndoPlay::Resume(i, at) => {
+                        // The same play again, not a new one: the play count stays.
+                        let stats = self.stats.clone();
+                        self.play_index(i);
+                        self.stats = stats;
+                        self.stats.save(&moosik_dir());
+                        if at > Duration::ZERO && self.play_state != PlayState::Stopped {
+                            self.seek_to(at);
+                        }
+                    }
+                    UndoPlay::PickUp(i, at) => {
+                        self.flush_gapless();
+                        self.current_index = Some(i);
+                        self.pickup = Some((i, at));
+                    }
+                }
+            }
+            Kept::Playlists { store, active } => {
+                self.playlist_store = store;
+                self.active_saved_playlist = active.filter(|&a| a < self.playlist_store.len());
+                save_playlist_store(&self.playlist_store);
+            }
+            Kept::EqPresets { library, active, modified } => {
+                let w = &mut self.spectrum_window;
+                w.preset_library = library;
+                w.active_preset = active;
+                w.preset_modified = modified;
+                w.preset_library.save();
+            }
+            Kept::YoutubeRecent(recent) => {
+                self.appearance.youtube_recent = recent;
+                save_appearance(&moosik_dir(), &self.appearance);
+            }
+        }
         self.set_transient(format!("Undone: {what}"));
+    }
+
+    /// Overwrite saved playlist `idx` with the queue (Undo puts it back).
+    pub(crate) fn update_saved_playlist(&mut self, idx: usize) {
+        let Some(name) = self.playlist_store.get(idx).map(|p| p.name.clone()) else { return };
+        self.keep_for_undo(format!("updating \"{name}\""),
+            Kept::Playlists { store: self.playlist_store.clone(), active: self.active_saved_playlist });
+        self.playlist_store[idx].paths = self.playlist.iter().map(|t| t.path.clone()).collect();
+        save_playlist_store(&self.playlist_store);
+        self.offer_undo(format!("Updated \"{name}\""));
+    }
+
+    /// Delete saved playlist `idx` (Undo puts it back).
+    pub(crate) fn delete_saved_playlist(&mut self, idx: usize) {
+        let Some(name) = self.playlist_store.get(idx).map(|p| p.name.clone()) else { return };
+        self.keep_for_undo(format!("deleting \"{name}\""),
+            Kept::Playlists { store: self.playlist_store.clone(), active: self.active_saved_playlist });
+        self.playlist_store.remove(idx);
+        self.active_saved_playlist = None;
+        save_playlist_store(&self.playlist_store);
+        self.offer_undo(format!("Deleted \"{name}\""));
+    }
+
+    /// Forget the recent YouTube searches (Undo puts them back).
+    pub(crate) fn clear_youtube_recent(&mut self) {
+        self.keep_for_undo("clearing the recent searches", Kept::YoutubeRecent(self.appearance.youtube_recent.clone()));
+        self.appearance.youtube_recent.clear();
+        save_appearance(&moosik_dir(), &self.appearance);
+        self.offer_undo("Cleared the recent searches");
+    }
+
+    /// The spectrum window deleted an EQ preset: offer to put it back.
+    fn take_preset_delete(&mut self) {
+        let Some((name, library, active, modified)) = self.spectrum_window.preset_deleted.take() else { return };
+        self.keep_for_undo(format!("deleting the EQ preset \"{name}\""), Kept::EqPresets { library, active, modified });
+        self.offer_undo(format!("Deleted the EQ preset \"{name}\""));
     }
 
     /// The file an armed gapless hand-off has queued to play next.
@@ -11641,6 +13535,7 @@ impl MoosikApp {
         if i == c || i >= self.playlist.len() {
             return;
         }
+        self.forget_queue_undo();
         let t = self.playlist.remove(i);
         let c = if i < c { c - 1 } else { c };
         self.current_index = Some(c);
@@ -11653,6 +13548,7 @@ impl MoosikApp {
 
     /// Songs to play right after the current one (at the end with nothing playing).
     pub(crate) fn queue_next(&mut self, tracks: Vec<Track>) {
+        self.forget_queue_undo();
         let at = self.current_index.map_or(self.playlist.len(), |c| c + 1);
         for (k, t) in tracks.into_iter().enumerate() {
             self.playlist.insert(at + k, t);
@@ -11673,12 +13569,11 @@ impl MoosikApp {
         }
         self.snapshot(if rows.len() == 1 { "removing a song".to_string() } else { format!("removing {} songs", rows.len()) });
         retain_sorted_playlist_rows(&mut self.playlist, &rows);
-        if let Some(c) = self.current_index {
-            self.current_index = Some(c - rows.iter().filter(|&&r| r < c).count());
-        }
+        self.current_index = current_after_removal(self.current_index, &rows);
         self.selected.clear();
         self.last_clicked = None;
         self.flush_gapless();
+        self.offer_undo(if rows.len() == 1 { "Removed 1 song".to_string() } else { format!("Removed {} songs", rows.len()) });
     }
 }
 
@@ -11755,6 +13650,76 @@ fn restored_current<T>(queue: &[T], path_of: impl Fn(&T) -> &Path, was: Option<u
     let playing = playing?;
     was.filter(|&w| queue.get(w).is_some_and(|t| path_of(t) == playing))
         .or_else(|| queue.iter().position(|t| path_of(t) == playing))
+}
+
+/// Seconds an Undo toast stays up.
+const UNDO_SECS: f32 = 8.0;
+
+/// The one step Undo can take back.
+pub(crate) struct Undo {
+    /// What was done, for the button's hover and "Undone: …".
+    what: String,
+    kept: Kept,
+    /// The toast offering it, while it may be up (Ctrl+Z works then).
+    toast: Option<u64>,
+}
+
+/// What an action took away, as it was.
+enum Kept {
+    /// The queue, its playing row, the selection and the open saved
+    /// playlist; and the song the action stopped (file, where, paused).
+    Queue {
+        tracks: Vec<Track>,
+        current: Option<usize>,
+        selected: HashSet<usize>,
+        active_saved: Option<usize>,
+        stopped: Option<(PathBuf, Duration, bool)>,
+    },
+    /// The saved playlists and which one was open.
+    Playlists { store: Vec<SavedPlaylist>, active: Option<usize> },
+    /// The EQ presets, the one in use and whether it had been changed.
+    EqPresets { library: spectrum::eq::EqPresetLibrary, active: Option<spectrum::eq::PresetRef>, modified: bool },
+    /// The recent YouTube searches.
+    YoutubeRecent(Vec<String>),
+}
+
+/// What Undo does with playback when it puts a queue back.
+#[derive(Debug, PartialEq)]
+enum UndoPlay {
+    /// Playback is left alone; the playing row in the old queue (if any).
+    Keep(Option<usize>),
+    /// The song the action stopped plays again from row, position.
+    Resume(usize, Duration),
+    /// The song the action stopped was paused: it is the current row again
+    /// and Play picks up at the position.
+    PickUp(usize, Duration),
+}
+
+/// Undo of queue `old` (kept with playing row `was`): a song playing now
+/// keeps playing, at its row in the old queue. With nothing playing, the
+/// song the action stopped (`stopped`: file, position, paused) comes back;
+/// else the old row is current again.
+fn undo_queue_plan<T>(old: &[T], path_of: impl Fn(&T) -> &Path, was: Option<usize>, playing_now: Option<&Path>,
+    stopped: Option<(&Path, Duration, bool)>) -> UndoPlay {
+    if playing_now.is_some() {
+        return UndoPlay::Keep(restored_current(old, path_of, was, playing_now));
+    }
+    if let Some((p, at, paused)) = stopped
+        && let Some(i) = restored_current(old, &path_of, was, Some(p))
+    {
+        return if paused { UndoPlay::PickUp(i, at) } else { UndoPlay::Resume(i, at) };
+    }
+    UndoPlay::Keep(was.filter(|&w| w < old.len()))
+}
+
+/// The playing row after rows `removed` (sorted) are taken out: None when it
+/// was one of them.
+fn current_after_removal(current: Option<usize>, removed: &[usize]) -> Option<usize> {
+    let c = current?;
+    if removed.binary_search(&c).is_ok() {
+        return None;
+    }
+    Some(c - removed.partition_point(|&r| r < c))
 }
 
 /// True when dropping `rows` into `gap` would change nothing: one unbroken
@@ -11848,7 +13813,7 @@ fn spread_shuffle(artists: &[String], first: Option<usize>, seed: u64) -> Vec<us
 
 /// What a song row's right-click menu asked for.
 #[derive(Clone, Copy)]
-enum RowMenu { Next, Add, Remove, Album, Artist, Folder, Similar, Upsample }
+enum RowMenu { Next, Add, Remove, Album, Artist, Folder, Similar, Upsample, FindAgain, UseMoved }
 
 /// Open the file's folder in Explorer with the file selected.
 fn show_in_folder(path: &Path) {
@@ -11867,7 +13832,12 @@ fn show_in_folder(path: &Path) {
 fn audio_files_under(root: PathBuf) -> Vec<PathBuf> {
     let mut stack = vec![root];
     let mut found = Vec::new();
+    // A junction back up to a folder already walked must not loop.
+    let mut seen = HashSet::new();
     while let Some(dir) = stack.pop() {
+        if !seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
             let path = entry.path();
@@ -11882,18 +13852,215 @@ fn audio_files_under(root: PathBuf) -> Vec<PathBuf> {
     found
 }
 
-fn save_last_playlist(tracks: &[Track]) {
-    let dir = moosik_dir();
-    let _ = std::fs::create_dir_all(&dir);
+fn save_last_playlist(dir: &Path, tracks: &[Track]) {
+    let _ = std::fs::create_dir_all(dir);
     let paths: Vec<&PathBuf> = tracks.iter().map(|t| &t.path).collect();
     if let Ok(json) = serde_json::to_string(&paths) {
-        let _ = std::fs::write(dir.join("last_playlist.json"), json);
+        let _ = write_atomic(&dir.join("last_playlist.json"), json);
     }
 }
 
-fn save_pickup(at: Option<(usize, PathBuf, f32)>) {
-    if let Ok(json) = serde_json::to_string(&at) {
-        let _ = std::fs::write(moosik_dir().join("pickup.json"), json);
+/// Run the calling thread in Windows' background mode: lowest CPU priority
+/// and low disk priority, so a helper analysis (beats, chords, lanes) never
+/// competes with playback, the window or the main analysis.
+pub(crate) fn background_thread() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        // SAFETY: the pseudo-handle of the calling thread, always valid.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+    }
+}
+
+/// Run `f` on the analysis pool, so every `par_iter` inside it keeps to the
+/// analysis budget (the Settings slider, two cores spare for the output and
+/// the decoder) instead of adding the global pool's workers on top of it.
+/// Nothing is stamped for the GPU calibration (that is the spectrum's own,
+/// through `gpu_calib::install`). Falls back to running here when the pool
+/// would not build.
+pub(crate) fn on_analysis_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match crate::spectrum::gpu_calib::pool() {
+        Some(p) => p.install(f),
+        None => f(),
+    }
+}
+
+/// A saved file, or the default when there is none. One that cannot be read
+/// is set aside as `<name>.corrupt-<unix time>` first, so the next save cannot
+/// overwrite the only copy of the user's playlists, stats or presets. Only a
+/// missing file is "none": a read that keeps failing (a sharing violation
+/// from antivirus or backup, access denied) is set aside too, or, if it cannot
+/// even be moved, `write_atomic` refuses to save over it for this session.
+pub(crate) fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let Some(bytes) = read_profile_file(path) else { return T::default() };
+    // Bytes, not a string: bad UTF-8 is a parse error and is set aside too.
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            set_aside(path, &e.to_string());
+            T::default()
+        }
+    }
+}
+
+/// A settings file (`None` when there is none): like `load_json`, but when it
+/// does not parse (a hand edit, a NaN that was written as `null`), the copy is
+/// set aside and every top-level field that still reads is kept, so one bad
+/// value resets only itself.
+pub(crate) fn load_settings<T: Serialize + serde::de::DeserializeOwned + Default>(path: &Path) -> Option<T> {
+    let bytes = read_profile_file(path)?;
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            set_aside(path, &e.to_string());
+            let Ok(serde_json::Value::Object(file)) = serde_json::from_slice(&bytes) else { return Some(T::default()) };
+            let mut out = serde_json::to_value(T::default()).ok()?;
+            for (k, v) in file {
+                let mut trial = out.clone();
+                trial.as_object_mut()?.insert(k, v);
+                if serde_json::from_value::<T>(trial.clone()).is_ok() {
+                    out = trial;
+                }
+            }
+            Some(serde_json::from_value(out).unwrap_or_default())
+        }
+    }
+}
+
+/// The bytes of a profile file; `None` when it is missing, or when it keeps
+/// failing to read (then set aside, see `set_aside`).
+fn read_profile_file(path: &Path) -> Option<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(b) => return Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                set_aside(path, &e.to_string());
+                return None;
+            }
+        }
+    }
+}
+
+/// Profile files that could not be read nor moved aside: never saved over.
+static KEEP_OUT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn set_aside(path: &Path, why: &str) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".corrupt-{secs}"));
+    if std::fs::rename(path, &aside).is_ok() {
+        crate::mlog!("profile {} unreadable ({why}); kept as {}", path.display(), PathBuf::from(aside).display());
+    } else {
+        crate::mlog!("profile {} unreadable ({why}) and cannot be moved; not saved over this session", path.display());
+        KEEP_OUT.lock().unwrap_or_else(|p| p.into_inner()).push(path.to_path_buf());
+    }
+}
+
+/// Replace `path` with `bytes` so that a crash or power cut at any moment
+/// leaves either the old file or the new one, never a truncated one: written
+/// beside it, flushed to disk, then renamed over it.
+pub(crate) fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    if KEEP_OUT.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|k| k == path) {
+        return Err(std::io::Error::other("not saved over a profile file that could not be read"));
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}-{n}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes.as_ref())?;
+        f.sync_all()
+    })();
+    match written.and_then(|_| std::fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod load_json_tests {
+    use std::collections::HashMap;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = crate::spectrum::test_profile::root().join("load-json").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn set_aside_copies(d: &std::path::Path) -> usize {
+        std::fs::read_dir(d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).count()
+    }
+
+    #[test]
+    fn a_missing_file_is_empty_and_nothing_is_set_aside() {
+        let d = dir("missing");
+        let v: HashMap<String, u32> = crate::load_json(&d.join("stats.json"));
+        assert!(v.is_empty());
+        assert_eq!(set_aside_copies(&d), 0);
+    }
+
+    /// One bad byte used to read as "no file", and the next save replaced it.
+    #[test]
+    fn bad_utf8_is_set_aside_not_treated_as_missing() {
+        let d = dir("utf8");
+        let f = d.join("stats.json");
+        std::fs::write(&f, b"{\"a\": 1, \"\xff\": 2}").unwrap();
+        let v: HashMap<String, u32> = crate::load_json(&f);
+        assert!(v.is_empty());
+        assert_eq!(set_aside_copies(&d), 1, "the unreadable file is kept as .corrupt-*");
+    }
+
+    /// A settings file with one field that no longer reads (here a NaN that
+    /// serde_json wrote as `null`) keeps every other field and is set aside.
+    #[test]
+    fn one_bad_settings_field_resets_only_itself() {
+        let d = dir("settings");
+        let p = crate::PlayerPrefs { volume: f32::NAN, loop_mode: crate::LoopMode::RepeatOne };
+        crate::save_player_prefs(&d, &p);
+        let back = crate::load_player_prefs(&d);
+        assert_eq!(back.volume, 0.8, "the NaN volume falls back to the default");
+        assert!(back.loop_mode == crate::LoopMode::RepeatOne, "the loop mode is kept");
+        assert_eq!(set_aside_copies(&d), 1, "the file that did not read is kept as .corrupt-*");
+        // No file at all is still "none".
+        assert!(crate::load_settings::<crate::PlayerPrefs>(&d.join("missing.json")).is_none());
+    }
+
+    /// A file held open without sharing (antivirus, backup) can be neither
+    /// read nor moved: it must not be saved over.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_not_saved_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = dir("locked");
+        let f = d.join("stats.json");
+        std::fs::write(&f, b"{\"a\": 7}").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        let v: HashMap<String, u32> = crate::load_json(&f);
+        assert!(v.is_empty());
+        assert!(crate::write_atomic(&f, b"{}").is_err(), "a save over the unread file is refused");
+        drop(held);
+        assert!(crate::write_atomic(&f, b"{}").is_err(), "still refused once the lock is gone");
+        assert_eq!(std::fs::read(&f).unwrap(), b"{\"a\": 7}");
+    }
+}
+
+fn save_pickup(dir: &Path, at: &Option<(usize, PathBuf, f32)>) {
+    if let Ok(json) = serde_json::to_string(at) {
+        let _ = write_atomic(&dir.join("pickup.json"), json);
     }
 }
 
@@ -11913,16 +14080,12 @@ fn save_playlist_store(playlists: &[SavedPlaylist]) {
     let dir = moosik_dir();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(json) = serde_json::to_string(playlists) {
-        let _ = std::fs::write(dir.join("playlists.json"), json);
+        let _ = write_atomic(&dir.join("playlists.json"), json);
     }
 }
 
 fn load_playlist_store() -> Vec<SavedPlaylist> {
-    let path = moosik_dir().join("playlists.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_json(&moosik_dir().join("playlists.json"))
 }
 
 fn row(ui: &mut egui::Ui, modern: bool, label: &str, value: &str) {
@@ -12435,19 +14598,29 @@ fn show_track_info(ui: &mut egui::Ui, modern: bool, t: &Track, stat: Option<Play
 }
 
 #[cfg(test)]
+thread_local! {
+    static V163R2_PIECE3_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 pub(crate) fn v163r2_piece3_legacy() -> bool {
-    v163r2_piece3_flag::FLAG.load(std::sync::atomic::Ordering::Relaxed)
+    V163R2_PIECE3_LEGACY.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
 pub(crate) fn set_v163r2_piece3_legacy(legacy: bool) {
-    // Share the same atomic via a helper module so both read & write hit one static:
-    v163r2_piece3_flag::FLAG.store(legacy, std::sync::atomic::Ordering::Relaxed);
+    V163R2_PIECE3_LEGACY.with(|flag| flag.set(legacy));
 }
 
-#[cfg(test)]
-mod v163r2_piece3_flag {
-    pub static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl MoosikApp {
+    /// `hwnd_hidden_or_minimized` for the root window (tests may stand in the flags).
+    fn win32_hidden_or_minimized(&mut self) -> bool {
+        #[cfg(test)]
+        if let Some((visible, iconic)) = self.win32_flags_override {
+            return update_hidden_or_minimized(&mut self.root_ever_visible, visible, iconic);
+        }
+        hwnd_hidden_or_minimized(self.root_hwnd, &mut self.root_ever_visible)
+    }
 }
 
 impl eframe::App for MoosikApp {
@@ -12500,7 +14673,45 @@ impl eframe::App for MoosikApp {
         // that had finished cleanly was marked as having lost its claim, and
         // the track that had actually dropped out started clean a few
         // statements later. Both surfaces were wrong, in opposite directions.
+        // Fold background startup playlist hydration & deferred AutoEq check.
+        self.startup_frames = self.startup_frames.saturating_add(1);
+        if self.autoeq_deferred && self.startup_frames >= 2 {
+            self.autoeq_deferred = false;
+            autoeq::refresh_in_background();
+        }
+        if let Some(rx) = self.playlist_hydrate_rx.take() {
+            let mut disconnected = false;
+            for _ in 0..32 {
+                match rx.try_recv() {
+                    Ok((path, full)) => {
+                        for t in &mut self.playlist {
+                            if t.path == path && t.sample_rate.is_none() {
+                                *t = full.clone();
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if !disconnected {
+                self.playlist_hydrate_rx = Some(rx);
+            }
+        }
+
         self.fold_reached_boundaries();
+        if self.appearance.eq_auto_preamp || self.preamp_analysis.active() {
+            let path = self.engine.as_ref()
+                .filter(|_| self.play_state != PlayState::Stopped && !self.spectrum_window.analyzer.analysis_busy())
+                .filter(|e| e.sink.is_some() && !e.on_bp_stream() && !e.on_native_stream())
+                .and_then(|_| self.current_index)
+                .and_then(|i| self.playlist.get(i))
+                .map(|t| t.path.as_path());
+            self.preamp_analysis.update(&self.spectrum_window.eq_state, path, ctx);
+        }
 
         // Fold any realtime integrity fault into the session claim before
         // anything draws. A dropout revokes the diamond within a frame of
@@ -12526,11 +14737,16 @@ impl eframe::App for MoosikApp {
             let live = self
                 .engine
                 .as_ref()
-                .map(|e| e.bp_state.presentation().headline)
+                .map(|e| e.bp_state.headline())
                 .unwrap_or_default();
             let playing = self.play_state != PlayState::Stopped;
-            let rendered = self.now_playing_line(idx);
-            self.status.refresh(&live, playing, || rendered);
+            let playlist = &self.playlist;
+            let engine = &self.engine;
+            self.status.refresh(&live, playing, || {
+                let title = playlist.get(idx).map(|t| t.title.as_str()).unwrap_or("");
+                let presentation = engine.as_ref().map(|e| e.bp_state.presentation());
+                now_playing_status(presentation.as_ref(), title).0
+            });
         }
 
         #[cfg(test)]
@@ -12541,12 +14757,56 @@ impl eframe::App for MoosikApp {
             || self.info_open
             || self.lyrics_window.is_open()
             || self.tag_window.open;
-        let root_minimized_alone = !piece3_legacy
+        let (egui_minimized_alone, root_focused_or_input, other_vp_visible) = ctx.input(|i| {
+            let other_vis = i.raw.viewports.iter().any(|(id, vp)| *id != egui::ViewportId::ROOT && vp.minimized != Some(true));
+            let min = !piece3_legacy
+                && !detached_child_open
+                && i.viewport().minimized == Some(true)
+                && !other_vis;
+            let active = i.focused || !i.events.is_empty();
+            (min, active, other_vis)
+        });
+        let win32_hidden_or_min = !piece3_legacy
             && !detached_child_open
-            && ctx.input(|i| {
-                i.viewport().minimized == Some(true)
-                    && !i.raw.viewports.iter().any(|(id, vp)| *id != egui::ViewportId::ROOT && vp.minimized != Some(true))
+            && !other_vp_visible
+            && self.win32_hidden_or_minimized();
+        let root_minimized_alone = egui_minimized_alone || win32_hidden_or_min;
+        let restored_from_min = self.was_hidden_or_min && !root_minimized_alone;
+        self.was_hidden_or_min = root_minimized_alone;
+        let clear_occl = root_focused_or_input || root_minimized_alone || detached_child_open;
+        let cache_expired = self.occluded_checked.is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        let prev_occl = self.root_occluded;
+        #[cfg(test)]
+        let step_res = if let Some(ov) = self.occluded_override {
+            self.root_occluded = ov;
+            OcclusionStepResult { occluded: ov, queried: false, uncovered_now: prev_occl && !ov }
+        } else {
+            let res = step_occlusion_state(prev_occl, cache_expired, clear_occl, || {
+                is_hwnd_fully_occluded(self.root_hwnd)
             });
+            self.root_occluded = res.occluded;
+            if clear_occl || res.queried {
+                self.occluded_checked = Some(Instant::now());
+            }
+            res
+        };
+        #[cfg(not(test))]
+        let step_res = {
+            let res = step_occlusion_state(prev_occl, cache_expired, clear_occl, || {
+                is_hwnd_fully_occluded(self.root_hwnd)
+            });
+            self.root_occluded = res.occluded;
+            if clear_occl || res.queried {
+                self.occluded_checked = Some(Instant::now());
+            }
+            res
+        };
+        if step_res.uncovered_now || restored_from_min {
+            self.last_frame = None;
+            ctx.request_repaint();
+        }
+        let root_occluded_alone = !piece3_legacy && !detached_child_open && !root_minimized_alone && self.root_occluded;
+        let root_hidden_or_occluded = root_minimized_alone || root_occluded_alone;
 
         let spectrum_open = self.spectrum_window.open;
         let seeking = self.engine.as_ref().is_some_and(|e| e.is_seeking());
@@ -12569,7 +14829,7 @@ impl eframe::App for MoosikApp {
             (spectrum_open && !self.appearance.visual.modern)
                 || (spectrum_open && self.spectrum_window.has_pending_idle_work())
         };
-        let want_frames = !root_minimized_alone && (animating || spectrum_spin || shell_anim || shell_ambient);
+        let want_frames = !root_minimized_alone && !root_occluded_alone && (animating || spectrum_spin || shell_anim || shell_ambient);
         let plan = want_frames.then(|| {
             let pos = self.elapsed().as_secs_f64();
             repaint_plan(&RepaintState {
@@ -12605,7 +14865,25 @@ impl eframe::App for MoosikApp {
                     let c = r.center() * i.pixels_per_point;
                     (c.x as i32, c.y as i32)
                 }));
-                if let Some(hz) = monitor_refresh_hz_at(at) {
+                // Asked on a thread: EnumDisplaySettingsW goes to the driver
+                // and can take milliseconds of a 5.5 ms frame. The answer is
+                // picked up from the next check on.
+                static HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                use std::sync::atomic::Ordering::Relaxed;
+                if !ASKING.swap(true, Relaxed) {
+                    let spawned = std::thread::Builder::new().name("refresh-rate".into()).spawn(move || {
+                        if let Some(hz) = monitor_refresh_hz_at(at) {
+                            HZ.store(hz.to_bits(), Relaxed);
+                        }
+                        ASKING.store(false, Relaxed);
+                    });
+                    if spawned.is_err() {
+                        ASKING.store(false, Relaxed);
+                    }
+                }
+                let hz = f32::from_bits(HZ.load(Relaxed));
+                if hz > 0.0 {
                     self.refresh_hz = hz.clamp(30.0, 240.0);
                 }
             }
@@ -12621,6 +14899,10 @@ impl eframe::App for MoosikApp {
         } else {
             self.last_frame = None;
         }
+        let need_high_timer = matches!(plan, Some(Plan::Paced(_)))
+            || self.play_state == PlayState::Playing
+            || self.engine.as_ref().is_some_and(|e| e.on_bp_stream() || e.on_native_stream());
+        self.timer_res.update(need_high_timer);
 
         // --- Typography / UI scale ---
         // Apply the configured zoom factor (egui scales point sizes too, so all
@@ -12635,74 +14917,10 @@ impl eframe::App for MoosikApp {
         // --- OS media-key / transport events ---
         self.handle_media_events();
 
-        // --- Search shortcuts (work regardless of focus) ---
-        // Ctrl+F focuses the playlist filter; Esc clears it (and drops focus).
-        let filter_id = egui::Id::new("playlist_filter");
-        let (ctrl_f, esc) = ctx.input(|i| (
-            i.modifiers.ctrl && i.key_pressed(egui::Key::F),
-            i.key_pressed(egui::Key::Escape),
-        ));
-        if ctrl_f {
-            ctx.memory_mut(|m| m.request_focus(filter_id));
-        }
-        if esc {
-            let (filter_focused, nothing_focused) =
-                ctx.memory(|m| (m.has_focus(filter_id), m.focused().is_none()));
-            // Clear when the filter box itself has focus, or when nothing else is
-            // focused (so Esc while typing in another field is left alone).
-            if filter_focused || (nothing_focused && !self.filter_query.is_empty()) {
-                self.filter_query.clear();
-                ctx.memory_mut(|m| m.surrender_focus(filter_id));
-            }
-        }
-
-        // --- Keyboard shortcuts (only when no text field is focused) ---
-        let no_text_focus = ctx.memory(|m| m.focused().is_none());
-        if no_text_focus {
-            let (space, ctrl_left, ctrl_right, arrow_left, arrow_right, arrow_up, arrow_down) =
-                ctx.input(|i| (
-                    i.key_pressed(egui::Key::Space),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowLeft),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowRight),
-                    !i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowLeft),
-                    !i.modifiers.ctrl && i.key_pressed(egui::Key::ArrowRight),
-                    i.key_pressed(egui::Key::ArrowUp),
-                    i.key_pressed(egui::Key::ArrowDown),
-                ));
-
-            if space       { self.toggle_play_pause(); }
-            if ctrl_left   { self.prev_track(); }
-            if ctrl_right  { self.skip_next(); }
-            if arrow_left  {
-                let pos = self.elapsed().saturating_sub(Duration::from_secs(5));
-                if self.current_index.is_some() {
-                    self.seek_to(pos);
-                }
-            }
-            if arrow_right {
-                let pos = self.elapsed() + Duration::from_secs(5);
-                let capped = self.current_duration().map(|d| pos.min(d)).unwrap_or(pos);
-                if self.current_index.is_some() {
-                    self.seek_to(capped);
-                }
-            }
-            // The keyboard goes through the same predicate as the slider. It
-            // used to write `self.volume` first and ask afterwards, so an
-            // exact route silently lost the user's saved level.
-            if arrow_up || arrow_down {
-                let step = if arrow_up { 0.05 } else { -0.05 };
-                let want = (self.volume + step).clamp(0.0, 1.0);
-                let applied = self.engine.as_mut().is_some_and(|e| e.set_volume(want));
-                if applied {
-                    self.volume = want;
-                } else {
-                    let why = self.engine.as_ref()
-                        .and_then(|e| e.bp_state.volume_lock_reason())
-                        .unwrap_or_else(|| "Volume is locked on this route".into());
-                    self.set_transient(why);
-                }
-            }
-        }
+        // --- Keyboard shortcuts: the table in `shortcuts.rs` ---
+        // Ctrl+F (focus the search) works while typing; the rest wait until
+        // no widget has the keyboard.
+        self.shortcut_keys(ctx);
 
         // --- collect finished bit-perfect device scan ---
         if let Some(ref rx) = self.bp_scan_rx {
@@ -12974,12 +15192,81 @@ impl eframe::App for MoosikApp {
             self.sync_media_os();
             self.update_replay_gain();
             self.persist_player_prefs_if_changed();
+            self.persist_session_if_due();
             self.persist_appearance_if_dirty(ctx);
+            ctx.preserve_skipped_ui_pass();
             if animating || self.spectrum_window.has_pending_idle_work() {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
             return;
         }
+
+        if root_occluded_alone && !eframe::moosik_counters::root_screenshot_pending() {
+            let elapsed_secs = self.elapsed().as_secs_f64();
+            let is_playing = self.play_state == PlayState::Playing;
+            self.spectrum_window.bit_perfect =
+                self.engine.as_ref().map(|e| e.on_bp_stream()).unwrap_or(self.bit_perfect);
+            self.spectrum_window.palette_kind = self.appearance.spectrum_palette;
+            self.spectrum_window.palette_accent = self.track_accent;
+            self.spectrum_window.whole_track.occluded = true;
+            self.shell_prepare_spectrum();
+            self.spectrum_window.tick(elapsed_secs, false);
+            let video = self.video_frame(ctx, true);
+            self.spectrum_window.video = video.filter(|_| self.appearance.video_spectrum);
+            self.spectrum_window.video_brightness = self.appearance.video_brightness;
+            if self.occluded_last_track != self.current_index
+                || self.spectrum_window.current_art.is_none()
+            {
+                if self.occluded_last_track != self.current_index {
+                    self.occluded_dirty = true;
+                    self.occluded_last_track = self.current_index;
+                }
+                self.spectrum_window.current_art = self.current_index
+                    .and_then(|i| self.playlist.get(i))
+                    .and_then(|t| self.art_cache.get_or_load(&t.path, ctx));
+                self.track_accent = self.current_accent();
+                self.spectrum_window.palette_accent = self.track_accent;
+            } else {
+                self.art_cache.poll(ctx);
+            }
+            if let Some(a) = &mut self.audition {
+                let shared = self.engine.as_ref().and_then(|e| e.rodio_out.as_ref()).map(|(_, h)| h);
+                if a.tick(shared, self.volume) {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                } else {
+                    if let Some(e) = a.error.take() {
+                        self.spectrum_window.whole_track.say(e);
+                    }
+                    self.audition = None;
+                }
+            }
+            if is_playing && let Some(mut a) = self.audition.take() {
+                a.stop();
+            }
+            if self.appearance.visual.modern {
+                self.shell_tick_occluded(ctx, is_playing);
+            }
+            self.sync_media_os();
+            self.update_replay_gain();
+            self.persist_player_prefs_if_changed();
+            self.persist_session_if_due();
+            self.persist_appearance_if_dirty(ctx);
+            ctx.preserve_skipped_ui_pass();
+            eframe::moosik_counters::set_root_skip_paint(true);
+            let any_frame_consumer = animating
+                || spectrum_spin
+                || shell_anim
+                || shell_ambient
+                || self.occluded_dirty
+                || self.spectrum_window.has_pending_idle_work();
+            if any_frame_consumer {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            self.update_end = Some(Instant::now());
+            return;
+        }
+        self.occluded_dirty = false;
+        self.occluded_last_track = self.current_index;
 
         // Repaint pacing is handled by the frame limiter at the top of update().
 
@@ -12998,13 +15285,15 @@ impl eframe::App for MoosikApp {
         // (incl. the spectrogram fed inside tick()) use the selected palette.
         self.spectrum_window.palette_kind = self.appearance.spectrum_palette;
         self.spectrum_window.palette_accent = self.track_accent;
+        self.spectrum_window.whole_track.occluded = root_hidden_or_occluded;
         self.shell_prepare_spectrum();
-        self.spectrum_window.tick(elapsed_secs, is_playing);
+        self.spectrum_window.tick(elapsed_secs, is_playing && !root_hidden_or_occluded);
         // Update current art for the spectrum window (loads it if needed), then
         // refresh the per-track accent now that the art is available.
-        let video = self.video_frame(ctx);
+        let video = self.video_frame(ctx, root_hidden_or_occluded);
         self.spectrum_window.video = video.filter(|_| self.appearance.video_spectrum);
         self.spectrum_window.video_brightness = self.appearance.video_brightness;
+        self.spectrum_window.progress_ring = self.appearance.visual.skeletons;
         self.spectrum_window.current_art = self.current_index
             .and_then(|i| self.playlist.get(i))
             .and_then(|t| self.art_cache.get_or_load(&t.path, ctx));
@@ -13098,6 +15387,21 @@ impl eframe::App for MoosikApp {
         // ---------------------------------------------------------------
         // Lyrics window (own viewport, so it can live on a second screen)
         // ---------------------------------------------------------------
+        // Lyrics are looked for unasked (a setting, on at first), once per
+        // song and only while something put lyrics on screen last frame
+        // (Listen, theater subtitles, the overlay, the window): no requests for
+        // a song whose lyrics nobody is looking at. A song with no artist to go
+        // by is left to the button.
+        if std::mem::take(&mut self.lyrics_window.shown)
+            && self.appearance.lyrics_auto
+            && let Some(t) = self.current_index.and_then(|i| self.playlist.get(i))
+            && t.artist != "Unknown Artist"
+            && self.lyrics_window.auto_for.as_deref() != Some(t.path.as_path())
+        {
+            self.lyrics_window.auto_for = Some(t.path.clone());
+            let tref = lyrics::ui::TrackRef { path: &t.path, title: &t.title, artist: &t.artist, album: &t.album, duration: t.duration };
+            self.lyrics_window.find_if_missing(tref);
+        }
         if self.lyrics_window.is_open() {
             // The raw position, not the smoothed one: the editor's Stamp
             // saves it into lyric timings, and the shown position may run up
@@ -13147,8 +15451,21 @@ impl eframe::App for MoosikApp {
             }
         }
 
+        // Frosted panels and switches (Modern only): the style goes in or
+        // back out when the switch (or the layout) changes, and the drawer's
+        // widgets learn how to look this frame.
+        {
+            let v = &self.appearance.visual;
+            let frosted = v.modern && v.frosted_panels;
+            if panels::sync_style(ctx, frosted) {
+                apply_theme(ctx, self.appearance.theme.is_dark());
+            }
+            let secs = if v.animations { 0.22 * v.duration_scale.clamp(0.1, 4.0) } else { 0.0 };
+            panels::set_look(ctx, panels::PanelLook { switches: frosted, secs, accent: self.track_accent });
+        }
+        self.spectrum_window.plot_look = self.appearance.visual.plot_look();
         if self.appearance.visual.modern {
-            self.shell_ui(ctx);
+            self.shell_ui(ctx, root_hidden_or_occluded);
         } else {
             // ---------------------------------------------------------------
             // Top panel – now playing metadata
@@ -13213,16 +15530,49 @@ impl eframe::App for MoosikApp {
         // bar's top in both layouts (Modern 134, Classic 110-138 and growing).
         // The mini player has no room for them (they would cover and catch
         // its buttons): they wait, timers stopped, until it is left.
+        self.take_preset_delete();
+        // Esc clears the playlist filter when it has focus, or when nothing
+        // else is focused (so Esc while typing in another field is left alone).
+        // After the UI: a sheet, the settings drawer or theater over the list
+        // takes the Esc first (each consumes it), and only one thing closes.
+        let filter_id = egui::Id::new("playlist_filter");
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let (filter_focused, nothing_focused) =
+                ctx.memory(|m| (m.has_focus(filter_id), m.focused().is_none()));
+            if filter_focused || (nothing_focused && !self.filter_query.is_empty()) {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                self.filter_query.clear();
+                ctx.memory_mut(|m| m.surrender_focus(filter_id));
+            }
+        }
+        if self.appearance.visual.modern {
+            self.esc_headshake(ctx);
+        }
+        // Ctrl+Z: not while a text field has the keys (it undoes typing there).
+        if ctx.memory(|m| m.focused().is_none())
+            && self.undo_by_key()
+            && ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z))
+        {
+            self.undo_last();
+        }
         if self.appearance.visual.modern && self.shell.is_mini() {
             self.toasts.hold(ctx.input(|i| i.time));
         } else {
             let screen = ctx.screen_rect();
             let mut anchor = screen;
             anchor.max.y = ctx.available_rect().bottom().clamp(screen.top(), screen.bottom());
+            if self.appearance.visual.modern && self.shell.settings_open() {
+                // Center toasts in the visible content area beside the open Settings drawer.
+                anchor.max.x = ctx.available_rect().right().clamp((screen.left() + 260.0).min(screen.right()), screen.right());
+            }
             let v = &self.appearance.visual;
             let (scale, fx) = if v.animations { (v.duration_scale, v.fx_intensity) } else { (0.0, 0.0) };
-            let style = toast::ToastStyle::from_theme(self.appearance.theme.is_dark(), self.track_accent);
-            self.toasts.show(ctx, anchor, &style, scale, fx);
+            self.toasts.springy = v.modern && v.toast_spring;
+            let style = self.shell_toast_style();
+            let acted = self.toasts.show(ctx, anchor, &style, scale, fx);
+            if acted.is_some() && acted == self.undo.as_ref().and_then(|u| u.toast) {
+                self.undo_last();
+            }
         }
 
         // Reflect final playback state of this frame to the OS controls.
@@ -13232,18 +15582,23 @@ impl eframe::App for MoosikApp {
         self.update_replay_gain();
         // Persist volume / loop mode if they changed this frame (throttled).
         self.persist_player_prefs_if_changed();
+        self.persist_session_if_due();
         self.persist_appearance_if_dirty(ctx);
+        let any_frame_consumer = animating
+            || spectrum_spin
+            || shell_anim
+            || shell_ambient
+            || self.spectrum_window.has_pending_idle_work();
+        if root_occluded_alone && any_frame_consumer {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         self.update_end = Some(Instant::now());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        save_last_playlist(&self.playlist);
-        // Mid-song, past the first seconds and short of the last: picked up next time.
-        save_pickup(self.current_index.filter(|_| self.play_state != PlayState::Stopped).and_then(|i| {
-            let at = self.elapsed().as_secs_f32();
-            let t = &self.playlist[i];
-            (at >= 5.0 && t.duration.is_none_or(|d| at < d.as_secs_f32() - 10.0)).then(|| (i, t.path.clone(), at))
-        }));
+        self.timer_res.release();
+        save_last_playlist(&moosik_dir(), &self.playlist);
+        save_pickup(&moosik_dir(), &self.pickup_now());
         self.spectrum_window.art_settings.save();
         // Final flush of volume / loop mode (a change inside the throttle window
         // may not have been written yet).
@@ -13261,6 +15616,8 @@ impl eframe::App for MoosikApp {
         if self.appearance_dirty || self.shell.appearance_dirty {
             save_appearance(&moosik_dir(), &self.appearance);
         }
+        // Last: everything above finished, so this run closed normally.
+        crash_report::clean_exit();
     }
 }
 
@@ -13271,6 +15628,31 @@ impl eframe::App for MoosikApp {
 #[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "r3_bench_tests.rs"]
+mod r3_bench_tests;
+
+#[cfg(test)]
+#[path = "r4_bench_tests.rs"]
+mod r4_bench_tests;
+
+#[cfg(test)]
+#[path = "r5_videomem_tests.rs"]
+mod r5_videomem_tests;
+#[cfg(test)]
+#[path = "r5_idle_tests.rs"]
+mod r5_idle_tests;
+
+#[cfg(test)]
+#[path = "r6_bench_tests.rs"]
+mod r6_bench_tests;
+#[cfg(test)]
+#[path = "r7_theme_shots.rs"]
+mod r7_theme_shots;
+#[cfg(test)]
+#[path = "r8_integration_shots.rs"]
+mod r8_integration_shots;
 
 /// 1.6.3: the linear shuffle (Codex) gives exactly the order the old one did.
 #[cfg(test)]

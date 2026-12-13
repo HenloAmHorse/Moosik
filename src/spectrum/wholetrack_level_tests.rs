@@ -24,7 +24,7 @@ fn doubling_level(plane: &PreFrames, data_bars: usize, k: u32, start: usize, end
     }
     rows.truncate((end - start) * db);
     rows.shrink_to_fit();
-    Some(Level { k, start, end, db, rows })
+    Some(Level { k, start, end, db, rows: CompactCodes::from_u16_vec(rows, plane.max_code(), plane.shift()) })
 }
 
 fn codes(frames: usize, bars: usize) -> Vec<u16> {

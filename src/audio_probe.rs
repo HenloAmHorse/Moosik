@@ -101,6 +101,58 @@ pub fn probe(path: &Path) -> Option<Info> {
     Some(info)
 }
 
+/// Which presentation trims the decoder applies to this file that older
+/// builds did not, if any: the part of the decoded PCM's identity the file's
+/// bytes do not show. A cache built from an earlier decode of such a file
+/// must not be taken for this one (see `spectrum::store::SourceSnapshot`).
+///
+/// * `aac-trim/1`: an AAC track in an MP4-family file whose edit list or
+///   iTunSMPB tag removes encoder priming or padding (the reader reports the
+///   removed frames as the track's `delay` and `padding`). AAC without such a
+///   description, ALAC and fragmented files decode as before: `None`.
+/// * `vorbis-tail/1`: any Vorbis track. Only a stream that fits one audio
+///   page decodes differently, but that is not visible from the header pages
+///   alone (nor for a later link of a chained file), so every Vorbis file
+///   is treated as changed: its analyses are rebuilt once.
+///
+/// Reads at most the first 64 KiB to recognise an Ogg or MP4 file, and runs
+/// the container probe (headers only, no audio decoded) only for those. Any
+/// other file, an unreadable one, or one the probe rejects is `None`: its
+/// decode did not change. Leaves `file` positioned at its start.
+pub fn presentation_revision(file: &std::fs::File) -> Option<&'static str> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = file.try_clone().ok()?;
+    let mut head = Vec::with_capacity(64 << 10);
+    let sniffed = f.seek(SeekFrom::Start(0)).is_ok()
+        && (&mut f).take(64 << 10).read_to_end(&mut head).is_ok()
+        && head.windows(4).any(|w| w == b"OggS" || w == b"ftyp");
+    let revision = sniffed.then(|| {
+        f.seek(SeekFrom::Start(0)).ok()?;
+        let probed = symphonia::default::get_probe()
+            .format(
+                &Hint::new(),
+                MediaSourceStream::new(Box::new(f.try_clone().ok()?), Default::default()),
+                &FormatOptions { enable_gapless: true, ..Default::default() },
+                &MetadataOptions::default(),
+            )
+            .ok()?;
+        let tracks = probed.format.tracks();
+        if tracks.iter().any(|t| t.codec_params.codec == CODEC_TYPE_VORBIS) {
+            return Some("vorbis-tail/1");
+        }
+        tracks
+            .iter()
+            .any(|t| {
+                let p = &t.codec_params;
+                p.codec == CODEC_TYPE_AAC
+                    && (p.delay.unwrap_or(0) > 0 || p.padding.unwrap_or(0) > 0)
+            })
+            .then_some("aac-trim/1")
+    }).flatten();
+    let _ = f.seek(SeekFrom::Start(0));
+    revision
+}
+
 pub fn lossless(codec: CodecType) -> Option<bool> {
     match codec {
         CODEC_TYPE_FLAC | CODEC_TYPE_ALAC => Some(true),

@@ -40,9 +40,64 @@ pub mod asio_dsd;
 mod cpal_out;
 #[cfg(windows)]
 mod wasapi_out;
+#[cfg(all(test, windows))]
+pub(crate) use wasapi_out::probe_step_timings_readonly;
 /// 1.6.3: the shared route rendered to an exclusive stream at a chosen rate.
 #[cfg(windows)]
 pub(crate) mod upsampled_out;
+
+/// Parks a bit-perfect decode/feed thread while playback is paused and the ring
+/// buffer is full, instead of waking every 5 ms to poll a full ring.
+///
+/// Only non-realtime threads touch this: the decode/feed thread waits on the
+/// condvar, and control operations (`resume`, session replace/stop, stream
+/// drop) notify it. Realtime render callbacks never lock or touch it.
+#[derive(Default)]
+pub(crate) struct PauseWake {
+    mu: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl PauseWake {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wake any parked decode/feed thread. Taking `mu` around `notify_all`
+    /// prevents a lost wakeup between the waiter's atomic check and `cv.wait`.
+    pub(crate) fn wake(&self) {
+        let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
+    /// Block until playback resumes (`!paused`) or the session is stopped (`stop`).
+    pub(crate) fn wait_while_paused(
+        &self,
+        paused: &std::sync::atomic::AtomicBool,
+        stop: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::sync::atomic::Ordering;
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Wait up to `max_wait` for ring space while playing, waking immediately
+    /// if `stop` is signalled (`wake()`). Cuts ~200 Hz full-ring polling down
+    /// to ~25 Hz with >950 ms headroom still in the ~1 s ring buffer.
+    pub(crate) fn wait_for_space(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+        max_wait: std::time::Duration,
+    ) {
+        use std::sync::atomic::Ordering;
+        let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !stop.load(Ordering::Acquire) {
+            let _ = self.cv.wait_timeout(g, max_wait);
+        }
+    }
+}
 
 /// True when a native-DSD backend (ASIO on Windows, ALSA on Linux) is
 /// compiled in — the gate for the shared ring-feed loop below.
@@ -235,6 +290,8 @@ pub mod native_dsd {
         stop: Arc<AtomicBool>,
         status: Arc<FeedStatus>,
         generation: u64,
+        paused: Arc<AtomicBool>,
+        pause_wake: Arc<super::PauseWake>,
     ) -> Result<(), FeedFault> {
         let mut guard = FeedGuard {
             status: Arc::clone(&status),
@@ -265,12 +322,18 @@ pub mod native_dsd {
          -> Push {
             let mut off = 0usize;
             while off < bytes.len() {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     return Push::Interrupted;
                 }
                 match prod.push_frames(&bytes[off..]) {
                     Err(_) => return Push::Torn,
-                    Ok(0) => std::thread::sleep(Duration::from_millis(5)),
+                    Ok(0) => {
+                        if paused.load(Ordering::Acquire) {
+                            pause_wake.wait_while_paused(&paused, stop);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
                     Ok(n) => off += n * prod.channels(),
                 }
             }
@@ -384,6 +447,13 @@ use format::{
     canon_from_unsigned, canon_to_f32, low_bits_are_clean, ChannelLayout, PcmKind, SourceFormat,
 };
 use frame_ring::{channel_ring, FrameConsumer, FrameProducer};
+
+#[cfg(test)]
+#[path = "gapless_matrix_tests.rs"]
+mod gapless_matrix_tests;
+#[cfg(test)]
+#[path = "gapless_edge_tests.rs"]
+mod gapless_edge_tests;
 use state::TransformDescription;
 pub use state::{EndpointIdentity, OutputFormat, StreamKey, Transport};
 
@@ -661,12 +731,50 @@ fn append_canonical(decoded: &AudioBufferRef<'_>, out: &mut Vec<u32>) -> PcmKind
     macro_rules! interleave {
         ($buf:expr, $conv:expr, $kind:expr) => {{
             let b = $buf;
+            let conv = $conv;
             let ch = b.spec().channels.count().max(1);
             let frames = b.frames();
-            out.reserve(frames * ch);
-            for fr in 0..frames {
+            // Same values in the same frame-major order as a per-sample
+            // `push(conv(b.chan(c)[fr]))`, but with the channel slices taken
+            // once and the output written in place. `Channels` is a u32 mask,
+            // so `ch <= 32` always holds; the fallback only keeps that honest.
+            if frames > 0 && ch <= 32 {
+                let empty: &[_] = &[];
+                let mut planes = [empty; 32];
                 for c in 0..ch {
-                    out.push($conv(b.chan(c)[fr]));
+                    planes[c] = &b.chan(c)[..frames];
+                }
+                let start = out.len();
+                out.resize(start + frames * ch, 0);
+                let dst = &mut out[start..];
+                match ch {
+                    1 => {
+                        for (d, &v) in dst.iter_mut().zip(planes[0]) {
+                            *d = conv(v);
+                        }
+                    }
+                    2 => {
+                        for (d, (&l, &r)) in
+                            dst.chunks_exact_mut(2).zip(planes[0].iter().zip(planes[1]))
+                        {
+                            d[0] = conv(l);
+                            d[1] = conv(r);
+                        }
+                    }
+                    _ => {
+                        for (fr, d) in dst.chunks_exact_mut(ch).enumerate() {
+                            for c in 0..ch {
+                                d[c] = conv(planes[c][fr]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                out.reserve(frames * ch);
+                for fr in 0..frames {
+                    for c in 0..ch {
+                        out.push(conv(b.chan(c)[fr]));
+                    }
                 }
             }
             $kind
@@ -1757,9 +1865,18 @@ impl Drop for Session {
     fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
 }
 
+#[derive(Default)]
+struct SessionSlot {
+    active: Option<Session>,
+    /// Moving the drained ring here uses the already-held render guard.
+    /// Only the control thread takes or drops its ownership.
+    retired: Option<Session>,
+}
+
 pub(crate) struct Shared {
-    session: Mutex<Option<Session>>,
+    session: Mutex<SessionSlot>,
     paused: AtomicBool,
+    pause_wake: PauseWake,
     /// **The** playback state: which generation is playing and how it ended,
     /// in one word.
     ///
@@ -2016,8 +2133,9 @@ const PRIMING_LIMIT_SECS: u64 = 10;
 impl Shared {
     fn new() -> Self {
         Shared {
-            session: Mutex::new(None),
+            session: Mutex::new(SessionSlot::default()),
             paused: AtomicBool::new(false),
+            pause_wake: PauseWake::new(),
             // Zero: nothing is playing until `start()` allocates a
             // generation. Starting on one meant the first allocation collided
             // with a clock that already held it.
@@ -3258,18 +3376,17 @@ impl Shared {
         self.revoked_in(at)
     }
 
-    /// Record that the backend thread has ended.
+    /// Retire a backend that can no longer carry audio.
     ///
-    /// Both parts matter, and they are different facts. `backend_dead` refuses
-    /// stream reuse. The terminal state releases whoever is waiting for
-    /// end-of-track, who would otherwise wait on a stream with nobody behind
-    /// it forever — but it releases them with a **failure**, not with an
-    /// ending. Publishing this as `finished` is what made a dead backend
-    /// indistinguishable from a track that had played to its end, so the
-    /// playlist advanced into the same dead stream and did it again.
-    fn mark_backend_dead(&self) {
+    /// Every exit refuses stream reuse. An unexpected exit also ends the
+    /// current generation with a failure. On an explicit stop the owner is
+    /// already releasing the handle, so leave that generation's completion
+    /// and any existing fault intact.
+    fn mark_backend_exited(&self, stopped_cleanly: bool) {
         self.backend_dead.store(true, Ordering::Release);
-        self.fail(self.generation(), fault::BACKEND_DEAD);
+        if !stopped_cleanly {
+            self.fail_now(fault::BACKEND_DEAD);
+        }
     }
 
     /// Whether the negotiated device format can carry a source of `kind`
@@ -3395,10 +3512,10 @@ fn render_frames(
                 // false. The load is `Acquire` for the same pairing rather
                 // than for this edge, which the mutex already gives.
                 //
-                // Nothing is consumed before it: `guard.as_mut()` is the first
+                // Nothing is consumed before it: the active slot is the first
                 // access to the session and it is second in this chain.
                 if !sh.paused.load(Ordering::Acquire)
-                    && let Some(sess) = guard.as_mut()
+                    && let Some(sess) = guard.active.as_mut()
                 {
                     // The track being *heard*, which is not `sess.generation`.
                     //
@@ -3483,7 +3600,8 @@ fn render_frames(
                     let ended = sess.decode_done.load(Ordering::Acquire) && sess.cons.is_empty();
                     if got < want_frames {
                         if ended {
-                            *guard = None;
+                            assert!(guard.retired.is_none(), "control did not reap the previous session");
+                            guard.retired = guard.active.take();
                             // The decoder has stopped and the ring is empty.
                             // *Why* it stopped is the decoder's to say: it
                             // recorded either a clean end of source or a
@@ -3549,7 +3667,7 @@ fn render_frames(
     // With no session installed and a drain in progress, these calls are the
     // device playing out what it already holds. Counting them is what turns
     // "the ring is empty" into "the listener has heard the whole track".
-    if sh.session.try_lock().map(|g| g.is_none()).unwrap_or(false) {
+    if sh.session.try_lock().map(|g| g.active.is_none()).unwrap_or(false) {
         sh.advance_drain(want_frames);
     }
 
@@ -3579,6 +3697,24 @@ enum Backend {
     /// that can be wrong.
     #[cfg(test)]
     Silent,
+    #[cfg(test)]
+    SilentPaced(#[allow(dead_code)] SilentPacedHandle),
+}
+
+#[cfg(test)]
+pub(crate) struct SilentPacedHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl Drop for SilentPacedHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
 }
 
 /// Why an output stream could not be opened.
@@ -3753,14 +3889,29 @@ pub enum PayloadPlan {
 /// it happened, so a configuration error, an unreadable file or a failure
 /// inside our own backend is reported rather than answered with a lossier
 /// route nobody asked for.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn walk_ladder<T>(
     source: PcmKind,
     policy: state::OutputPolicy,
     mut open: impl FnMut(PayloadPlan) -> Result<T, OpenError>,
 ) -> Result<T, OpenError> {
+    walk_ladder_with_last(source, policy, |plan, _is_last| open(plan))
+}
+
+/// Like [`walk_ladder`], also telling `open` whether this rung is the final
+/// one in the ladder so intermediate rungs can skip slow diagnostic scans on
+/// device format rejection.
+pub fn walk_ladder_with_last<T>(
+    source: PcmKind,
+    policy: state::OutputPolicy,
+    mut open: impl FnMut(PayloadPlan, bool) -> Result<T, OpenError>,
+) -> Result<T, OpenError> {
+    let ladder = plan_ladder(source, policy);
+    let len = ladder.len();
     let mut last: Option<OpenError> = None;
-    for plan in plan_ladder(source, policy) {
-        match open(plan) {
+    for (i, plan) in ladder.into_iter().enumerate() {
+        let is_last = i + 1 == len;
+        match open(plan, is_last) {
             Ok(s) => return Ok(s),
             Err(e) if e.is_device_limitation() => last = Some(e),
             Err(e) => return Err(e),
@@ -3929,6 +4080,118 @@ impl BpStream {
         }
     }
 
+    /// Silent bit-perfect stream with a real-rate render thread matching
+    /// `wasapi_out::render_thread`'s 10 ms period / 5 ms poll cadence (no audio
+    /// device touched, no sound emitted). Feeds the real `SpectrumTap` and
+    /// exercises `bp-decode` + `FrameRing` + `render_frames` identically to live
+    /// bit-perfect playback.
+    #[cfg(test)]
+    pub(crate) fn open_silent_paced(
+        endpoint: state::EndpointIdentity,
+        source: SourceFormat,
+        plan: PayloadPlan,
+        sample_buf: SampleBuf,
+        stereo_buf: StereoBuf,
+    ) -> Self {
+        let device_kind = plan.device_kind(source.kind);
+        let shared = Arc::new(Shared::new());
+        shared.dop_active.store(false, Ordering::Relaxed);
+        shared.plan.store(plan.code(), Ordering::Relaxed);
+        let mut tap = SpectrumTap::new(source.channels, device_kind, false, sample_buf, stereo_buf);
+        let period_frames = ((source.sample_rate as usize) / 100).max(64); // 10 ms
+        let cap_frames = period_frames * 8; // 80 ms, matching PollingExclusive { 8 * period }
+        let ch = source.channels.max(1) as usize;
+        shared.out_valid_bits.store(32, Ordering::Relaxed);
+        shared.out_integer.store(true, Ordering::Relaxed);
+        shared.out_rate.store(source.sample_rate, Ordering::Relaxed);
+        shared.out_buffer_frames.store(cap_frames as u32, Ordering::Relaxed);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let sh_t = Arc::clone(&shared);
+        let rate = source.sample_rate.max(1) as f64;
+        let channels = source.channels;
+        let join = std::thread::Builder::new()
+            .name("bp-silent-render".into())
+            .spawn(move || {
+                let mut scratch = vec![0u32; cap_frames * ch];
+                let mut last = std::time::Instant::now();
+                let mut accum_frames = 0.0f64;
+                while !stop_t.load(Ordering::Relaxed) {
+                    let dt = last.elapsed().as_secs_f64();
+                    last = std::time::Instant::now();
+                    accum_frames += dt * rate;
+                    if accum_frames >= period_frames as f64 {
+                        let want = (accum_frames as usize).min(cap_frames);
+                        accum_frames -= want as f64;
+                        let _ = render_frames(&sh_t, &mut scratch[..want * ch], &mut tap, channels, want);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .expect("spawn bp-silent-render");
+
+        let (container_bits, valid_bits, integer, label) = match device_kind {
+            PcmKind::Integer { valid_bits: 16 } => (16u16, 16u16, true, "16i excl".to_string()),
+            PcmKind::Integer { valid_bits: 24 } => (32u16, 24u16, true, "24i/32 excl".to_string()),
+            PcmKind::Integer { valid_bits } => (32u16, valid_bits as u16, true, "32i excl".to_string()),
+            PcmKind::Float32 | PcmKind::Float64 => (32u16, 32u16, false, "32f excl".to_string()),
+        };
+        let output = OutputFormat {
+            endpoint: endpoint.clone(),
+            sample_rate: source.sample_rate,
+            channels: source.channels,
+            layout: source.layout,
+            container_bits,
+            valid_bits,
+            integer,
+            buffer_frames: cap_frames as u32,
+            label,
+        };
+        let transport = Transport::WasapiExclusivePcm { endpoint: endpoint.clone() };
+        let key = StreamKey {
+            endpoint,
+            transport: transport.clone(),
+            sample_rate: source.sample_rate,
+            channels: source.channels,
+            layout: source.layout,
+            source_kind: source.kind,
+            payload_kind: device_kind,
+            transform: plan.describe(source.kind),
+            out_container_bits: output.container_bits,
+            out_valid_bits: output.valid_bits,
+            out_integer: output.integer,
+            dop: false,
+        };
+        BpStream {
+            _backend: Backend::SilentPaced(SilentPacedHandle { stop, join: Some(join) }),
+            shared,
+            sample_rate: source.sample_rate,
+            channels: source.channels,
+            output,
+            transport,
+            key,
+            plan,
+            requested_device: None,
+            dop: false,
+        }
+    }
+
+    /// Pop up to `want_frames` directly from the active session ring (test timing only).
+    #[cfg(test)]
+    pub(crate) fn pop_one_for_latency_test(&self, want_frames: usize) -> usize {
+        let ch = self.channels.max(1) as usize;
+        let mut scratch = vec![0u32; want_frames * ch];
+        let mut tap = SpectrumTap::new(
+            self.channels,
+            self.plan.device_kind(self.key.source_kind),
+            self.dop,
+            Arc::new(Mutex::new(Vec::new())),
+            crate::spectrum::new_stereo_buf(),
+        );
+        render_frames(&self.shared, &mut scratch, &mut tap, self.channels, want_frames)
+    }
+
     /// Open an output stream on `device_name` (None = system default) for
     /// exactly `source`.
     ///
@@ -3946,6 +4209,20 @@ impl BpStream {
         dop: bool,
         sample_buf: SampleBuf,
         stereo_buf: StereoBuf,
+    ) -> Result<Self, OpenError> {
+        Self::open_with_probe_hint(device_name, source, plan, dop, sample_buf, stereo_buf, true)
+    }
+
+    /// Like [`BpStream::open`], passing `probe_rates_on_fail` to the WASAPI
+    /// opener so intermediate ladder rungs skip the 55-call rate probe on refusal.
+    pub fn open_with_probe_hint(
+        device_name: Option<&str>,
+        source: SourceFormat,
+        plan: PayloadPlan,
+        dop: bool,
+        sample_buf: SampleBuf,
+        stereo_buf: StereoBuf,
+        probe_rates_on_fail: bool,
     ) -> Result<Self, OpenError> {
         let sample_rate = source.sample_rate;
         let channels = source.channels;
@@ -3977,6 +4254,8 @@ impl BpStream {
         let tap = SpectrumTap::new(channels, device_kind, dop, sample_buf, stereo_buf);
 
         #[cfg(not(windows))]
+        let _ = probe_rates_on_fail;
+        #[cfg(not(windows))]
         let (handle, output) = cpal_out::open(
             device_name, device_format, dop, Arc::clone(&shared), tap)?;
         #[cfg(not(windows))]
@@ -3986,8 +4265,15 @@ impl BpStream {
         );
 
         #[cfg(windows)]
-        let (handle, output) = wasapi_out::open(
-            device_name, device_format, order, dop, Arc::clone(&shared), tap)?;
+        let (handle, output) = wasapi_out::open_with_probe(
+            device_name,
+            device_format,
+            order,
+            dop,
+            Arc::clone(&shared),
+            tap,
+            probe_rates_on_fail,
+        )?;
         #[cfg(windows)]
         let (backend, transport) = (
             Backend::Wasapi(handle),
@@ -4112,7 +4398,7 @@ impl BpStream {
     /// construction — there is no multiply anywhere between the decoder and
     /// the device — so a parameter for it would only be a way to express a
     /// state the route cannot be in.
-    pub fn start(&self, prep: Prepared) -> Result<(), state::FailureReason> {
+    pub fn start(&self, mut prep: Prepared) -> Result<(), state::FailureReason> {
         // The slot is held for the whole of this, and the generation turns
         // inside it.
         //
@@ -4123,6 +4409,7 @@ impl BpStream {
         // the slot closes it, and costs nothing: the render side only ever
         // `try_lock`s, so a missed callback here is a track change, which is
         // what `priming` exists to forgive.
+        let _retired;
         let mut slot = match self.shared.session.lock() {
             Ok(g) => g,
             // A poisoned slot means a previous holder panicked while it was
@@ -4136,11 +4423,36 @@ impl BpStream {
         // A new logical session. The bump retires the previous session's
         // fault and stamps every producer spawned below, so a decode thread
         // still unwinding from the last track cannot fault this one.
+        _retired = slot.retired.take();
         let generation = self.shared.begin_generation();
+        let ch = self.channels.max(1) as usize;
         let ring_frames = (self.sample_rate as usize).max(16_384); // ~1 s
-        let (prod, cons) = channel_ring::<u32>(self.channels.max(1) as usize, ring_frames);
+        let (mut prod, cons) = channel_ring::<u32>(ch, ring_frames);
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+
+        // Pre-push `prep.primed` directly into the empty ring before spawning
+        // `bp-decode` so the render thread has real audio available immediately
+        // on its very next poll (0 ms thread-schedule wait, no missed 5 ms tick).
+        let plan = PayloadPlan::from_code(self.shared.plan.load(Ordering::Relaxed));
+        let mut q31_guard = q31::Q31Guard::new();
+        let mut pre_pushed_frames: u64 = 0;
+        if !prep.primed.is_empty()
+            && prep.primed.len().is_multiple_of(ch)
+            && prep.primed.len() / ch <= ring_frames
+        {
+            let mut canon = std::mem::take(&mut prep.primed);
+            if plan == PayloadPlan::Q31 {
+                q31_guard.convert(&mut canon, prep.source.channels);
+                self.shared.note_off_grid(generation, q31_guard.off_grid());
+            }
+            if let Ok(n) = prod.push_frames(&canon) {
+                pre_pushed_frames = n as u64;
+                debug_assert_eq!(n * ch, canon.len(), "empty 1 s ring must fit primed packet");
+            } else {
+                prep.primed = canon;
+            }
+        }
 
         // A fresh session supersedes any gapless queue/boundaries from the last.
         if let Ok(mut g) = self.shared.next.lock() { *g = None; }
@@ -4164,7 +4476,17 @@ impl BpStream {
                 .spawn(move || {
                     let _guard = guard;
                     let logical = _guard.logical_generation();
-                    decode_loop(prep, prod, _guard.done(), stop, shared, generation, logical)
+                    decode_loop_with_state(
+                        prep,
+                        prod,
+                        _guard.done(),
+                        stop,
+                        shared,
+                        generation,
+                        logical,
+                        q31_guard,
+                        pre_pushed_frames,
+                    )
                 })
                 .map_err(|e| state::FailureReason::SessionThreadStart(
                     format!("decode thread could not start: {e}")))?;
@@ -4172,7 +4494,8 @@ impl BpStream {
 
         // `begin_generation` above already stamped and zeroed it.
         // old Session drop signals its thread
-        *slot = Some(Session { generation, cons, decode_done: done, stop });
+        slot.active = Some(Session { generation, cons, decode_done: done, stop });
+        self.shared.pause_wake.wake();
         Ok(())
     }
 
@@ -4184,6 +4507,7 @@ impl BpStream {
     pub fn start_dop(&self, stream: DopFileStream) -> Result<(), state::FailureReason> {
         debug_assert!(self.dop, "start_dop called on a stream not opened with dop=true");
         // Held for the whole of this — see `start`.
+        let _retired;
         let mut slot = match self.shared.session.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -4192,6 +4516,7 @@ impl BpStream {
                 ));
             }
         };
+        _retired = slot.retired.take();
         let generation = self.shared.begin_generation();
         let ring_frames = (self.sample_rate as usize).max(16_384); // ~1 s
         let (prod, cons) = channel_ring::<u32>(self.channels.max(1) as usize, ring_frames);
@@ -4223,7 +4548,8 @@ impl BpStream {
         }
 
         // `begin_generation` above already stamped and zeroed it.
-        *slot = Some(Session { generation, cons, decode_done: done, stop });
+        slot.active = Some(Session { generation, cons, decode_done: done, stop });
+        self.shared.pause_wake.wake();
         Ok(())
     }
 
@@ -4282,7 +4608,10 @@ impl BpStream {
     /// `Release`, so that the renderer's `Acquire` re-read after it has the
     /// session slot cannot see a stale `false` — see `render_frames`.
     pub fn pause(&self)  { self.shared.paused.store(true,  Ordering::Release); }
-    pub fn resume(&self) { self.shared.paused.store(false, Ordering::Release); }
+    pub fn resume(&self) {
+        self.shared.paused.store(false, Ordering::Release);
+        self.shared.pause_wake.wake();
+    }
     pub fn is_paused(&self) -> bool { self.shared.paused.load(Ordering::Relaxed) }
     /// How this session ended. The only thing that may advance a playlist is
     /// `Completion::CleanEof`.
@@ -4294,7 +4623,13 @@ impl BpStream {
         if self.shared.drain_expired() {
             self.shared.expire_drain();
         }
-        self.shared.completion()
+        let state = self.shared.completion();
+        if !matches!(state, Completion::Running) {
+            // Drop outside the guard as well as outside the callback.
+            let retired = self.shared.session.try_lock().ok().and_then(|mut s| s.retired.take());
+            drop(retired);
+        }
+        state
     }
 
     /// Sample-accurate elapsed time within the current session.
@@ -4319,6 +4654,14 @@ impl BpStream {
     /// have — see `Shared::underruns`.
     pub fn underruns(&self) -> u64 {
         self.shared.underruns.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for BpStream {
+    fn drop(&mut self) {
+        let sessions = self.shared.session.lock().ok().map(|mut slot| std::mem::take(&mut *slot));
+        drop(sessions);
+        self.shared.pause_wake.wake();
     }
 }
 
@@ -4521,22 +4864,36 @@ enum PushOutcome {
 /// a `debug_assert`, so a release build with a partial frame would loop forever
 /// pushing zero frames — a silent hang on the decode thread with the render
 /// side priming behind it.
-fn push_frames_all(data: &[u32], prod: &mut FrameProducer<u32>, stop: &AtomicBool) -> PushOutcome {
+fn push_frames_all(
+    data: &[u32],
+    prod: &mut FrameProducer<u32>,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    pause_wake: &PauseWake,
+) -> PushOutcome {
     let ch = prod.channels();
     if !data.len().is_multiple_of(ch) {
         return PushOutcome::Invalid;
     }
     let mut off = 0usize;
     while off < data.len() {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return PushOutcome::Stopped;
         }
         match prod.push_frames(&data[off..]) {
             Err(_) => return PushOutcome::Invalid,
             Ok(0) => {
-                // The ring holds ~1 s, so this thread spends most of its life
-                // here.
-                std::thread::sleep(Duration::from_millis(5));
+                // While paused the render thread does not drain the ring; park
+                // until resume or stop instead of waking every 5 ms.
+                if paused.load(Ordering::Acquire) {
+                    pause_wake.wait_while_paused(paused, stop);
+                } else {
+                    // The ring holds ~1 s, so this thread spends most of its life
+                    // here while playing. 40 ms keeps ~960 ms of buffered headroom
+                    // while cutting wakeups by ~8× (and `wake()` interrupts immediately
+                    // on stop, replace, or drop).
+                    pause_wake.wait_for_space(stop, Duration::from_millis(40));
+                }
             }
             Ok(n) => off += n * ch,
         }
@@ -4622,7 +4979,31 @@ impl Drop for SessionGuard {
         );
     }
 }
+#[cfg_attr(not(test), allow(dead_code))]
 fn decode_loop(
+    prep: Prepared,
+    prod: FrameProducer<u32>,
+    done: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    generation: u64,
+    logical: Arc<AtomicU64>,
+) {
+    decode_loop_with_state(
+        prep,
+        prod,
+        done,
+        stop,
+        shared,
+        generation,
+        logical,
+        q31::Q31Guard::new(),
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_loop_with_state(
     mut prep: Prepared,
     mut prod: FrameProducer<u32>,
     done: Arc<AtomicBool>,
@@ -4633,6 +5014,8 @@ fn decode_loop(
     // gapless rollover so that a panic is reported against the track that was
     // being decoded rather than the one that opened the stream.
     logical: Arc<AtomicU64>,
+    mut guard: q31::Q31Guard,
+    mut frames_pushed: u64,
 ) {
     // The generation this loop may fault. It advances at each gapless
     // rollover, so a fault always lands on the track it happened in and never
@@ -4640,14 +5023,11 @@ fn decode_loop(
     let mut generation = generation;
     let ch = prod.channels();
     let mut canon: Vec<u32> = Vec::new();
-    // Frames pushed into the ring since `start()`, across every gapless track.
-    // A push is FIFO into the ring and then FIFO to the device, so this running
-    // total is exactly the play-time boundary between one track and the next.
-    let mut frames_pushed: u64 = 0;
+    // Frames pushed into the ring since `start()`, across every gapless track
+    // (initialized with any frames pre-pushed synchronously inside `start()`).
     let mut expect = prep.source;
     let plan = PayloadPlan::from_code(shared.plan.load(Ordering::Relaxed));
     let policy = state::OutputPolicy::from_code(shared.policy.load(Ordering::Relaxed));
-    let mut guard = q31::Q31Guard::new();
 
     'track: loop {
         // The packet `prepare` decoded to establish the family is real audio
@@ -4662,7 +5042,7 @@ fn decode_loop(
                 // the whole-track scan to agree.
                 shared.note_off_grid(generation, guard.off_grid());
             }
-            match push_frames_all(&canon, &mut prod, &stop) {
+            match push_frames_all(&canon, &mut prod, &stop, &shared.paused, &shared.pause_wake) {
                 PushOutcome::Pushed => {}
                 PushOutcome::Stopped => return,
                 PushOutcome::Invalid => {
@@ -4760,7 +5140,7 @@ fn decode_loop(
                     );
                 }
             }
-            match push_frames_all(&canon, &mut prod, &stop) {
+            match push_frames_all(&canon, &mut prod, &stop, &shared.paused, &shared.pause_wake) {
                 PushOutcome::Pushed => {}
                 PushOutcome::Stopped => return,
                 PushOutcome::Invalid => {
@@ -4901,7 +5281,7 @@ fn dop_decode_loop(
             if n == 0 {
                 break;
             }
-            match push_frames_all(&payload, &mut prod, &stop) {
+            match push_frames_all(&payload, &mut prod, &stop, &shared.paused, &shared.pause_wake) {
                 PushOutcome::Pushed => {}
                 PushOutcome::Stopped => return,
                 PushOutcome::Invalid => {
@@ -5013,16 +5393,13 @@ pub struct BpSettings {
 fn settings_path(dir: &Path) -> PathBuf { dir.join("bitperfect.json") }
 
 pub fn load_settings(dir: &Path) -> BpSettings {
-    std::fs::read_to_string(settings_path(dir))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    crate::load_settings(&settings_path(dir)).unwrap_or_default()
 }
 
 pub fn save_settings(dir: &Path, s: &BpSettings) {
     let _ = std::fs::create_dir_all(dir);
     if let Ok(json) = serde_json::to_string(s) {
-        let _ = std::fs::write(settings_path(dir), json);
+        let _ = crate::write_atomic(&settings_path(dir), json);
     }
 }
 
@@ -5043,7 +5420,7 @@ mod tests {
         assert_eq!(prod.push_frames(queued).unwrap(), queued.len() / channels);
         let done = Arc::new(AtomicBool::new(false));
         let sh = Shared::new();
-        *sh.session.lock().unwrap() = Some(Session {
+        sh.session.lock().unwrap().active = Some(Session {
             generation: sh.generation(),
             cons,
             decode_done: Arc::clone(&done),
@@ -5094,11 +5471,12 @@ mod tests {
             Completion::Running,
             "a dropout does not end the session"
         );
-        assert!(sh.session.lock().unwrap().is_some());
+        assert!(sh.session.lock().unwrap().active.is_some());
 
         // Short because the track genuinely ended → not a dropout, no fault,
         // and the one terminal state that may advance a playlist.
         let (sh, _prod, done) = staged(&[7; 16], 2);
+        let stop = sh.session.lock().unwrap().active.as_ref().unwrap().stop.clone();
         sh.note_decode_eof(sh.generation());
         done.store(true, Ordering::Release);
         assert_eq!(render_frames(&sh, &mut scratch, &mut t, 2, 32), 8);
@@ -5106,7 +5484,12 @@ mod tests {
         assert_eq!(sh.fault(), fault::NONE);
         assert_eq!(sh.completion(), Completion::CleanEof);
         assert!(sh.completion().may_advance());
-        assert!(sh.session.lock().unwrap().is_none());
+        assert!(sh.session.lock().unwrap().active.is_none());
+        assert_eq!(&scratch[..16], &[7; 16]);
+        assert!(!stop.load(Ordering::Relaxed), "the callback destroyed the session");
+        let retired = sh.session.lock().unwrap().retired.take().unwrap();
+        drop(retired);
+        assert!(stop.load(Ordering::Relaxed));
 
         // The decoder stopped without reaching the end and without saying why.
         // The session is over, and it did not finish — so nothing advances.
@@ -5190,7 +5573,7 @@ mod tests {
             prod.push_frames(&payload).unwrap();
             stream.pause();
             let generation = sh.begin_generation();
-            *sh.session.lock().unwrap() = Some(Session {
+            sh.session.lock().unwrap().active = Some(Session {
                 generation,
                 cons,
                 decode_done: Arc::new(AtomicBool::new(false)),
@@ -5772,7 +6155,7 @@ mod tests {
         let sh = Shared::new();
         let (mut prod, cons) = channel_ring::<u32>(CH, 1 << 17);
         let done = Arc::new(AtomicBool::new(false));
-        *sh.session.lock().unwrap() = Some(Session {
+        sh.session.lock().unwrap().active = Some(Session {
             generation: sh.generation(),
             cons,
             decode_done: Arc::clone(&done),
@@ -7059,7 +7442,7 @@ mod tests {
         // A has 64 frames left; the callback will ask for 256.
         let (mut prod, cons) = channel_ring::<u32>(CH, 4096);
         prod.push_frames(&vec![7u32; 64 * CH]).unwrap();
-        *sh.session.lock().unwrap() = Some(Session {
+        sh.session.lock().unwrap().active = Some(Session {
             generation: a,
             cons,
             decode_done: Arc::new(AtomicBool::new(false)),
@@ -7408,7 +7791,7 @@ mod tests {
         // holding for the whole of the gapless run.
         let (mut prod, cons) = channel_ring::<u32>(2, 4096);
         prod.push_frames(&vec![0u32; 128]).unwrap();
-        *sh.session.lock().unwrap() = Some(Session {
+        sh.session.lock().unwrap().active = Some(Session {
             generation: a,
             cons,
             decode_done: Arc::new(AtomicBool::new(false)),
@@ -8725,7 +9108,7 @@ mod tests {
             // crossing, and the empty ring beyond it.
             let (mut prod, cons) = channel_ring::<u32>(CH, 4096);
             prod.push_frames(&vec![9u32; 128 * CH]).unwrap();
-            *sh.session.lock().unwrap() = Some(Session {
+            sh.session.lock().unwrap().active = Some(Session {
                 generation: a,
                 cons,
                 decode_done: Arc::new(AtomicBool::new(false)),
@@ -9217,7 +9600,7 @@ mod tests {
             crate::spectrum::new_stereo_buf(),
         );
         let mut scratch = vec![0u32; 512 * ch];
-        *shared.session.lock().unwrap() = Some(Session {
+        shared.session.lock().unwrap().active = Some(Session {
             generation: shared.generation(),
             cons,
             decode_done: Arc::clone(&done),
@@ -9314,7 +9697,7 @@ mod tests {
         // is why the generation is opened first.
         let generation = sh.begin_generation();
         let (_prod, cons) = channel_ring::<u32>(2, 4096);
-        *sh.session.lock().unwrap() = Some(Session {
+        sh.session.lock().unwrap().active = Some(Session {
             generation,
             cons,
             decode_done: Arc::new(AtomicBool::new(false)),
@@ -9371,7 +9754,7 @@ mod tests {
         let data = vec![7u32; 64];
         prod.push_frames(&data).unwrap();
         let done = Arc::new(AtomicBool::new(true));
-        *sh.session.lock().unwrap() = Some(Session {
+        sh.session.lock().unwrap().active = Some(Session {
             generation: sh.generation(),
             cons,
             decode_done: Arc::clone(&done),
@@ -9447,7 +9830,7 @@ mod tests {
         assert!(!sh.backend_dead.load(Ordering::Acquire));
         assert_eq!(sh.completion(), Completion::Running);
 
-        sh.mark_backend_dead();
+        sh.mark_backend_exited(false);
         assert!(sh.backend_dead.load(Ordering::Acquire), "reuse is refused");
         assert!(
             sh.completion().is_over(),
@@ -9458,6 +9841,40 @@ mod tests {
             "and a dead backend is not a track that finished"
         );
         assert_eq!(sh.completion().failure(), Some(fault::BACKEND_DEAD));
+    }
+
+    #[test]
+    fn an_orderly_backend_close_refuses_reuse_and_preserves_completion() {
+        for (expected, action) in [
+            (Completion::Running, TickAction::Nothing),
+            (Completion::CleanEof, TickAction::Advance),
+        ] {
+            let sh = Shared::new();
+            let generation = sh.generation();
+            if expected == Completion::CleanEof {
+                sh.finish_clean(generation);
+            }
+
+            sh.mark_backend_exited(true);
+
+            assert!(sh.backend_dead.load(Ordering::Acquire), "reuse is refused");
+            assert_eq!(sh.generation(), generation);
+            assert_eq!(sh.fault(), fault::NONE, "the close log must stay clean");
+            assert_eq!(sh.completion(), expected);
+            assert_eq!(on_completion(sh.completion(), false), action);
+        }
+    }
+
+    #[test]
+    fn an_orderly_backend_close_preserves_an_existing_write_failure() {
+        let sh = Shared::new();
+        sh.fail_now(fault::BACKEND_WRITE);
+        sh.mark_backend_exited(true);
+
+        assert!(sh.backend_dead.load(Ordering::Acquire));
+        assert_eq!(sh.fault(), fault::BACKEND_WRITE);
+        assert_eq!(sh.completion().failure(), Some(fault::BACKEND_WRITE));
+        assert_eq!(on_completion(sh.completion(), false), TickAction::Halt(fault::BACKEND_WRITE));
     }
 
     /// A failure outranks a drain.
@@ -10051,5 +10468,205 @@ mod tests {
         let e = format::exact_candidates(PcmKind::Float64, false).unwrap_err();
         assert!(e.contains("64-bit float"), "{e}");
         assert!(!OpenError::config(e).is_device_limitation());
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn thread_context_switches(pid: u32, tid: u32) -> Option<u32> {
+        use std::ffi::c_void;
+        type NtQueryFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+        }
+        unsafe {
+            let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+            let fp = GetProcAddress(ntdll, b"NtQuerySystemInformation\0".as_ptr());
+            if fp.is_null() {
+                return None;
+            }
+            let query: NtQueryFn = std::mem::transmute(fp);
+            let mut size = 1024 * 1024u32;
+            let mut buf: Vec<u8>;
+            loop {
+                buf = vec![0u8; size as usize];
+                let mut ret = 0u32;
+                let st = query(5, buf.as_mut_ptr() as *mut c_void, size, &mut ret);
+                if st == 0 {
+                    break;
+                }
+                size = size.saturating_mul(2).max(ret.saturating_add(65536));
+                if size > 64 * 1024 * 1024 {
+                    return None;
+                }
+            }
+            let mut off = 0usize;
+            loop {
+                let next = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?) as usize;
+                let nthreads = u32::from_le_bytes(buf[off + 4..off + 8].try_into().ok()?) as usize;
+                let p = u64::from_le_bytes(buf[off + 0x50..off + 0x58].try_into().ok()?) as u32;
+                if p == pid {
+                    let mut toff = off + 0x100;
+                    for _ in 0..nthreads {
+                        let t_tid = u64::from_le_bytes(buf[toff + 0x30..toff + 0x38].try_into().ok()?) as u32;
+                        let cs = u32::from_le_bytes(buf[toff + 0x40..toff + 0x44].try_into().ok()?);
+                        if t_tid == tid {
+                            return Some(cs);
+                        }
+                        toff += 0x50;
+                    }
+                    return None;
+                }
+                if next == 0 {
+                    return None;
+                }
+                off += next;
+            }
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn r2_15_paused_decode_thread_does_not_wake_every_5ms() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+            fn timeEndPeriod(period: u32) -> u32;
+        }
+
+        // Match WASAPI's 1 ms timer resolution while measuring wakeups.
+        unsafe { timeBeginPeriod(1); }
+        struct TimerGuard;
+        impl Drop for TimerGuard {
+            fn drop(&mut self) { unsafe { timeEndPeriod(1); } }
+        }
+        let _tg = TimerGuard;
+
+        let pid = std::process::id();
+
+        // ── 1. PCM push_frames_all ──
+        let (mut prod, mut cons) = frame_ring::channel_ring::<u32>(2, 64);
+        // Pre-fill ring completely so decode thread hits Ok(0).
+        let filler = vec![0x1111_1111u32; 64 * 2];
+        assert_eq!(prod.push_frames(&filler).unwrap(), 64);
+        let payload: Vec<u32> = (0..128u32).map(|i| 0x2000_0000 + i).collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(true));
+        let pause_wake = Arc::new(PauseWake::new());
+        let stop_t = Arc::clone(&stop);
+        let paused_t = Arc::clone(&paused);
+        let wake_t = Arc::clone(&pause_wake);
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let payload_t = payload.clone();
+        let j = std::thread::spawn(move || {
+            let _ = tid_tx.send(unsafe { GetCurrentThreadId() });
+            let out = push_frames_all(&payload_t, &mut prod, &stop_t, &paused_t, &wake_t);
+            let _ = done_tx.send((out, std::time::Instant::now()));
+        });
+        let tid = tid_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let c0 = thread_context_switches(pid, tid).expect("c0");
+        let t0 = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(500));
+        let dt = t0.elapsed().as_secs_f64();
+        let c1 = thread_context_switches(pid, tid).expect("c1");
+        let pcm_wakeups_per_s = (c1.saturating_sub(c0)) as f64 / dt;
+
+        // Measure resume latency: unpause, wake decode thread, drain ring, and time
+        // how fast the decode thread resumes pushing the next batch.
+        let mut sink = vec![0u32; 64 * 2];
+        let t_res = std::time::Instant::now();
+        paused.store(false, Ordering::Release);
+        pause_wake.wake();
+        assert_eq!(cons.pop_frames(&mut sink, 64), 64);
+        let mut first_push_lat = None;
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            let n = cons.pop_frames(&mut sink, 64);
+            if n > 0 {
+                if first_push_lat.is_none() {
+                    first_push_lat = Some(t_res.elapsed());
+                }
+                got.extend_from_slice(&sink[..n * 2]);
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        let (outcome, _) = done_rx.recv().unwrap();
+        j.join().unwrap();
+        assert_eq!(outcome, PushOutcome::Pushed);
+        assert_eq!(got, payload);
+        eprintln!(
+            "[r2_15] PCM paused wakeups: {:.1}/s (delta={} in {:.3}s), resume_push_lat={:.3} ms",
+            pcm_wakeups_per_s, c1.saturating_sub(c0), dt,
+            first_push_lat.unwrap().as_secs_f64() * 1e3
+        );
+
+        // ── 2. Native DSD feed_loop ──
+        let dsf_bytes = crate::dsd::tests::make_dsf(
+            2, 2_822_400, 1, 4096 * 8 * 4, 4096,
+            &vec![vec![vec![0x55u8; 4096], vec![0xAAu8; 4096]]; 4],
+            None,
+        );
+        let dsf_path = std::env::temp_dir().join(format!("moosik-r2-15-{pid}.dsf"));
+        std::fs::write(&dsf_path, &dsf_bytes).unwrap();
+        let reader = crate::dsd::open_reader(&dsf_path).unwrap();
+        let (mut dprod, mut dcons) = frame_ring::channel_ring::<u8>(2, 128);
+        let dfill = vec![0x69u8; 128 * 2];
+        assert_eq!(dprod.push_frames(&dfill).unwrap(), 128);
+        let ddone = Arc::new(AtomicBool::new(false));
+        let deof = Arc::new(AtomicBool::new(false));
+        let dstop = Arc::new(AtomicBool::new(false));
+        let dpaused = Arc::new(AtomicBool::new(true));
+        let dwake = Arc::new(PauseWake::new());
+        let dstop_t = Arc::clone(&dstop);
+        let dpaused_t = Arc::clone(&dpaused);
+        let dwake_t = Arc::clone(&dwake);
+        let dstatus = Arc::new(native_dsd::FeedStatus::new());
+        let dgen = dstatus.begin_generation();
+        let (dtid_tx, dtid_rx) = std::sync::mpsc::channel();
+        let dj = std::thread::spawn(move || {
+            let _ = dtid_tx.send(unsafe { GetCurrentThreadId() });
+            let _ = native_dsd::feed_loop(reader, false, dprod, ddone, deof, dstop_t, dstatus, dgen, dpaused_t, dwake_t);
+        });
+        let dtid = dtid_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let dc0 = thread_context_switches(pid, dtid).expect("dc0");
+        let dt0 = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(500));
+        let ddt = dt0.elapsed().as_secs_f64();
+        let dc1 = thread_context_switches(pid, dtid).expect("dc1");
+        let dsd_wakeups_per_s = (dc1.saturating_sub(dc0)) as f64 / ddt;
+
+        // Verify DSD resume wakes cleanly and pushes frames promptly.
+        let mut dsink = vec![0u8; 128 * 2];
+        let t_dres = std::time::Instant::now();
+        dpaused.store(false, Ordering::Release);
+        dwake.wake();
+        assert_eq!(dcons.pop_frames(&mut dsink, 128), 128);
+        let dsd_resume_lat = loop {
+            if dcons.pop_frames(&mut dsink, 64) > 0 {
+                break t_dres.elapsed();
+            }
+            assert!(t_dres.elapsed() < Duration::from_secs(2), "DSD feeder did not resume");
+            std::thread::yield_now();
+        };
+        dstop.store(true, Ordering::Release);
+        dwake.wake();
+        dj.join().unwrap();
+        let _ = std::fs::remove_file(&dsf_path);
+        eprintln!(
+            "[r2_15] Native DSD paused wakeups: {:.1}/s (delta={} in {:.3}s), resume_push_lat={:.3} ms",
+            dsd_wakeups_per_s, dc1.saturating_sub(dc0), ddt,
+            dsd_resume_lat.as_secs_f64() * 1e3
+        );
+
+        assert!(pcm_wakeups_per_s < 5.0, "PCM decode thread woke {pcm_wakeups_per_s:.1}/s while paused");
+        assert!(dsd_wakeups_per_s < 5.0, "DSD feed thread woke {dsd_wakeups_per_s:.1}/s while paused");
     }
 }

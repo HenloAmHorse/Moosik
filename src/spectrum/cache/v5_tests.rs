@@ -81,8 +81,7 @@ fn a_compact_header_is_checked_like_a_plain_one() {
 #[test]
 fn only_twelve_bit_rows_are_written_compact() {
     let f = rows(300, 16, 4);
-    assert!(!compact(), "the compact setting is off unless a user turns it on");
-    assert_eq!(f.to_bytes_with(b"r", None), f.to_v4_with(b"r"));
+    assert_eq!(f.to_bytes_as(b"r", None, false), f.to_v4_with(b"r"));
     // Stated on: the compact form where it is smaller, the plain one where
     // the plane is too small to pay for the compact form's tables.
     let big = rows(3000, 128, 5);
@@ -111,19 +110,58 @@ fn compact_coding_keeps_to_the_thread_budget() {
         gpu_calib::set_workers(budget);
         // The setter holds a budget to the machine's cores.
         let want = gpu_calib::workers();
-        calls().retain(|c| c.0 != me);
-        let bytes = left.to_bytes_as(b"r", Some(&mix), true);
-        assert!(is_compact(&bytes), "budget {budget}: setup: not written compact");
-        assert_eq!(decode_with_reference(&bytes, 128, 2048, Limits::default(), Some(&mix)).as_ref(), Ok(&left), "budget {budget}");
-        let mine: Vec<_> = calls().iter().filter(|c| c.0 == me).copied().collect();
-        assert!(mine.len() >= 4, "budget {budget}: setup: {} parallel sections seen", mine.len());
-        for (_, peak, pool, stray) in &mine {
-            assert_eq!(*stray, 0, "budget {budget}: work ran off the analysis pool");
-            assert_eq!(*pool, want, "budget {budget}: a pool of {pool} threads ran it");
-            assert!(*peak <= want, "budget {budget}: {peak} pieces at once");
+        // A busy machine can run two pieces one after the other: try again
+        // (every attempt is checked) until some overlap shows the limit held.
+        let mut overlapped = want == 1;
+        let mut bytes = Vec::new();
+        for _ in 0..20 {
+            calls().retain(|c| c.0 != me);
+            bytes = left.to_bytes_as(b"r", Some(&mix), true);
+            assert!(is_compact(&bytes), "budget {budget}: setup: not written compact");
+            assert_eq!(decode_with_reference(&bytes, 128, 2048, Limits::default(), Some(&mix)).as_ref(), Ok(&left), "budget {budget}");
+            let mine: Vec<_> = calls().iter().filter(|c| c.0 == me).copied().collect();
+            assert!(mine.len() >= 4, "budget {budget}: setup: {} parallel sections seen", mine.len());
+            for (_, peak, pool, stray) in &mine {
+                assert_eq!(*stray, 0, "budget {budget}: work ran off the analysis pool");
+                assert_eq!(*pool, want, "budget {budget}: a pool of {pool} threads ran it");
+                assert!(*peak <= want, "budget {budget}: {peak} pieces at once");
+            }
+            overlapped |= mine.iter().any(|c| c.1 > 1);
+            if overlapped {
+                break;
+            }
         }
-        assert!(want == 1 || mine.iter().any(|c| c.1 > 1), "budget {budget}: setup: nothing overlapped, so the limit was not exercised");
+        assert!(overlapped, "budget {budget}: setup: nothing overlapped in 20 tries, so the limit was not exercised");
         files.push(bytes);
     }
     assert!(files.windows(2).all(|w| w[0] == w[1]), "the bytes depend on the budget");
+}
+
+/// A coarse (YouTube) analysis: codes round to the step, within half of it,
+/// never past the top; Mix and channels at different steps read back exactly
+/// as shown, much smaller; and a plane of another step is not taken as its
+/// reference.
+#[test]
+fn a_coarse_analysis_reads_back_as_shown_and_smaller() {
+    let exact = rows(3000, 128, 2);
+    let mut mix = exact.clone();
+    mix.coarsen(6);
+    let exact_u16 = exact.storage.to_vec_u16();
+    let mix_u16 = mix.storage.to_vec_u16();
+    assert!(exact_u16.iter().zip(&mix_u16).all(|(&a, &b)| (a as i32 - b as i32).abs() <= 32 && b % 64 == 0 && b <= 4095));
+    let mut left = rows(3000, 128, 3);
+    left.coarsen(7);
+    let m = mix.to_bytes_as(&[], None, false);
+    let l = left.to_bytes_as(&[], Some(&mix), false);
+    assert!(is_compact(&m) && is_compact(&l), "coarse planes are always compact");
+    assert!(m.len() * 2 < exact.to_v5_with(&[], None).unwrap().len());
+    let back = decode(&m, 128, 2048).unwrap();
+    assert_eq!(back, mix);
+    let lim = Limits::default();
+    assert_eq!(decode_with_reference(&l, 128, 2048, lim, Some(&back)).as_ref(), Ok(&left));
+    // The same Mix codes read from a plain file still serve as the reference.
+    let plain = decode(&mix.to_v4(), 128, 2048).unwrap();
+    assert_eq!(decode_with_reference(&l, 128, 2048, lim, Some(&plain)).unwrap().storage.to_vec_u16(), left.storage.to_vec_u16());
+    // An exact Mix is not that reference.
+    assert_eq!(decode_with_reference(&l, 128, 2048, lim, Some(&exact)), Err(CacheError::NeedsReference));
 }

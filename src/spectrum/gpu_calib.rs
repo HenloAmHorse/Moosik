@@ -1621,6 +1621,9 @@ fn invalidate() {
     if let Ok(mut init) = INIT.lock() {
         *init = Init::Idle;
     }
+    if let Ok(mut cached) = CACHED_ON_DISK.lock() {
+        *cached = None;
+    }
 }
 
 /// Time the *convolution pipeline* on the device against the same work across
@@ -2283,11 +2286,68 @@ pub fn flush() {
 /// panel was opened on an un-probed machine, which looked like a hang rather
 /// than a measurement. The warm-up thread does the work; the panel only ever
 /// reports what is already known.
+/// Cached calibration loaded from disk at startup without initializing Vulkan/wgpu.
+/// Once an actual GPU analysis runs (`ensure_current`), `STATE` takes over and
+/// verifies the live adapter key.
+static CACHED_ON_DISK: Mutex<Option<Stored>> = Mutex::new(None);
+
+/// Try to satisfy startup `warm()` from an already-probed `gpu_calibration_v2.json`
+/// without creating a wgpu/Vulkan instance (~50 MiB driver RAM, ~350-500 ms).
+/// Returns `true` if a matching, probed calibration was loaded from disk.
+fn try_warm_from_disk_cache() -> bool {
+    let p = path();
+    let Ok(text) = std::fs::read_to_string(&p) else { return false };
+    let Ok(stored) = serde_json::from_str::<Stored>(&text) else { return false };
+    if !stored.probed
+        || stored.key.schema != SCHEMA
+        || stored.key.producer != PRODUCER
+        || stored.key.cores != core_count()
+        || stored.key.workers != workers()
+        || stored.key.adapter.is_empty()
+        || !stored.sizes.values().all(|v| v.is_sane())
+    {
+        return false;
+    }
+    let n = stored.sizes.len();
+    let adapter = stored.key.adapter.clone();
+    if let Ok(mut g) = CACHED_ON_DISK.lock() {
+        *g = Some(stored);
+    }
+    DEVICE.store(1, std::sync::atomic::Ordering::Release);
+    crate::mlog!(
+        "gpu     cached calibration loaded ({adapter}, {n} size(s); Vulkan init deferred until GPU analysis)"
+    );
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn warm_startup_for_test() -> bool {
+    try_warm_from_disk_cache()
+}
+
 pub fn describe() -> Vec<String> {
     match STATE.try_lock() {
         Ok(g) => match g.as_ref() {
             Some(c) => describe_calibration(c),
-            None => vec!["  (not measured yet)".into()],
+            None => match CACHED_ON_DISK.try_lock() {
+                Ok(cg) => match cg.as_ref() {
+                    Some(stored) => {
+                        let tmp = Calib {
+                            stored: stored.clone(),
+                            generation: 0,
+                            path: path(),
+                            dirty: false,
+                            last_save: None,
+                            save_failed: false,
+                        };
+                        let mut out = describe_calibration(&tmp);
+                        out.push("  (cached on disk — GPU driver deferred until analysis)".into());
+                        out
+                    }
+                    None => vec!["  (not measured yet)".into()],
+                },
+                Err(_) => vec!["  (not measured yet)".into()],
+            },
         },
         Err(_) => vec!["  (measuring…)".into()],
     }
@@ -2341,6 +2401,9 @@ fn describe_calibration(c: &Calib) -> Vec<String> {
 /// The probe half runs through `install`, so it happens on the pool the
 /// analyses will use and under the identity they will be keyed by.
 pub fn warm() {
+    if try_warm_from_disk_cache() {
+        return;
+    }
     std::thread::Builder::new()
         .name("moosik-gpu-warm".into())
         .spawn(|| {

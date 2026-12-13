@@ -170,7 +170,7 @@ fn shot_ui(h: &mut Harness<'_>, dir: &std::path::Path, name: &str) {
 fn library_screens() {
     let dir = PathBuf::from(std::env::var("MOOSIK_SHOTS").expect("set MOOSIK_SHOTS"));
     let music = PathBuf::from(std::env::var("MOOSIK_MUSIC").expect("set MOOSIK_MUSIC"));
-    let lib = crate::library::Library { folders: vec![music], songs: Vec::new() };
+    let lib = crate::library::Library { tags: crate::library::TAGS, folders: vec![music], songs: Vec::new() };
     crate::library::save(&crate::moosik_dir(), &lib).unwrap();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1300.0, 860.0))
@@ -554,9 +554,9 @@ fn play_similar_builds_a_queue() {
     let fx = PathBuf::from(std::env::var("MOOSIK_FIXTURES").expect("set MOOSIK_FIXTURES"));
     let song = |n: &str, genre: &str| crate::library::Song {
         path: fx.join(format!("{n}.flac")), size: 1, mtime: 1, title: n.into(), artist: format!("Artist {n}"), album: format!("Album {n}"),
-        album_artist: None, year: Some(2000), genre: Some(genre.into()), track: None, seconds: None, added: 0,
+        album_artist: None, year: Some(2000), genre: Some(genre.into()), disc: None, track: None, seconds: None, added: 0,
     };
-    let lib = crate::library::Library { folders: vec![fx.clone()], songs: vec![song("01", "Pop"), song("02", "Rock"), song("03", "Pop"), song("04", "Pop")] };
+    let lib = crate::library::Library { tags: crate::library::TAGS, folders: vec![fx.clone()], songs: vec![song("01", "Pop"), song("02", "Rock"), song("03", "Pop"), song("04", "Pop")] };
     crate::library::save(&crate::moosik_dir(), &lib).unwrap();
     let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| crate::MoosikApp::new(cc));
     h.run_steps(3);
@@ -675,9 +675,9 @@ fn on_this_day_screen() {
     let m = crate::moosik_dir();
     let (y, mo, d, _) = crate::wrapped::local_now();
     let song = crate::library::Song { path: fx.join("01.flac"), size: 1, mtime: 1, title: "Morning Static".into(), artist: "Lumen Drift".into(),
-        album: "Paper Harbors".into(), album_artist: None, year: None, genre: None, track: None, seconds: Some(90.0), added: 0 };
+        album: "Paper Harbors".into(), album_artist: None, year: None, genre: None, disc: None, track: None, seconds: Some(90.0), added: 0 };
     // The fixtures' own 01.flac is tagged Morning Static by Lumen Drift, so the startup rescan keeps the match.
-    crate::library::save(&m, &crate::library::Library { folders: vec![fx.clone()], songs: vec![song] }).unwrap();
+    crate::library::save(&m, &crate::library::Library { tags: crate::library::TAGS, folders: vec![fx.clone()], songs: vec![song] }).unwrap();
     crate::wrapped::log(&m, &crate::wrapped::Listen { t: 0, at: (y - 1, mo, d, 21), artist: "Lumen Drift".into(), title: "Morning Static".into(),
         album: "Paper Harbors".into(), secs: 90.0 });
     let mut h = Harness::builder().with_size(egui::vec2(1300.0, 860.0)).wgpu().build_eframe(|cc| crate::MoosikApp::new(cc));
@@ -703,10 +703,11 @@ fn big_album_wall_frame_cost() {
     let n: u32 = std::env::var("MOOSIK_WALL_SONGS").ok().and_then(|s| s.parse().ok()).unwrap_or(20_000);
     let songs = (0..n).map(|i| crate::library::Song {
         path: PathBuf::from(format!("Z:/none/{i}.flac")), size: 1, mtime: 1, title: format!("Song {i}"), artist: format!("Artist {}", i / 200),
-        album: format!("Album {}", i / 12), album_artist: None, year: Some(2000), genre: Some("Rock".into()), track: Some(i % 12), seconds: Some(200.0), added: 0,
+        album: format!("Album {}", i / 12), album_artist: None, year: Some(2000), genre: Some("Rock".into()), disc: None, track: Some(i % 12), seconds: Some(200.0), added: 0,
     }).collect();
-    let mut h = Harness::builder().with_size(egui::vec2(1300.0, 860.0)).build_eframe(|cc| crate::MoosikApp::new(cc));
-    h.state_mut().use_library(crate::library::Library { folders: vec![m.clone()], songs });
+    // Tall: the Look tab has grown, and the Library sliders sit near its end.
+    let mut h = Harness::builder().with_size(egui::vec2(1300.0, 2400.0)).build_eframe(|cc| crate::MoosikApp::new(cc));
+    h.state_mut().use_library(crate::library::Library { tags: crate::library::TAGS, folders: vec![m.clone()], songs });
     h.run_steps(3);
     try_click(&mut h, "Library");
     h.run_steps(3);
@@ -735,10 +736,10 @@ fn big_album_wall_screen() {
     let dir = PathBuf::from(std::env::var("MOOSIK_SHOTS").expect("set MOOSIK_SHOTS"));
     let songs = (0..600u32).map(|i| crate::library::Song {
         path: PathBuf::from(format!("Z:/none/{i}.flac")), size: 1, mtime: 1, title: format!("Song {i}"), artist: format!("Artist {}", i / 60),
-        album: format!("Album {}", i / 12), album_artist: None, year: Some(2000), genre: Some("Rock".into()), track: Some(i % 12), seconds: Some(200.0), added: 0,
+        album: format!("Album {}", i / 12), album_artist: None, year: Some(2000), genre: Some("Rock".into()), disc: None, track: Some(i % 12), seconds: Some(200.0), added: 0,
     }).collect();
     let mut h = Harness::builder().with_size(egui::vec2(1300.0, 860.0)).wgpu().build_eframe(|cc| crate::MoosikApp::new(cc));
-    h.state_mut().use_library(crate::library::Library { folders: vec![crate::moosik_dir()], songs });
+    h.state_mut().use_library(crate::library::Library { tags: crate::library::TAGS, folders: vec![crate::moosik_dir()], songs });
     h.run_steps(3);
     try_click(&mut h, "Library");
     h.run_steps(3);
@@ -911,10 +912,11 @@ fn bar_fx_screen() {
 fn library_size_sliders_reach_the_library() {
     let songs = (0..24u32).map(|i| crate::library::Song {
         path: PathBuf::from(format!("Z:/none/{i}.flac")), size: 1, mtime: 1, title: format!("Song {i}"), artist: "Artist".into(),
-        album: format!("Album {}", i / 12), album_artist: None, year: Some(2000), genre: Some("Rock".into()), track: Some(i % 12), seconds: Some(200.0), added: 0,
+        album: format!("Album {}", i / 12), album_artist: None, year: Some(2000), genre: Some("Rock".into()), disc: None, track: Some(i % 12), seconds: Some(200.0), added: 0,
     }).collect();
-    let mut h = Harness::builder().with_size(egui::vec2(1300.0, 860.0)).build_eframe(|cc| crate::MoosikApp::new(cc));
-    h.state_mut().use_library(crate::library::Library { folders: vec![crate::moosik_dir()], songs });
+    // Tall: the Look tab has grown with r7/r8 switches, and the Library sliders sit near its end.
+    let mut h = Harness::builder().with_size(egui::vec2(1300.0, 1500.0)).build_eframe(|cc| crate::MoosikApp::new(cc));
+    h.state_mut().use_library(crate::library::Library { tags: crate::library::TAGS, folders: vec![crate::moosik_dir()], songs });
     h.run_steps(3);
     try_click(&mut h, "Library");
     h.run_steps(3);
@@ -928,13 +930,28 @@ fn library_size_sliders_reach_the_library() {
     assert!((w1 - 300.0).abs() < 1.0, "tile {w0} -> {w1}");
     // Now the way the owner does it: Settings → Look, drag the slider.
     h.state_mut().appearance.visual.album_tile = 150.0;
+    // Still: nothing may slide between finding the slider and pressing it.
+    h.state_mut().appearance.visual.animations = false;
     try_click(&mut h, "All controls");
     h.state_mut().appearance.visual.settings_tab = 1;
     h.run_steps(5);
-    let found: Vec<String> = h.query_all_by(|n| n.label().is_some_and(|l| l.contains("album tiles"))).map(|n| format!("{:?} {:?} {:?}", n.role(), n.label(), n.bounding_box())).collect();
-    eprintln!("NODES {found:?}");
-    let b = h.query_all_by(|n| n.label().is_some_and(|l| l.contains("album tiles"))).next().expect("slider").bounding_box().expect("bounds");
+    // The Look tab is long now: bring the slider into the drawer's view, as a
+    // settings search result does (a widget scrolled out of view takes no drag).
+    h.state_mut().shell.spot_setting_for_test("Album tile size");
+    h.run_steps(20);
+    // AccessKit lists controls below the scroll area's clip rect too.
+    // Bring the slider into view before sending pointer events to it.
+    let b = h.query_all_by(|n| n.role() == egui::accesskit::Role::Slider && n.label().is_some_and(|label| label == "Album tile size")).next().expect("slider").bounding_box().expect("bounds");
+    let anchor = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, 520.0);
+    let dy = anchor.y - ((b.y0 + b.y1) / 2.0) as f32;
+    h.input_mut().events.push(egui::Event::PointerMoved(anchor));
+    h.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, dy), modifiers: Default::default(),
+    });
+    h.run_steps(20);
+    let b = h.query_all_by(|n| n.role() == egui::accesskit::Role::Slider && n.label().is_some_and(|label| label == "Album tile size")).next().expect("slider").bounding_box().expect("bounds");
     let y = ((b.y0 + b.y1) / 2.0) as f32;
+    assert!((100.0..780.0).contains(&y), "slider still outside the settings viewport at y={y}");
     let (x0, x1) = (b.x0 as f32 + 8.0, b.x0 as f32 + 90.0);
     let press = |pressed: bool, x: f32| egui::Event::PointerButton { pos: egui::pos2(x, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(x0, y)));
@@ -947,4 +964,10 @@ fn library_size_sliders_reach_the_library() {
     h.run_steps(3);
     eprintln!("AFTER DRAG album_tile = {}", h.state().appearance.visual.album_tile);
     assert!(h.state().appearance.visual.album_tile > 200.0);
+    // Leave the shared test profile clean so other tests don't load animations=false.
+    let v = &mut h.state_mut().appearance.visual;
+    v.animations = true;
+    v.album_tile = crate::shell::VisualSettings::default().album_tile;
+    v.settings_tab = 0;
+    crate::save_appearance(&crate::moosik_dir(), &h.state().appearance);
 }

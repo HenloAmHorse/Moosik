@@ -33,7 +33,9 @@ pub(crate) struct HeadphoneEq {
     status: String,
     /// Moosik's EQ when "Use in Moosik" was pressed: the answer goes in only
     /// onto that EQ, never over a change made while autoeq.app answered.
-    asked: Option<(Vec<EqBand>, f32, bool)>,
+    /// With it, how many track loads had run: a track change meanwhile
+    /// moves the baseline to the EQ that track loaded.
+    asked: Option<((Vec<EqBand>, f32, bool), u64)>,
 }
 
 /// autoeq.app's parametric EQ for Moosik, kept for next time; else the one
@@ -101,7 +103,7 @@ impl MoosikApp {
                 String::new()
             }
             Done::List(Err(e)) => format!("AutoEq's headphone list could not be loaded: {e}"),
-            Done::Used(Ok((name, _, _, _))) if asked != Some(self.eq_now()) => {
+            Done::Used(Ok((name, _, _, _))) if !asked.is_some_and(|a| self.eq_unchanged_since(a)) => {
                 format!("The EQ was changed while autoeq.app was answering, so {name} was not put in. Use in Moosik puts it in now.")
             }
             Done::Used(Ok((name, preamp, bands, note))) => {
@@ -124,10 +126,126 @@ impl MoosikApp {
         self.shell.heq.status = status;
     }
 
+    /// Whether the EQ is on but bit-perfect output bypasses it.
+    fn eq_bypassed(&self) -> bool {
+        self.spectrum_window.eq_enabled() && self.engine.as_ref().is_some_and(|e| e.on_bp_stream())
+    }
+
+    /// The header's EQ chip: what is in the EQ, and a menu of recently used
+    /// settings, the switch, and the AutoEq search.
+    /// `compact`: the header is short of room; the chip says only on or off.
+    pub(super) fn eq_chip(&mut self, ui: &mut egui::Ui, tok: &Tokens, compact: bool) {
+        let on = self.spectrum_window.eq_enabled();
+        let bypassed = on && self.engine.as_ref().is_some_and(|e| e.on_bp_stream());
+        let name_owned = if on { self.spectrum_window.eq_preset_name().map(str::to_owned) } else { None };
+        let amber = Color32::from_rgb(0xe0, 0x9a, 0x20);
+        let fg = if bypassed { amber } else if on { tok.ink } else { tok.dim };
+        let text = eq_chip_text(name_owned.as_deref(), on, bypassed, compact);
+        let hint = if bypassed { "Bit-perfect output is on, so the EQ is not applied" } else { "Headphone EQ: recently used settings and AutoEq" };
+        let chip = if self.appearance.visual.vector_icons {
+            // The same words, the headphones and the chevron drawn.
+            let words = text.trim_start_matches("🎧 ").trim_end_matches("  ▾");
+            icon_chip(ui, Some(Icon::Headphones), words, egui::FontId::proportional(11.5), fg, tok.chip)
+        } else {
+            ui.add(egui::Button::new(RichText::new(text.as_str()).size(11.5).color(fg))
+                .fill(tok.chip).stroke(Stroke::new(1.0, with_alpha(fg, 0.35))).corner_radius(7))
+        };
+        let chip = chip
+            .on_hover_ui(|ui| {
+                // The chip may have shortened the name: the whole of it here.
+                if let Some(n) = &name_owned {
+                    ui.label(RichText::new(n.trim_end_matches(" · AutoEq")).strong());
+                }
+                ui.label(hint);
+            })
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let pid = Id::new("shell_eq_menu");
+        if chip.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(pid));
+        }
+        egui::popup_below_widget(ui, pid, &chip, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            ui.set_min_width(260.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("EQ").strong().size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(on, if on { "On" } else { "Off" }).clicked() {
+                        self.spectrum_window.set_eq_enabled(!on);
+                    }
+                });
+            });
+            if bypassed {
+                let why = if self.dsd_active() { "DSD plays on its own route, so the EQ is not applied." } else { "Bit-perfect output is on, so the EQ is not applied." };
+                ui.label(RichText::new(why).size(11.5).color(amber));
+                if self.appearance.eq_bypass_note_hidden && ui.small_button("Show the note again").clicked() {
+                    self.appearance.eq_bypass_note_hidden = false;
+                    save_appearance(&moosik_dir(), &self.appearance);
+                }
+            }
+            ui.separator();
+            let recent = self.spectrum_window.recent_presets();
+            if recent.is_empty() {
+                ui.label(RichText::new("Settings you use appear here.").size(11.5).color(tok.dim));
+            }
+            for (id, n) in recent {
+                let current = on && name_owned.as_deref() == Some(n.as_str());
+                if ui.selectable_label(current, n.trim_end_matches(" · AutoEq")).clicked() {
+                    self.spectrum_window.use_global_preset(id);
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            }
+            ui.separator();
+            if ui.button("Find your headphones (AutoEq)…").clicked() {
+                self.shell.heq.open = true;
+                ui.memory_mut(|m| m.close_popup());
+            }
+        });
+    }
+
+    /// A strip under the header while the EQ is on but bit-perfect output
+    /// bypasses it; folds away until asked for again from the EQ chip.
+    pub(super) fn eq_bypass_note(&mut self, ctx: &egui::Context) {
+        if self.appearance.eq_bypass_note_hidden || !self.eq_bypassed() {
+            return;
+        }
+        let amber = Color32::from_rgb(0xe0, 0x9a, 0x20);
+        let frame = egui::Frame::NONE.fill(with_alpha(amber, 0.18)).inner_margin(egui::Margin::symmetric(20, 6));
+        egui::TopBottomPanel::top("eq_bypass_note").frame(frame).show_separator_line(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let name = self.spectrum_window.eq_preset_name().unwrap_or("The EQ");
+                // DSD always takes its own route: the switch would not help.
+                let dsd = self.dsd_active();
+                let why = if dsd { "DSD plays on its own route, which the EQ cannot reach" } else { "bit-perfect output sends the file unchanged" };
+                ui.label(RichText::new(format!("🎧 {name} is not applied: {why}.")).size(12.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Hide").on_hover_text("Fold this away; the EQ chip in the header still says so").clicked() {
+                        self.appearance.eq_bypass_note_hidden = true;
+                        save_appearance(&moosik_dir(), &self.appearance);
+                    }
+                    if !dsd && ui.small_button("Turn off bit-perfect").clicked() {
+                        self.toggle_bit_perfect();
+                    }
+                });
+            });
+        });
+    }
+
     /// Moosik's EQ as "Use in Moosik" sets it: the bands, the preamp, on.
     fn eq_now(&self) -> (Vec<EqBand>, f32, bool) {
         let eq = self.spectrum_window.eq_state.lock().unwrap();
         (eq.bands.clone(), eq.preamp_db, eq.enabled)
+    }
+
+    /// The EQ as "Use in Moosik" is pressed, with the count of track loads.
+    fn eq_asked(&self) -> ((Vec<EqBand>, f32, bool), u64) {
+        (self.eq_now(), self.spectrum_window.eq_track_load.0)
+    }
+
+    /// No user edit since `asked`: the EQ is as it was then, or, after a
+    /// track change, as that track loaded it.
+    fn eq_unchanged_since(&self, (before, loads): ((Vec<EqBand>, f32, bool), u64)) -> bool {
+        let (now_loads, loaded) = &self.spectrum_window.eq_track_load;
+        let baseline = if *now_loads == loads { &before } else { loaded };
+        self.eq_now() == *baseline
     }
 
     /// The window, when open (both layouts). Analyze's EQ asks for it too.
@@ -299,7 +417,7 @@ impl MoosikApp {
         ui.add_space(4.0);
         ui.label(RichText::new("Made by autoeq.app (AutoEq). Only the headphones' name, the measurement and these settings are sent; \
             no sample rate to choose, Moosik fits each song's own.").size(11.0).color(dim));
-        if ui.checkbox(&mut self.appearance.autoeq_check, "Check AutoEq's headphone list when Moosik starts").changed() {
+        if crate::panels::toggle(ui, &mut self.appearance.autoeq_check, "Check AutoEq's headphone list when Moosik starts").changed() {
             save_appearance(&moosik_dir(), &self.appearance);
         }
         let below_h = ui.min_rect().bottom() - below_top;
@@ -308,7 +426,7 @@ impl MoosikApp {
             let dir = autoeq::dir();
             self.shell.heq.status = format!("Asking autoeq.app for {name}…");
             if moosik {
-                self.shell.heq.asked = Some(self.eq_now());
+                self.shell.heq.asked = Some(self.eq_asked());
                 self.heq_start(move || use_in_moosik(dir, name, m, s));
             } else {
                 self.heq_start(move || save_for_apps(dir, name, m, s));
@@ -348,7 +466,8 @@ impl MoosikApp {
     /// Settings → Pro tools → EQ blind test (1.6.3): the song playing through
     /// two EQs, levels matched, A, B and an unknown X.
     fn eq_blind_test_ui(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
-        egui::CollapsingHeader::new("EQ blind test").id_salt("eq_blind_test").show(ui, |ui| {
+        let open = self.settings_expand("eq_blind_test");
+        egui::CollapsingHeader::new("EQ blind test").id_salt("eq_blind_test").open(open).show(ui, |ui| {
             ui.label(RichText::new("Can you hear the difference between two EQs? The first minutes of this song through each, \
                 loudness matched (a louder EQ would win for being louder), then which one an unknown X is.").size(11.0).color(tok.dim));
             let choices = self.spectrum_window.eq_choices();
@@ -388,7 +507,8 @@ impl MoosikApp {
     /// Settings → Pro tools → Check the whole library (1.6.3).
     fn library_check_ui(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
         use std::sync::atomic::Ordering;
-        egui::CollapsingHeader::new("Check the whole library").id_salt("library_check").show(ui, |ui| {
+        let open = self.settings_expand("library_check");
+        egui::CollapsingHeader::new("Check the whole library").id_salt("library_check").open(open).show(ui, |ui| {
             ui.label(RichText::new("Measures every song in Settings → Library in the background and lists what stands out: damaged FLAC, \
                 padded bit depth, lossless files cut off like a lossy encoder's, heavy clipping, a squashed DR, an inverted-looking channel, \
                 and the same master twice. Each song is read twice, so a big library takes hours; it can be stopped, and carries on \
@@ -460,7 +580,8 @@ impl MoosikApp {
     /// Settings → Pro tools → Test signals (1.6.3).
     fn test_signals_ui(&mut self, ui: &mut egui::Ui, tok: &Tokens) {
         use crate::signals::{hearing_at, Signal, DEFAULT_DBFS, MAX_DBFS};
-        egui::CollapsingHeader::new("Test signals").id_salt("test_signals").show(ui, |ui| {
+        let open = self.settings_expand("test_signals");
+        egui::CollapsingHeader::new("Test signals").id_salt("test_signals").open(open).show(ui, |ui| {
             ui.label(RichText::new("Turn your volume down before the first one. They start quiet and never go above the cap; \
                 they play on the normal output, never through bit-perfect, and the song pauses for them.").size(11.0).color(tok.dim));
             let mut db = self.shell.sig_db.unwrap_or(DEFAULT_DBFS);
@@ -553,7 +674,7 @@ mod tests {
         let profile = vec![EqBand { gain_db: 3.0, ..EqBand::default_peak(1_000.0) }];
         let asked = |app: &mut MoosikApp| {
             let (tx, rx) = mpsc::channel();
-            app.shell.heq.asked = Some(app.eq_now());
+            app.shell.heq.asked = Some(app.eq_asked());
             app.shell.heq.rx = Some(rx);
             app.shell.heq.open = false;
             tx
@@ -575,5 +696,83 @@ mod tests {
         h.step();
         assert!(h.state().eq_now() == mine, "the change made meanwhile stays");
         assert!(h.state().shell.heq.status.contains("was not put in"), "{}", h.state().shell.heq.status);
+    }
+
+    /// An answer that arrives after a track change loaded the EQ still goes
+    /// in; an edit made after that track change still keeps it out.
+    #[test]
+    fn an_answer_across_a_track_change_goes_in() {
+        let mut h = Harness::builder().with_size(egui::vec2(1300.0, 860.0)).build_eframe(|cc| crate::MoosikApp::new(cc));
+        h.step();
+        let profile = vec![EqBand { gain_db: 3.0, ..EqBand::default_peak(1_000.0) }];
+        let ask = |app: &mut MoosikApp| {
+            let (tx, rx) = mpsc::channel();
+            {
+                let mut eq = app.spectrum_window.eq_state.lock().unwrap();
+                eq.bands = vec![EqBand::default_peak(500.0)];
+                eq.bump();
+            }
+            app.shell.heq.asked = Some(app.eq_asked());
+            app.shell.heq.rx = Some(rx);
+            app.shell.heq.open = false;
+            app.spectrum_window.preset_library.default_id = None;
+            app.spectrum_window.auto_load_preset_for(std::path::Path::new("C:/next/track.flac"));
+            tx
+        };
+        let tx = ask(h.state_mut());
+        tx.send(Done::Used(Ok(("HD 650".into(), -4.5, profile.clone(), String::new())))).unwrap();
+        h.step();
+        assert!(h.state().eq_now() == (profile.clone(), -4.5, true), "{}", h.state().shell.heq.status);
+
+        let tx = ask(h.state_mut());
+        {
+            let mut eq = h.state().spectrum_window.eq_state.lock().unwrap();
+            eq.bands.push(EqBand::default_peak(2_000.0));
+            eq.bump();
+        }
+        let mine = h.state().eq_now();
+        tx.send(Done::Used(Ok(("HD 600".into(), -2.0, vec![EqBand::default_peak(200.0)], String::new())))).unwrap();
+        h.step();
+        assert!(h.state().eq_now() == mine, "the edit after the track change stays");
+        assert!(h.state().shell.heq.status.contains("was not put in"), "{}", h.state().shell.heq.status);
+    }
+}
+
+/// The header's EQ chip: the preset's name cut to 18 characters, or only on
+/// or off when the header is short of room (the colour still says bypassed).
+fn eq_chip_text(name: Option<&str>, on: bool, bypassed: bool, compact: bool) -> String {
+    let what = match name.map(|n| n.trim_end_matches(" · AutoEq")) {
+        Some(n) if on && !compact => {
+            let mut cut: String = n.chars().take(18).collect();
+            if n.chars().nth(18).is_some() {
+                cut.truncate(cut.trim_end().len());
+                cut.push('…');
+            }
+            cut
+        }
+        _ => if on { "EQ on" } else { "EQ off" }.to_string(),
+    };
+    let by = if bypassed && !compact { " · bypassed" } else { "" };
+    format!("🎧 {what}{by}  ▾")
+}
+
+#[cfg(test)]
+mod eq_chip_tests {
+    use super::eq_chip_text;
+
+    #[test]
+    fn the_eq_chip_stays_short() {
+        assert_eq!(eq_chip_text(None, false, false, false), "🎧 EQ off  ▾");
+        assert_eq!(eq_chip_text(None, true, true, false), "🎧 EQ on · bypassed  ▾");
+        assert_eq!(eq_chip_text(Some("Flat"), true, false, false), "🎧 Flat  ▾");
+        assert_eq!(eq_chip_text(Some("HD 490 Pro · AutoEq"), true, false, false), "🎧 HD 490 Pro  ▾");
+        // A long name is cut, by characters (not bytes: names may be Chinese).
+        let long = eq_chip_text(Some("Sennheiser HD 490 Pro Velour · AutoEq"), true, true, false);
+        assert_eq!(long, "🎧 Sennheiser HD 490… · bypassed  ▾");
+        let zh = eq_chip_text(Some("森海塞爾森海塞爾森海塞爾森海塞爾森海塞爾"), true, false, false);
+        assert_eq!(zh, "🎧 森海塞爾森海塞爾森海塞爾森海塞爾森海…  ▾");
+        // Short of room: on or off only.
+        assert_eq!(eq_chip_text(Some("Sennheiser HD 490 Pro"), true, true, true), "🎧 EQ on  ▾");
+        assert_eq!(eq_chip_text(Some("Flat"), false, false, true), "🎧 EQ off  ▾");
     }
 }

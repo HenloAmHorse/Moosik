@@ -1344,6 +1344,16 @@ impl Areas {
             .map(|(i, id)| (*id, i))
             .collect();
     }
+
+    /// MOOSIK PATCH: Discard per-pass area tracking for a skipped UI pass
+    /// (minimized / occluded) while preserving `visible_areas_last_frame`,
+    /// `areas`, `order`, and `order_map` so uncovering does not re-trigger
+    /// `Area` fade-in or layer reordering on Frame 1.
+    pub(crate) fn discard_current_pass(&mut self) {
+        self.visible_areas_current_frame.clear();
+        self.wants_to_be_on_top.clear();
+        self.sublayers.clear();
+    }
 }
 
 // ----------------------------------------------------------------------------

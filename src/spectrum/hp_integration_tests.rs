@@ -235,6 +235,65 @@ fn a_refused_request_is_retried_once_under_standard() {
     assert!(w.analyzer.hp_label().is_some_and(|l| l.contains("256 bars")), "{:?}", w.analyzer.hp_label());
 }
 
+#[test]
+fn a_missing_driver_takes_standard_without_an_hp_decode_or_a_probe_for_the_next_song() {
+    let d = Dir::new("missing-driver");
+    let (a, b) = (d.track("a.wav", 440.0), d.track("b.wav", 660.0));
+    let mut w = window(&d.0.join("cache"), true);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    w.analyzer.hp.probe_hook = Some(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Err(("no NVIDIA driver (injected)".into(), true))
+    }));
+    w.analyzer.hp.hook = Some(hook(|l, _, sr, _, _| Ok(codes(l, sr))));
+    let gate = Gate::closed();
+    w.analyzer.lifecycle_probe.exit_gate = Some(gate.clone());
+    w.on_play(&a, SR);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !gate.reached() {
+        frame(&mut w);
+        assert!(Instant::now() < deadline, "the refused HP worker did not exit");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let progress = w.analyzer.analysis_progress.load(Ordering::SeqCst);
+    gate.open();
+    assert_eq!(progress, 0, "decode made progress on the refused HP request");
+    run(&mut w);
+    assert_eq!(launched(&w), [("a.wav".into(), Hp), ("a.wav".into(), Standard)]);
+    assert_eq!(shown(&w), Some(Standard));
+    assert!(w.analyzer.hp_label().is_some_and(|l| l.contains("no NVIDIA driver")));
+    w.on_play(&b, SR);
+    run(&mut w);
+    assert_eq!(launched(&w)[2..], [("b.wav".into(), Standard)]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_transient_driver_refusal_allows_hp_for_the_next_song() {
+    let d = Dir::new("driver-retry");
+    let (a, b) = (d.track("a.wav", 440.0), d.track("b.wav", 660.0));
+    let mut w = window(&d.0.join("cache"), true);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    w.analyzer.hp.probe_hook = Some(Arc::new(move || {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(("driver initialization was temporarily refused (injected)".into(), false))
+        } else {
+            Ok(())
+        }
+    }));
+    w.analyzer.hp.hook = Some(hook(|l, _, sr, _, _| Ok(codes(l, sr))));
+    w.on_play(&a, SR);
+    run(&mut w);
+    assert_eq!(shown(&w), Some(Standard));
+    w.on_play(&b, SR);
+    run(&mut w);
+    assert_eq!(launched(&w), [("a.wav".into(), Hp), ("a.wav".into(), Standard), ("b.wav".into(), Hp)]);
+    assert_eq!(shown(&w), Some(Hp));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 /// A device failure: one Standard retry under Standard identity, and no HP
 /// for any track for the rest of the session.
 #[test]
@@ -438,4 +497,38 @@ fn hp_app_round_trip_song1() {
     channels_as_stored(&mut again);
     eprintln!("HP song1: Left and Right were read back {:.0} ms after asking", t.elapsed().as_secs_f64() * 1e3);
     cache::set_compact(false);
+}
+
+/// Compare the two exact implementations through the actual app worker and
+/// sidecar. The controller uses a fresh test process for each timed run.
+#[test]
+#[ignore = "needs a Turing GPU and MOOSIK_HP_COMPARE_INPUT"]
+fn hp_compare_through_app_worker() {
+    let song = PathBuf::from(std::env::var_os("MOOSIK_HP_COMPARE_INPUT").expect("private input"));
+    let rate = std::env::var("MOOSIK_HP_COMPARE_RATE").ok().map_or(SR, |s| s.parse().unwrap());
+    let workers = 4;
+    super::gpu_calib::set_workers(workers);
+    cache::set_compact(false);
+    let d = Dir::new("hp-compare");
+    let mut w = window(&d.0.join("cache"), true);
+    w.analyzer.pre_stereo_enabled = true;
+    let at = Instant::now();
+    w.on_play(&song, rate);
+    run(&mut w);
+    let wall = at.elapsed().as_secs_f64();
+    assert_eq!(shown(&w), Some(Hp));
+    assert_eq!(kinds(&w), ["done"]);
+    w.channel_view = channels::ChannelView::Split;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !matches!(&w.analyzer.pre_channels, PreChannels::Resident(_)) {
+        frame(&mut w);
+        assert!(Instant::now() < deadline, "channel sidecar did not arrive");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let PreChannels::Resident(ch) = &w.analyzer.pre_channels else { unreachable!() };
+    let flatten = |p: &cache::PreFrames| (0..p.len()).flat_map(|i| p.row(i).unwrap().into_owned()).collect::<Vec<_>>();
+    let (m, l, r) = (flatten(&w.analyzer.pre_frames), flatten(ch.left()), flatten(ch.right()));
+    assert!(!m.is_empty() && m.len() == l.len() && l.len() == r.len());
+    hp::test_dump_codes("app", [&m, &l, &r]);
+    println!("HP app worker analysis plus publication {wall:.3}s ({rate} Hz, {workers} workers)");
 }

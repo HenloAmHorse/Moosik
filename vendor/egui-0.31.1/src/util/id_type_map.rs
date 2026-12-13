@@ -368,6 +368,23 @@ impl IdTypeMap {
     #[inline]
     pub fn insert_temp<T: 'static + Any + Clone + Send + Sync>(&mut self, id: Id, value: T) {
         let hash = hash(TypeId::of::<T>(), id);
+        // MOOSIK PATCH: overwrite existing Box<T> in place when key and type match.
+        if let Some(Element::Value {
+            value: existing,
+            #[cfg(feature = "persistence")]
+            serialize_fn,
+            ..
+        }) = self.map.get_mut(&hash)
+        {
+            if let Some(slot) = existing.downcast_mut::<T>() {
+                *slot = value;
+                #[cfg(feature = "persistence")]
+                {
+                    *serialize_fn = None;
+                }
+                return;
+            }
+        }
         self.map.insert(hash, Element::new_temp(value));
     }
 
@@ -375,6 +392,26 @@ impl IdTypeMap {
     #[inline]
     pub fn insert_persisted<T: SerializableAny>(&mut self, id: Id, value: T) {
         let hash = hash(TypeId::of::<T>(), id);
+        // MOOSIK PATCH: overwrite existing Box<T> in place when key and type match.
+        if let Some(Element::Value {
+            value: existing,
+            #[cfg(feature = "persistence")]
+            serialize_fn,
+            ..
+        }) = self.map.get_mut(&hash)
+        {
+            if let Some(slot) = existing.downcast_mut::<T>() {
+                *slot = value;
+                #[cfg(feature = "persistence")]
+                if serialize_fn.is_none() {
+                    *serialize_fn = Some(|x| {
+                        let x = x.downcast_ref::<T>().unwrap();
+                        ron::to_string(x).ok()
+                    });
+                }
+                return;
+            }
+        }
         self.map.insert(hash, Element::new_persisted(value));
     }
 

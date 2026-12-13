@@ -79,21 +79,48 @@ pub fn install(dir: &Path, cancel: &AtomicBool, report: &mut impl Report) -> Res
     let zip = get(DENO_URL, cancel, &mut |d, t| report.step("Deno", d, t), 400 << 20)?;
     check(&zip, &want, "the Deno download")?;
     let deno = crate::unzip::member(&zip, "deno.exe")?;
-    // The folder is written aside and swapped in whole.
-    let (new, folder) = (dir.join("yt-dlp.part"), dir.join("yt-dlp"));
+    place(dir, &files, &deno)?;
+    let _ = std::fs::write(dir.join("NOTICE.txt"), NOTICE);
+    Ok(())
+}
+
+const IN_USE: &str = "yt-dlp or Deno is still running (a search or a fetch); let it finish and update again. Nothing was changed.";
+
+/// Put the checked files in place. yt-dlp's folder is written aside, the
+/// working one moved out of the way whole (a running yt-dlp keeps its files
+/// locked, so that fails at once rather than half-way through a delete) and
+/// the new one moved in. Deno goes first: a running Deno stops the update
+/// with both old copies still whole.
+fn place(dir: &Path, files: &[(String, Vec<u8>)], deno: &[u8]) -> Result<(), String> {
+    let (new, folder, old) = (dir.join("yt-dlp.part"), dir.join("yt-dlp"), dir.join("yt-dlp.old"));
     let _ = std::fs::remove_dir_all(&new);
-    for (name, bytes) in &files {
+    // Left from an update while the old copy was still running.
+    let _ = std::fs::remove_dir_all(&old);
+    if old.exists() {
+        return Err(IN_USE.into());
+    }
+    for (name, bytes) in files {
         let p = new.join(name);
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::rename(&new, &folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    if let Err(e) = put(&deno_path(dir), deno) {
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(if deno_path(dir).is_file() { IN_USE.into() } else { e });
+    }
+    if folder.exists() && std::fs::rename(&folder, &old).is_err() {
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(IN_USE.into());
+    }
+    if let Err(e) = std::fs::rename(&new, &folder) {
+        let _ = std::fs::rename(&old, &folder);
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(format!("{}: {e}", folder.display()));
+    }
+    let _ = std::fs::remove_dir_all(&old);
     let _ = std::fs::remove_file(dir.join("yt-dlp.exe"));
-    put(&deno_path(dir), &deno)?;
-    let _ = std::fs::write(dir.join("NOTICE.txt"), NOTICE);
     Ok(())
 }
 
@@ -131,7 +158,10 @@ fn put(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::File::create(&tmp)
         .and_then(|mut f| f.write_all(bytes))
         .and_then(|_| std::fs::rename(&tmp, path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("{}: {e}", path.display())
+        })
 }
 
 /// The agent for these downloads. What is limited is getting connected,
@@ -232,6 +262,60 @@ mod tests {
         let body = get(&url, &AtomicBool::new(false), &mut |_, _| {}, 100).unwrap();
         assert_eq!(body, (0..10).collect::<Vec<u8>>());
         serving.join().unwrap();
+    }
+
+    /// A file held open the way a running program holds its own: no one
+    /// else may delete or move it.
+    fn hold(p: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
+    }
+
+    /// Audit r7 #1: an update while yt-dlp runs (a prefetch, a search) used
+    /// to delete every file it could, fail on the locked ones and leave a
+    /// yt-dlp.exe whose Python was half gone. It stops with nothing changed.
+    #[test]
+    fn an_update_while_ytdlp_runs_leaves_it_whole() {
+        let dir = std::env::temp_dir().join(format!("moosik-ytplace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old_files = [("yt-dlp.exe", "old exe"), ("_internal/python313.dll", "old dll"), ("_internal/base_library.zip", "old zip")];
+        for (n, b) in old_files {
+            let p = dir.join("yt-dlp").join(n);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        }
+        std::fs::write(deno_path(&dir), "old deno").unwrap();
+        let new_files: Vec<(String, Vec<u8>)> = [("yt-dlp.exe", "new exe"), ("_internal/python313.dll", "new dll")]
+            .iter().map(|(n, b)| (n.to_string(), b.as_bytes().to_vec())).collect();
+        let whole = || {
+            for (n, b) in old_files {
+                assert_eq!(std::fs::read_to_string(dir.join("yt-dlp").join(n)).unwrap(), b, "{n}");
+            }
+        };
+        // yt-dlp running: its dll is locked.
+        let running = hold(&dir.join("yt-dlp/_internal/python313.dll"));
+        let r = place(&dir, &new_files, b"new deno");
+        drop(running);
+        assert_eq!(r, Err(IN_USE.to_string()));
+        whole();
+        assert!(!dir.join("yt-dlp.part").exists() && !dir.join("yt-dlp.old").exists());
+        // Deno running: yt-dlp is not swapped either.
+        std::fs::write(deno_path(&dir), "old deno").unwrap();
+        let running = hold(&deno_path(&dir));
+        let r = place(&dir, &new_files, b"new deno");
+        drop(running);
+        assert_eq!(r, Err(IN_USE.to_string()));
+        whole();
+        assert_eq!(std::fs::read_to_string(deno_path(&dir)).unwrap(), "old deno");
+        assert!(!dir.join("yt-dlp.part").exists() && !dir.join("deno.part").exists());
+        // Nothing running: the new copies, and no leftovers.
+        place(&dir, &new_files, b"new deno").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("yt-dlp/yt-dlp.exe")).unwrap(), "new exe");
+        assert_eq!(std::fs::read_to_string(dir.join("yt-dlp/_internal/python313.dll")).unwrap(), "new dll");
+        assert!(!dir.join("yt-dlp/_internal/base_library.zip").exists(), "the folder is replaced whole");
+        assert_eq!(std::fs::read_to_string(deno_path(&dir)).unwrap(), "new deno");
+        assert!(!dir.join("yt-dlp.old").exists() && !dir.join("yt-dlp.part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

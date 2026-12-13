@@ -102,7 +102,7 @@ fn installed_codes_mix(w: &SpectrumWindow) -> (usize, u64, u64, u64) {
 fn hash_frames(p: &cache::PreFrames) -> (usize, u64) {
     let mut h = 0xcbf29ce484222325u64;
     for i in 0..p.len() {
-        for v in p.row(i).unwrap_or(&[]) {
+        for v in p.row(i).as_deref().unwrap_or(&[]) {
             h = (h ^ *v as u64).wrapping_mul(0x100000001b3);
         }
     }

@@ -15,7 +15,11 @@
 //! * **D3.** Source identity is path + size + last-write time + a sampled
 //!   content digest ([`SAMPLE_POLICY`]). A tag edit changes the time, so it
 //!   can cause a re-analysis. An edit confined to unsampled bytes that keeps
-//!   the size and the time is **not** detected.
+//!   the size and the time is **not** detected. A file whose *decode* changed
+//!   while its bytes did not (1.6.4 AAC and Vorbis presentation trims) also
+//!   carries the decoder's presentation revision
+//!   (`audio_probe::presentation_revision`), so an analysis of the earlier,
+//!   untrimmed PCM is never an exact hit or an alternate for it.
 //! * **D4.** A separate namespace (`<cache>/v2/`) and versioned envelopes
 //!   ([`ENVELOPE_VERSION`]): older builds never read these files, and this
 //!   build never reads theirs as exact hits.
@@ -109,7 +113,14 @@ pub fn sha256(parts: &[&[u8]]) -> Digest {
 }
 
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    // One allocation, not one per byte: stems are named every frame.
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push(DIGITS[(x >> 4) as usize] as char);
+        s.push(DIGITS[(x & 15) as usize] as char);
+    }
+    s
 }
 
 // ── source ──────────────────────────────────────────────────────────────────
@@ -121,6 +132,11 @@ pub struct SourceSnapshot {
     pub size: u64,
     pub mtime_ns: u128,
     pub sample: Digest,
+    /// The decoder's presentation revision for this file, if its decoded PCM
+    /// differs from what builds before 1.6.4 decoded (see D3). `None` for
+    /// every other file, whose descriptor text is then byte-identical to
+    /// before.
+    pub decode: Option<&'static str>,
 }
 
 impl SourceSnapshot {
@@ -131,7 +147,21 @@ impl SourceSnapshot {
         Self::of_handle(&mut f, path)
     }
 
+    /// As [`of_path`](Self::of_path) but without the presentation revision
+    /// (`decode` is `None`): for keys that use only the file's bytes (chords,
+    /// lanes), so they do not pay for a container probe.
+    pub fn of_path_bytes(path: &Path) -> io::Result<Self> {
+        let mut f = File::open(path)?;
+        Self::of_handle_bytes(&mut f, path)
+    }
+
     fn of_handle(f: &mut File, path: &Path) -> io::Result<Self> {
+        let mut s = Self::of_handle_bytes(f, path)?;
+        s.decode = crate::audio_probe::presentation_revision(f);
+        Ok(s)
+    }
+
+    fn of_handle_bytes(f: &mut File, path: &Path) -> io::Result<Self> {
         let m = f.metadata()?;
         let size = m.len();
         let mtime_ns = m
@@ -140,7 +170,7 @@ impl SourceSnapshot {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let sample = sample_digest(f, size)?;
-        Ok(Self { path: path.to_path_buf(), size, mtime_ns, sample })
+        Ok(Self { path: path.to_path_buf(), size, mtime_ns, sample, decode: None })
     }
 }
 
@@ -225,6 +255,26 @@ impl DecodedDigest {
         }
     }
 
+    /// Feed a batch of PCM `i16` samples identically to calling `push_i16` on
+    /// each element in order.
+    pub fn push_i16_slice(&mut self, samples: &[i16]) {
+        #[cfg(target_endian = "little")]
+        {
+            if !self.buf.is_empty() {
+                self.flush();
+            }
+            if !samples.is_empty() {
+                self.ctx.update(bytemuck::cast_slice(samples));
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &s in samples {
+                self.push_i16(s);
+            }
+        }
+    }
+
     #[inline]
     pub fn push_f32(&mut self, s: f32) {
         self.buf.extend_from_slice(&s.to_bits().to_le_bytes());
@@ -263,15 +313,22 @@ fn path_bytes(p: &Path) -> &[u8] {
 impl Descriptor {
     /// Deterministic text: one `key=value` per line in a fixed order, the path
     /// as hex of its bytes, the record as written (ASCII, no newlines).
+    ///
+    /// A file with a presentation revision adds a last `decode=` line; every
+    /// other descriptor is the text it always was.
     pub fn canonical(&self) -> String {
-        format!(
+        let mut text = format!(
             "moosik-store-descriptor/1\nrecord={}\npath={}\nsize={}\nmtime_ns={}\nsample_policy={SAMPLE_POLICY}\nsample={}\n",
             self.record.replace(['\n', '\r'], "_"),
             hex(path_bytes(&self.source.path)),
             self.source.size,
             self.source.mtime_ns,
             hex(&self.source.sample),
-        )
+        );
+        if let Some(rev) = self.source.decode {
+            text += &format!("decode={rev}\n");
+        }
+        text
     }
 
     pub fn digest(&self) -> Digest {
@@ -326,20 +383,27 @@ pub struct Envelope {
     pub payload: Digest,
 }
 
+fn encode_envelope_header(e: &Envelope, descriptor_len: usize, payload_len: usize) -> [u8; HEADER] {
+    let mut out = [0u8; HEADER];
+    out[0..8].copy_from_slice(MAGIC);
+    out[8..10].copy_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+    out[10] = e.kind as u8;
+    out[11] = 0;
+    out[12..16].copy_from_slice(&(descriptor_len as u32).to_le_bytes());
+    out[16..32].copy_from_slice(&e.generation.to_le_bytes());
+    out[32..64].copy_from_slice(&e.descriptor);
+    out[64..96].copy_from_slice(&e.decoded);
+    out[96..128].copy_from_slice(&e.mix);
+    out[128..160].copy_from_slice(&e.payload);
+    out[160..168].copy_from_slice(&(payload_len as u64).to_le_bytes());
+    out
+}
+
+#[cfg(test)]
 fn encode_envelope(e: &Envelope, descriptor: &str, payload: &[u8]) -> Vec<u8> {
+    let head = encode_envelope_header(e, descriptor.len(), payload.len());
     let mut out = Vec::with_capacity(HEADER + descriptor.len() + payload.len());
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
-    out.push(e.kind as u8);
-    out.push(0);
-    out.extend_from_slice(&(descriptor.len() as u32).to_le_bytes());
-    out.extend_from_slice(&e.generation.to_le_bytes());
-    out.extend_from_slice(&e.descriptor);
-    out.extend_from_slice(&e.decoded);
-    out.extend_from_slice(&e.mix);
-    out.extend_from_slice(&e.payload);
-    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    debug_assert_eq!(out.len(), HEADER);
+    out.extend_from_slice(&head);
     out.extend_from_slice(descriptor.as_bytes());
     out.extend_from_slice(payload);
     out
@@ -1013,6 +1077,12 @@ impl Store {
     /// `final_path`. On failure the temporary file is removed only where this
     /// scope admits deletion; elsewhere it is left and the error says so.
     fn write_atomic(&self, final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.write_atomic_parts(final_path, &[bytes])
+    }
+
+    /// Write `parts` concatenated to a new temporary file, sync it and rename
+    /// it over `final_path`, avoiding a full-payload copy to prepend headers.
+    fn write_atomic_parts(&self, final_path: &Path, parts: &[&[u8]]) -> io::Result<()> {
         let tmp = final_path.with_extension(format!(
             "{}.tmp{:08x}",
             final_path.extension().and_then(|e| e.to_str()).unwrap_or(""),
@@ -1022,7 +1092,11 @@ impl Store {
         let r = (|| {
             let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             created = true;
-            f.write_all(bytes)?;
+            for part in parts {
+                if !part.is_empty() {
+                    f.write_all(part)?;
+                }
+            }
             f.sync_all()?;
             drop(f);
             self.fail("rename", final_path)?;
@@ -1045,6 +1119,31 @@ impl Store {
             }
             ok => ok,
         }
+    }
+
+    /// Read `path` back in fixed-size chunks and verify exact byte-for-byte
+    /// equality with the concatenation of `parts` (no full-file heap copy).
+    fn verify_file_parts(path: &Path, parts: &[&[u8]], buf: &mut [u8]) -> bool {
+        let Ok(mut f) = File::open(path) else { return false };
+        let expected_len: u64 = parts.iter().map(|p| p.len() as u64).sum();
+        if f.metadata().ok().map(|m| m.len()) != Some(expected_len) {
+            return false;
+        }
+        for &part in parts {
+            let mut off = 0usize;
+            while off < part.len() {
+                let want = (part.len() - off).min(buf.len());
+                if f.read_exact(&mut buf[..want]).is_err() {
+                    return false;
+                }
+                if buf[..want] != part[off..off + want] {
+                    return false;
+                }
+                off += want;
+            }
+        }
+        let mut extra = [0u8; 1];
+        matches!(f.read(&mut extra), Ok(0))
     }
 
     // ── publication ──
@@ -1109,30 +1208,55 @@ impl Store {
         self.at("pub.created", &stem);
 
         let canonical = desc.canonical();
-        let mix_digest = sha256(&[mix]);
-        let env = |kind, payload: &[u8]| Envelope {
-            kind,
+        let desc_digest = sha256(&[canonical.as_bytes()]);
+        // Compute Mix and L/R digests once each (and concurrently when L/R is
+        // present) instead of hashing Mix twice and copying both payloads into
+        // fresh envelope buffers.
+        let (mix_digest, lr_digest) = match lr {
+            Some(lr_slice) => std::thread::scope(|s| {
+                let h = s.spawn(|| sha256(&[lr_slice]));
+                let md = sha256(&[mix]);
+                (md, Some(h.join().unwrap_or_else(|_| sha256(&[lr_slice]))))
+            }),
+            None => (sha256(&[mix]), None),
+        };
+        let mix_env = Envelope {
+            kind: Kind::Mix,
             generation: g,
-            descriptor: desc.digest(),
+            descriptor: desc_digest,
             decoded,
             mix: mix_digest,
-            payload: sha256(&[payload]),
+            payload: mix_digest,
         };
-        let mix_env = env(Kind::Mix, mix);
-        let mix_bytes = encode_envelope(&mix_env, &canonical, mix);
-        let lr_bytes = lr.map(|lr| encode_envelope(&env(Kind::Lr, lr), &canonical, lr));
+        let mix_head = encode_envelope_header(&mix_env, canonical.len(), mix.len());
+        let lr_head = lr.zip(lr_digest).map(|(lr_slice, ld)| {
+            let lr_env = Envelope {
+                kind: Kind::Lr,
+                generation: g,
+                descriptor: desc_digest,
+                decoded,
+                mix: mix_digest,
+                payload: ld,
+            };
+            encode_envelope_header(&lr_env, canonical.len(), lr_slice.len())
+        });
         let written = (|| -> io::Result<()> {
-            if let Some(b) = &lr_bytes {
-                self.write_atomic(&self.gpath(&stem, g, "lr"), b)?;
+            if let (Some(lr_slice), Some(head)) = (lr, &lr_head) {
+                self.write_atomic_parts(&self.gpath(&stem, g, "lr"), &[head, canonical.as_bytes(), lr_slice])?;
                 self.at("pub.lr_written", &stem);
             }
-            self.write_atomic(&self.gpath(&stem, g, "mix"), &mix_bytes)?;
+            self.write_atomic_parts(&self.gpath(&stem, g, "mix"), &[&mix_head, canonical.as_bytes(), mix])?;
             self.at("pub.mix_written", &stem);
             Ok(())
         })();
-        let verified = written.is_ok()
-            && lr_bytes.as_ref().is_none_or(|b| fs::read(self.gpath(&stem, g, "lr")).ok().as_deref() == Some(&b[..]))
-            && fs::read(self.gpath(&stem, g, "mix")).ok().as_deref() == Some(&mix_bytes[..]);
+        let verified = if written.is_ok() {
+            let mut verify_buf = vec![0u8; 256 << 10];
+            lr.zip(lr_head.as_ref()).is_none_or(|(lr_slice, head)| {
+                Self::verify_file_parts(&self.gpath(&stem, g, "lr"), &[head, canonical.as_bytes(), lr_slice], &mut verify_buf)
+            }) && Self::verify_file_parts(&self.gpath(&stem, g, "mix"), &[&mix_head, canonical.as_bytes(), mix], &mut verify_buf)
+        } else {
+            false
+        };
         if !verified {
             let complete = self.abandon(&stem, pin);
             return Err(match written {
@@ -1175,7 +1299,7 @@ impl Store {
         }
         self.at("pub.after_head", &stem);
         drop(auth);
-        Ok(Published { stem, generation: g, envelope: mix_env, has_lr: lr_bytes.is_some(), pin: Some(pin) })
+        Ok(Published { stem, generation: g, envelope: mix_env, has_lr: lr_head.is_some(), pin: Some(pin) })
     }
 
     /// Remove this publisher's own uncommitted generation. True only when its
@@ -1445,6 +1569,16 @@ impl Store {
 
     /// Delete the superseded generations of one stem that nobody pins.
     pub fn collect(&self, stem: &str) -> CollectReport {
+        self.collect_from(stem, None)
+    }
+
+    /// `collect`, with the stem's generations taken from a namespace listing
+    /// made earlier (trim lists once for every stem) instead of listing the
+    /// folder again. `None` lists now, exactly as `collect` always has. The
+    /// listing only narrows the candidates; the head is still read before the
+    /// selection and re-validated under the stem lock, and each deletion
+    /// still needs the exclusive pin.
+    fn collect_from(&self, stem: &str, listed: Option<&[u128]>) -> CollectReport {
         if let Some(r) = self.unsupported() {
             return r;
         }
@@ -1453,8 +1587,16 @@ impl Store {
             HeadState::Unreadable(e) => return ambiguous(r, "selection", e),
             h => valid(&h),
         };
-        let candidates: Vec<u128> = self.generations(stem).into_iter().filter(|g| Some(*g) != early).collect();
+        let gens = match listed {
+            Some(g) => g.to_vec(),
+            None => self.generations(stem),
+        };
+        let candidates: Vec<u128> = gens.into_iter().filter(|g| Some(*g) != early).collect();
         self.at("col.selected", stem);
+        // Nothing superseded: no lock to take (trim calls this for every stem).
+        if candidates.is_empty() {
+            return r;
+        }
         let Ok(_s) = self.stem_lock(stem) else {
             r.errors.push(format!("{stem}: coordination lock unavailable; nothing deleted"));
             return r;
@@ -1581,23 +1723,92 @@ impl Store {
         r
     }
 
+    /// One listing of the namespace for `trim`: every stem (as `stems`), each
+    /// name's generations (as `generations` would list them), and the size of
+    /// every payload (as `bytes` would count them).
+    fn listing(&self) -> io::Result<Listing> {
+        let mut l = Listing::default();
+        let entries = match self.fail("dir.list", &self.dir).and_then(|_| fs::read_dir(&self.dir)) {
+            Ok(it) => it,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(l),
+            Err(e) => return Err(e),
+        };
+        for e in entries {
+            let e = e?;
+            // A name that is not UTF-8 is no stem, generation or payload to
+            // `stems`, `generations` or `bytes` either.
+            let Ok(n) = e.file_name().into_string() else { continue };
+            if let Some(stem) = n.strip_suffix(".coord") {
+                l.stems.push(stem.to_string());
+            }
+            // Every stem whose `generations` would match this name: `{stem}.g`,
+            // then 32 characters without a dot that parse as hex, then a dot.
+            let mut owners = Vec::new();
+            for (i, _) in n.match_indices(".g") {
+                let Some((g, _)) = n[i + 2..].split_once('.') else { continue };
+                if let Some(g) = (g.len() == 32).then(|| u128::from_str_radix(g, 16).ok()).flatten() {
+                    l.gens.entry(n[..i].to_string()).or_default().push(g);
+                    owners.push(n[..i].to_string());
+                }
+            }
+            if n.ends_with(".mix") || n.ends_with(".lr") {
+                if let Ok(m) = e.metadata() {
+                    l.total += m.len();
+                    for o in owners {
+                        l.payloads.entry(o).or_default().push(n.clone());
+                    }
+                    l.sizes.insert(n, m.len());
+                }
+            }
+        }
+        l.stems.sort();
+        for v in l.gens.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        Ok(l)
+    }
+
+    /// After a deletion pass on `stem`: re-measure the payloads the listing
+    /// counted for it, so the running total stays what `bytes` would say
+    /// without listing the folder again.
+    fn settle(&self, l: &mut Listing, stem: &str) {
+        let Some(names) = l.payloads.get(stem) else { return };
+        for n in names {
+            let Some(old) = l.sizes.get_mut(n) else { continue };
+            let now = fs::metadata(self.dir.join(n)).map(|m| m.len()).unwrap_or(0);
+            l.total = l.total - *old + now;
+            *old = now;
+        }
+    }
+
     /// Fit the namespace to `budget` bytes: superseded generations first, then
     /// whole stems, oldest head first. Pinned bytes are reported, never forced.
     /// Returns the report and the bytes still in the namespace.
+    ///
+    /// The namespace is listed once: candidates come from that listing and
+    /// the byte total is kept running (re-measuring only the payloads of a
+    /// stem a pass touched), instead of a listing per stem and per pass.
     pub fn trim(&self, budget: u64) -> (CollectReport, u64) {
         if let Some(r) = self.unsupported() {
             return (r, self.bytes());
         }
         let mut total = CollectReport::default();
-        let stems = match self.stems() {
-            Ok(s) => s,
+        let mut l = match self.listing() {
+            Ok(l) => l,
             Err(e) => {
                 total.errors.push(format!("cannot list the cache folder: {e}"));
                 return (total, self.bytes());
             }
         };
+        let stems = std::mem::take(&mut l.stems);
         for s in &stems {
-            total.merge(self.collect(s));
+            let gens = l.gens.get(s).map(Vec::as_slice).unwrap_or(&[]);
+            let r = self.collect_from(s, Some(gens));
+            if !(r.deleted.is_empty() && r.partial.is_empty() && r.pin_pending.is_empty() && r.deleted_bytes == 0) {
+                self.settle(&mut l, s);
+            }
+            total.merge(r);
         }
         let mut by_age: Vec<(std::time::SystemTime, String)> = stems
             .into_iter()
@@ -1605,12 +1816,19 @@ impl Store {
             .collect();
         by_age.sort();
         for (_, s) in by_age {
-            if self.bytes() <= budget {
+            if l.total <= budget {
+                break;
+            }
+            // About to delete: count again, since another writer or trim may
+            // have changed the folder since it was listed.
+            l.total = self.bytes();
+            if l.total <= budget {
                 break;
             }
             total.merge(self.evict_stem(&s));
+            self.settle(&mut l, &s);
         }
-        (total, self.bytes())
+        (total, l.total)
     }
 
     /// Remove `g`'s payload and temporary files (never its pin): the bytes of
@@ -1662,6 +1880,20 @@ impl Store {
     pub fn head_path(&self, stem: &str) -> PathBuf {
         self.path(stem, "head")
     }
+}
+
+/// `Store::listing`: one pass over the namespace for `trim`.
+#[derive(Default)]
+struct Listing {
+    stems: Vec<String>,
+    /// Stem → its generations, sorted and deduplicated.
+    gens: std::collections::HashMap<String, Vec<u128>>,
+    /// Stem → the payload names (`.mix`, `.lr`) of its generations.
+    payloads: std::collections::HashMap<String, Vec<String>>,
+    /// Payload name → its size as last measured.
+    sizes: std::collections::HashMap<String, u64>,
+    /// Sum of every payload in the namespace, as `bytes` counts it.
+    total: u64,
 }
 
 enum Refusal {

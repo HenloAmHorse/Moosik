@@ -154,10 +154,9 @@ pub fn fmt_mhz(rate: u32) -> String {
 }
 
 pub fn is_dsd_path(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-        Some("dsf") | Some("dff")
-    )
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff"))
 }
 
 // ---------------------------------------------------------------------------
@@ -441,15 +440,38 @@ pub struct DsdReader<R: Read + Seek> {
     /// Next block-row index to load (DSF only).
     next_block: u64,
     frames_read: u64,
+    /// Where `src` is known to be positioned after the last DSF block read,
+    /// so a sequential load skips the seek (a `BufReader` seek throws its
+    /// buffer away). `None` = unknown: after a seek request or any error.
+    at: Option<u64>,
 }
 
 pub type DsdFileReader = DsdReader<std::io::BufReader<File>>;
+
+/// Read buffer for file-backed readers. Kept at 8 KiB: on the decimated
+/// fallback the reader runs on the audio callback, where one large read from
+/// a cold disk could outlast a period. Sequential rows already skip the seek.
+const READ_BUF: usize = 8 << 10;
+
+/// `REV[b] == b.reverse_bits()`, so DSF's LSB-first bytes are flipped in the
+/// same pass that de-interleaves them.
+const REV: [u8; 256] = rev_table();
+
+const fn rev_table() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (i as u8).reverse_bits();
+        i += 1;
+    }
+    t
+}
 
 /// Open a DSD file for streaming (parses the header itself).
 pub fn open_reader(path: &Path) -> Result<DsdFileReader, String> {
     let info = parse_file(path)?;
     let f = File::open(path).map_err(|e| e.to_string())?;
-    DsdReader::new(std::io::BufReader::new(f), info)
+    DsdReader::new(std::io::BufReader::with_capacity(READ_BUF, f), info)
 }
 
 /// [`open_reader`] for a file that is already open: the header is parsed from
@@ -464,7 +486,7 @@ pub fn open_reader_file(mut f: File) -> Result<DsdFileReader, String> {
         b"FRM8" => parse_dff(&mut f)?,
         _ => return Err("not a DSD file (no DSF/DSDIFF magic)".into()),
     };
-    DsdReader::new(std::io::BufReader::new(f), info)
+    DsdReader::new(std::io::BufReader::with_capacity(READ_BUF, f), info)
 }
 
 impl<R: Read + Seek> DsdReader<R> {
@@ -485,6 +507,7 @@ impl<R: Read + Seek> DsdReader<R> {
             block_pos: 0,
             next_block: 0,
             frames_read: 0,
+            at: None,
         })
     }
 
@@ -511,6 +534,11 @@ impl<R: Read + Seek> DsdReader<R> {
                 filled += n;
             }
             done = filled / ch;
+            if self.info.lsb_first {
+                for b in &mut out[..done * ch] {
+                    *b = b.reverse_bits();
+                }
+            }
         } else {
             while done < want {
                 if self.block_pos >= self.block_frames && !self.load_block()? {
@@ -518,10 +546,21 @@ impl<R: Read + Seek> DsdReader<R> {
                 }
                 let take = (want - done).min(self.block_frames - self.block_pos);
                 let bs = self.info.block_size as usize;
-                for f in 0..take {
-                    let row = self.block_pos + f;
-                    for c in 0..ch {
-                        out[(done + f) * ch + c] = self.block[c * bs + row];
+                // De-interleave and (for LSB-first files) bit-reverse in one
+                // pass; `REV` is `u8::reverse_bits` as a table.
+                if self.info.lsb_first {
+                    for f in 0..take {
+                        let row = self.block_pos + f;
+                        for c in 0..ch {
+                            out[(done + f) * ch + c] = REV[self.block[c * bs + row] as usize];
+                        }
+                    }
+                } else {
+                    for f in 0..take {
+                        let row = self.block_pos + f;
+                        for c in 0..ch {
+                            out[(done + f) * ch + c] = self.block[c * bs + row];
+                        }
                     }
                 }
                 self.block_pos += take;
@@ -529,11 +568,6 @@ impl<R: Read + Seek> DsdReader<R> {
             }
         }
 
-        if self.info.lsb_first {
-            for b in &mut out[..done * ch] {
-                *b = b.reverse_bits();
-            }
-        }
         self.frames_read += done as u64;
         Ok(done)
     }
@@ -543,6 +577,7 @@ impl<R: Read + Seek> DsdReader<R> {
     pub fn seek_to_frame(&mut self, frame: u64) -> std::io::Result<()> {
         let frame = frame.min(self.total_frames());
         let ch = self.info.channels as u64;
+        self.at = None;
         if self.info.container == DsdContainer::Dff {
             self.src.seek(SeekFrom::Start(self.info.data_offset + frame * ch))?;
         } else {
@@ -572,6 +607,9 @@ impl<R: Read + Seek> DsdReader<R> {
     }
 
     fn load_block_io(&mut self) -> std::io::Result<bool> {
+        // Taken, not read: every early return and error below leaves the
+        // position unknown; only a completed read re-establishes it.
+        let at = self.at.take();
         let bs = self.info.block_size as u64;
         let ch = self.info.channels as u64;
         let row_bytes = bs * ch;
@@ -597,7 +635,10 @@ impl<R: Read + Seek> DsdReader<R> {
             }
             return Ok(false);
         }
-        self.src.seek(SeekFrom::Start(self.info.data_offset + row_off))?;
+        let target = self.info.data_offset + row_off;
+        if at != Some(target) {
+            self.src.seek(SeekFrom::Start(target))?;
+        }
         let avail = (self.info.data_len - row_off).min(row_bytes) as usize;
         // A DSF block row is `channels` consecutive runs of `block_size`
         // bytes, and a writer always emits whole rows — a short one means the
@@ -620,8 +661,13 @@ impl<R: Read + Seek> DsdReader<R> {
                 ),
             ));
         }
-        self.block[..avail].fill(0);
-        self.src.read_exact(&mut self.block[..avail])?;
+        // `read_exact` overwrites all of `block[..avail]` on success; on
+        // failure the row is marked empty, so its contents are never read.
+        if let Err(e) = self.src.read_exact(&mut self.block[..avail]) {
+            self.block_frames = 0;
+            return Err(e);
+        }
+        self.at = Some(target + avail as u64);
         // Frames in this row: a whole block, never past the declared
         // per-channel sample count.
         let row_frames = (avail as u64 / ch).min(bs);
@@ -640,6 +686,13 @@ impl<R: Read + Seek> DsdReader<R> {
 pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn rev_table_is_reverse_bits() {
+        for b in 0..=255u8 {
+            assert_eq!(REV[b as usize], b.reverse_bits());
+        }
+    }
 
     /// Build a minimal valid DSF file in memory.
     /// `blocks`: per-channel audio blocks, `blocks[row][channel]` of `block_size` bytes.

@@ -774,3 +774,49 @@ fn a_terminated_publisher_leaves_the_old_pair_or_the_complete_new_one() {
         assert_eq!(fx.read_pair().unwrap().0, want.0);
     }
 }
+
+/// 1.6.4 presentation trims change an AAC or Vorbis file's decoded PCM with
+/// no change to its bytes. A generation published before them (its
+/// descriptor has no `decode=` line) must miss for such a file and be
+/// rebuilt; for every other file the descriptor text is unchanged, so its
+/// generations stay exact hits.
+#[test]
+fn a_presentation_revision_retires_untrimmed_analyses_and_nothing_else() {
+    let fx = Fx::new("decode_rev");
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/audio");
+    for (name, rev) in [
+        ("tone-aac.m4a", Some("aac-trim/1")),
+        ("tone-vorbis-1page.ogg", Some("vorbis-tail/1")),
+        ("tone-vorbis.ogg", Some("vorbis-tail/1")),
+        ("tone-alac.m4a", None),
+        ("tone.opus", None),
+        ("tone.aiff", None),
+    ] {
+        let src = fx.root.join(name);
+        fs::copy(data.join(name), &src).unwrap();
+        let now = SourceSnapshot::of_path(&src).unwrap();
+        assert_eq!(now.decode, rev, "{name}");
+        // The probe-free snapshot (chords, lanes) differs only there.
+        assert_eq!(SourceSnapshot { decode: now.decode, ..SourceSnapshot::of_path_bytes(&src).unwrap() }, now);
+        let record = "moosik-analysis/1;bars=8;sr=48000;hop=267".to_string();
+        let current = Descriptor { record: record.clone(), source: now.clone() };
+        // What a build before the trims recorded for the same bytes.
+        let before = Descriptor { record, source: SourceSnapshot { decode: None, ..now.clone() } };
+        assert!(!before.canonical().contains("decode="), "{name}: old text");
+        assert_eq!(current.canonical().ends_with(&format!("decode={}\n", rev.unwrap_or(""))), rev.is_some(), "{name}");
+        // Publish as the old build would have, then look up as this one does.
+        let mut open = OpenSource::open(&src).unwrap();
+        let p = fx.store.publish(&before, "settings-A", [7; 32], b"mix", None, &mut open, &|| false).unwrap();
+        drop(p);
+        let found = fx.store.lookup(&stem(&src, "settings-A"), &current);
+        assert_eq!(found.is_ok(), rev.is_none(), "{name}: exact hit only when the decode is unchanged");
+        // And once rebuilt under the current identity, it is a hit again.
+        if rev.is_some() {
+            let mut open = OpenSource::open(&src).unwrap();
+            drop(fx.store.publish(&current, "settings-A", [8; 32], b"mix2", None, &mut open, &|| false).unwrap());
+            let (_, _, _, mix) = fx.store.lookup(&stem(&src, "settings-A"), &current).ok().expect("rebuilt generation is exact");
+            assert_eq!(&mix[..], b"mix2");
+            assert!(fx.store.lookup(&stem(&src, "settings-A"), &before).is_err(), "{name}: old identity no longer matches");
+        }
+    }
+}

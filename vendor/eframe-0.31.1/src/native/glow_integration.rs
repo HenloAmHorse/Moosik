@@ -625,7 +625,16 @@ impl GlowWinitRunning<'_> {
             .clear_color(&self.integration.egui_ctx.style().visuals);
 
         let has_many_viewports = self.glutin.borrow().viewports.len() > 1;
-        let clear_before_update = !has_many_viewports; // HACK: for some reason, an early clear doesn't "take" on Mac with multiple viewports.
+        // Moosik local patch: under `moosik_windows_linked_viewport`, defer the
+        // clear until after `update()` (line ~760) so an occluded or minimized
+        // pass that skips paint neither touches the GL context nor clears the
+        // back buffer.
+        let clear_before_update =
+            !has_many_viewports && !cfg!(feature = "moosik_windows_linked_viewport"); // HACK: for some reason, an early clear doesn't "take" on Mac with multiple viewports.
+        // Moosik local patch: whether the early clear below was done. It is
+        // left out for a minimized/occluded window, which paints nothing this
+        // frame unless a screenshot needs it (then the clear is done after update).
+        let mut cleared_early = false;
 
         if clear_before_update {
             // clear before we call update, so users can paint between clear-color and egui windows:
@@ -653,14 +662,35 @@ impl GlowWinitRunning<'_> {
                 frame_timer.resume();
             }
 
-            self.painter
-                .borrow()
-                .clear(screen_size_in_pixels, clear_color);
+            if !cfg!(feature = "moosik_windows_linked_viewport")
+                || window.is_minimized() != Some(true)
+            {
+                self.painter
+                    .borrow()
+                    .clear(screen_size_in_pixels, clear_color);
+                cleared_early = true;
+            }
         }
 
         // ------------------------------------------------------------
         // The update function, which could call immediate viewports,
         // so make sure we don't hold any locks here required by the immediate viewports rendeer.
+
+        #[cfg(feature = "moosik_windows_linked_viewport")]
+        if viewport_id == ViewportId::ROOT {
+            super::moosik_counters::set_root_skip_paint(false);
+            let has_screenshot = self
+                .glutin
+                .borrow()
+                .viewports
+                .get(&viewport_id)
+                .is_some_and(|vp| {
+                    vp.actions_requested
+                        .iter()
+                        .any(|action| matches!(action, ActionRequested::Screenshot(_)))
+                });
+            super::moosik_counters::set_root_screenshot_pending(has_screenshot);
+        }
 
         let full_output =
             self.integration
@@ -702,14 +732,40 @@ impl GlowWinitRunning<'_> {
 
         viewport.info.events.clear(); // they should have been processed
         let window = viewport.window.clone().unwrap();
+
+        // Moosik local patch: a minimized window (or a fully occluded root
+        // window whose app requested skip-paint) shows no new pixels, so its
+        // frame is not tessellated, cleared, painted or swapped — leaving the
+        // OS front buffer intact. Everything else still runs: the update above,
+        // texture changes (textures are shared by all viewports), requested
+        // actions, `post_rendering` and viewport output. A pending screenshot
+        // still paints, so it reads what it always read. See `PATCH.md`.
+        #[cfg(feature = "moosik_windows_linked_viewport")]
+        let app_skip_paint = viewport_id == ViewportId::ROOT
+            && super::moosik_counters::take_root_skip_paint();
+        #[cfg(not(feature = "moosik_windows_linked_viewport"))]
+        let app_skip_paint = false;
+
+        let skip_paint = cfg!(feature = "moosik_windows_linked_viewport")
+            && (window.is_minimized() == Some(true) || app_skip_paint)
+            && !viewport
+                .actions_requested
+                .iter()
+                .any(|action| matches!(action, ActionRequested::Screenshot(_)));
+
         let gl_surface = viewport.gl_surface.as_ref().unwrap();
         let egui_winit = viewport.egui_winit.as_mut().unwrap();
 
         egui_winit.handle_platform_output(&window, platform_output);
 
-        let clipped_primitives = integration.egui_ctx.tessellate(shapes, pixels_per_point);
+        let clipped_primitives = if skip_paint {
+            drop(shapes);
+            Vec::new()
+        } else {
+            integration.egui_ctx.tessellate(shapes, pixels_per_point)
+        };
 
-        {
+        if !skip_paint || !textures_delta.is_empty() {
             // We may need to switch contexts again, because of immediate viewports:
             frame_timer.pause();
             change_gl_context(current_gl_context, not_current_gl_context, gl_surface);
@@ -718,16 +774,29 @@ impl GlowWinitRunning<'_> {
 
         let screen_size_in_pixels: [u32; 2] = window.inner_size().into();
 
-        if !clear_before_update {
-            painter.clear(screen_size_in_pixels, clear_color);
-        }
+        if skip_paint {
+            // The same texture changes `paint_and_update_textures` makes, in
+            // the same order, with this window's context current.
+            for (id, image_delta) in &textures_delta.set {
+                painter.set_texture(*id, image_delta);
+            }
+            for &id in &textures_delta.free {
+                painter.free_texture(id);
+            }
+        } else {
+            if !cleared_early {
+                painter.clear(screen_size_in_pixels, clear_color);
+            }
 
-        painter.paint_and_update_textures(
-            screen_size_in_pixels,
-            pixels_per_point,
-            &clipped_primitives,
-            &textures_delta,
-        );
+            painter.paint_and_update_textures(
+                screen_size_in_pixels,
+                pixels_per_point,
+                &clipped_primitives,
+                &textures_delta,
+            );
+            #[cfg(feature = "moosik_mesh_recycle")]
+            integration.egui_ctx.recycle_primitives(clipped_primitives);
+        }
 
         {
             for action in viewport.actions_requested.drain() {
@@ -766,7 +835,7 @@ impl GlowWinitRunning<'_> {
             integration.post_rendering(&window);
         }
 
-        {
+        if !skip_paint {
             // vsync - don't count as frame-time:
             frame_timer.pause();
             profiling::scope!("swap_buffers");
@@ -1576,7 +1645,30 @@ fn render_immediate_viewport(
 
     // ---------------------------------------------------
 
-    let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+    // Moosik local patch: as in `run_ui_and_paint`, a minimized window is not
+    // tessellated, cleared, painted or swapped; its texture changes and its
+    // output are still applied. On restore, winit's non-zero `Resized`
+    // repaints the parent, which repaints this one. A pending screenshot still
+    // paints, as in `run_ui_and_paint`. See `PATCH.md`.
+    let skip_paint = cfg!(feature = "moosik_windows_linked_viewport")
+        && glutin
+            .borrow()
+            .viewports
+            .get(&viewport_id)
+            .is_some_and(|viewport| {
+                viewport.window.as_ref().and_then(|window| window.is_minimized()) == Some(true)
+                    && !viewport
+                        .actions_requested
+                        .iter()
+                        .any(|action| matches!(action, ActionRequested::Screenshot(_)))
+            });
+
+    let clipped_primitives = if skip_paint {
+        drop(shapes);
+        Vec::new()
+    } else {
+        egui_ctx.tessellate(shapes, pixels_per_point)
+    };
 
     let mut glutin = glutin.borrow_mut();
 
@@ -1615,20 +1707,59 @@ fn render_immediate_viewport(
         );
     }
 
-    egui_glow::painter::clear(
-        painter.borrow().gl(),
-        screen_size_in_pixels,
-        [0.0, 0.0, 0.0, 0.0],
-    );
+    if skip_paint {
+        // The same texture changes `paint_and_update_textures` makes, in the
+        // same order, with this window's context current.
+        let mut painter = painter.borrow_mut();
+        for (id, image_delta) in &textures_delta.set {
+            painter.set_texture(*id, image_delta);
+        }
+        for &id in &textures_delta.free {
+            painter.free_texture(id);
+        }
+    } else {
+        egui_glow::painter::clear(
+            painter.borrow().gl(),
+            screen_size_in_pixels,
+            [0.0, 0.0, 0.0, 0.0],
+        );
 
-    painter.borrow_mut().paint_and_update_textures(
-        screen_size_in_pixels,
-        pixels_per_point,
-        &clipped_primitives,
-        &textures_delta,
-    );
+        painter.borrow_mut().paint_and_update_textures(
+            screen_size_in_pixels,
+            pixels_per_point,
+            &clipped_primitives,
+            &textures_delta,
+        );
+        #[cfg(feature = "moosik_mesh_recycle")]
+        egui_ctx.recycle_primitives(clipped_primitives);
+    }
 
-    {
+    // Moosik local patch: upstream never reads a screenshot an immediate
+    // viewport asked for, so it was dropped. Read it here as `run_ui_and_paint`
+    // does: after painting, before the swap, into this viewport's next input.
+    // Only screenshots are taken; other requested actions are left as they
+    // were. See `PATCH.md`.
+    let mut screenshots = Vec::new();
+    viewport.actions_requested.retain(|action| match action {
+        ActionRequested::Screenshot(user_data) => {
+            screenshots.push(user_data.clone());
+            false
+        }
+        _ => true,
+    });
+    for user_data in screenshots {
+        let screenshot = painter.borrow().read_screen_rgba(screen_size_in_pixels);
+        egui_winit
+            .egui_input_mut()
+            .events
+            .push(egui::Event::Screenshot {
+                viewport_id,
+                user_data,
+                image: screenshot.into(),
+            });
+    }
+
+    if !skip_paint {
         profiling::scope!("swap_buffers");
         #[cfg(feature = "moosik_windows_linked_viewport")]
         super::moosik_counters::bump(super::moosik_counters::Counter::Present, false);

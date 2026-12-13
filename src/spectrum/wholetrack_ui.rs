@@ -149,6 +149,9 @@ pub struct WholeTrackView {
     pub plane: Plane,
     /// The playhead, in seconds. Set by the window's tick.
     pub playhead: f64,
+    /// True when the root window is fully covered by other windows: suppress
+    /// immediate repaint requests from decorative toys / worker polling.
+    pub occluded: bool,
     view: Option<View>,
     snapshot: Option<Snapshot>,
     unavailable: Option<Unavailable>,
@@ -202,9 +205,9 @@ pub struct WholeTrackView {
     /// The song's notes (for the file they were read for), and one being written.
     notes: Option<(std::path::PathBuf, Vec<super::wholetrack_marks::Note>)>,
     note_draft: Option<(f64, f32, String)>,
-    /// A picture being saved: where to, and which part of the window; and
-    /// what became of the last one.
-    shot: Option<(std::path::PathBuf, Rect)>,
+    /// A picture being saved: where to, which part of the window, and the
+    /// tag its screenshot comes back with; and what became of the last one.
+    shot: Option<(std::path::PathBuf, Rect, egui::UserData)>,
     shot_msg: Option<String>,
     /// Another version of the song (1.6.3): its difference from this one
     /// (for this file and that one), as a picture; the job working it out;
@@ -302,6 +305,11 @@ impl WholeTrackView {
             self.view = None;
         }
         self.unavailable = None;
+        // A picture asked for but not yet taken: its screenshot reply is lost
+        // with the view, and waiting on it would repaint every frame forever.
+        if self.shot.take().is_some() {
+            self.shot_msg = Some("The picture was not saved: the view closed before it was taken.".into());
+        }
         // Always, not only while busy: a completion can sit in the queue
         // after its thread was reaped. Dropping it here frees its raster.
         // Nonblocking; at most one thread can have sent.
@@ -468,7 +476,9 @@ impl WholeTrackView {
                             p.circle_filled(c + egui::vec2(-2.0, -1.0), 0.9, Color32::BLACK);
                             p.circle_filled(c + egui::vec2(2.0, -1.0), 0.9, Color32::BLACK);
                             p.line_segment([c + egui::vec2(-2.0, 2.0), c + egui::vec2(2.0, 2.0)], Stroke::new(1.0, Color32::BLACK));
-                            ui.ctx().request_repaint();
+                            if !self.occluded {
+                                ui.ctx().request_repaint();
+                            }
                             if !self.toys_found.contains(&"tuner") {
                                 self.toys_found.push("tuner");
                             }
@@ -484,7 +494,15 @@ impl WholeTrackView {
             if let Some(b) = self.sel {
                 ui.separator();
                 ui.label(egui::RichText::new(format!("Box {:.1}–{:.1} s, {:.0}–{:.0} Hz", b.t0, b.t1, b.f0.min(b.f1), b.f0.max(b.f1))).size(11.0));
-                if ui.small_button("Listen to the box").on_hover_text(format!("Play only that stretch (up to {:.0} s) and only those frequencies. The song pauses; this never goes through bit-perfect output", crate::audition::MAX_SECONDS)).clicked() {
+                if ui.small_button("Listen to the box")
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Play only that stretch (up to {:.0} s) and only those frequencies. The song pauses; this never goes through bit-perfect output",
+                            crate::audition::MAX_SECONDS
+                        ));
+                    })
+                    .clicked()
+                {
                     action = Some(Action::Audition(b));
                 }
                 if ui.small_button("Clear box").clicked() {
@@ -522,10 +540,14 @@ impl WholeTrackView {
                 }
                 Some((_, other, Ok(d))) => {
                     let mut on = !self.hide_versions;
-                    let name = other.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    if ui.toggle_value(&mut on, "Versions").on_hover_text(format!(
-                        "{name} against this song, a sixth of an octave a row: red where it is louder, blue where quieter (±6 dB), \
-                         after sliding it {:+.1} s to line up and taking {:+.1} dB off its overall level", d.lag_s, d.level_db)).changed()
+                    let (lag_s, level_db) = (d.lag_s, d.level_db);
+                    if ui.toggle_value(&mut on, "Versions").on_hover_ui(|ui| {
+                        let name = other.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        ui.label(format!(
+                            "{name} against this song, a sixth of an octave a row: red where it is louder, blue where quieter (±6 dB), \
+                             after sliding it {lag_s:+.1} s to line up and taking {level_db:+.1} dB off its overall level"
+                        ));
+                    }).changed()
                     {
                         self.hide_versions = !on;
                     }
@@ -558,7 +580,7 @@ impl WholeTrackView {
             if ui.small_button("Save picture…").on_hover_text("Save what this view shows, axes and lanes included, as a PNG (Fit track first for the whole song)").clicked()
                 && let Some(to) = rfd::FileDialog::new().set_title("Save the picture").add_filter("PNG", &["png"]).set_file_name("spectrum.png").save_file()
             {
-                self.shot = Some((to, Rect::NOTHING));
+                self.shot = Some((to, Rect::NOTHING, egui::UserData::new("whole-track picture")));
             }
             if let Some(m) = &self.shot_msg {
                 ui.label(egui::RichText::new(m.as_str()).size(11.0));
@@ -810,9 +832,7 @@ impl WholeTrackView {
             // This frame's own wheel movement, not egui's smoothed scroll: a
             // smoothed notch keeps arriving for frames after it, by when Shift
             // may be up and a frequency zoom would turn into a time zoom.
-            let (scroll, zoom, shift) = ui.input(|i| (i.raw_scroll_delta, i.zoom_delta(), i.modifiers.shift));
-            let dy = if scroll.y != 0.0 { scroll.y } else { scroll.x };
-            let k = (-dy as f64 * 0.003).exp() / zoom as f64;
+            let (k, shift) = ui.input(|i| (wheel_zoom_factor(i), i.modifiers.shift));
             if k != 1.0 {
                 let sr = sub.iter().find(|r| r.contains(p)).copied().unwrap_or(plot);
                 let mut at = to_data(&drawn, sr, p);
@@ -937,7 +957,11 @@ impl WholeTrackView {
                 Some((_, a)) => (a.level.lock().ok().and_then(|l| l.clone()), Some(a.clone())),
                 None => (None, None),
             }).collect();
-        let mut plans: Vec<_> = self.rings.iter().map(|r| r.plan(view, snap.frames())).collect();
+        // The camera's column spans depend only on the view, the width and
+        // the frame count: made once this frame, shared by every ring (all
+        // rings are `size.0` wide) and every landed batch.
+        let cam_spans = Ring::camera_spans(&view, size.0, snap.frames());
+        let mut plans: Vec<_> = self.rings.iter().map(|r| r.plan_from(view, cam_spans.clone())).collect();
         let cost = |plans: &[super::wholetrack_ring::Plan]| -> usize {
             plans.iter().zip(&held).map(|(p, (l, a))| p.read_spans()
                 .map(|sp| held_cost(l.as_deref(), a.as_ref().and_then(|a| a.pyramid.get()), sp, g.data_bars))
@@ -961,15 +985,23 @@ impl WholeTrackView {
         // Columns the worker read: stored by their span, whatever camera
         // asked for them; a column is used only where a camera needs exactly
         // that span (see `Ring::plan`).
-        let had_landed = !landed.is_empty();
-        for d in landed {
-            for (r, m) in self.rings.iter_mut().zip(&d.colmax) {
-                let now = r.plan(view, snap.frames());
-                r.put_landed_columns(&now, &d.cols, m);
-                r.stats.cells_async += d.cols.iter().map(|(_, (a, b))| (b - a) * g.data_bars).sum::<usize>() as u64;
+        if !landed.is_empty() {
+            // Storing a landed column reads only the camera's spans and left
+            // edge, never what is missing.
+            let now = super::wholetrack_ring::Plan {
+                view,
+                base: Ring::base_of(&view, size.0),
+                spans: cam_spans.clone(),
+                missing: Vec::new(),
+            };
+            for d in landed {
+                for (r, m) in self.rings.iter_mut().zip(&d.colmax) {
+                    r.put_landed_columns(&now, &d.cols, m);
+                    r.stats.cells_async += d.cols.iter().map(|(_, (a, b))| (b - a) * g.data_bars).sum::<usize>() as u64;
+                }
             }
+            plans = self.rings.iter().map(|r| r.plan_from(view, cam_spans.clone())).collect();
         }
-        if had_landed { plans = self.rings.iter().map(|r| r.plan(view, snap.frames())).collect(); }
         // What reading the missing columns here costs through what is already
         // built for each plane (a level answers in up to three cheap rows, see
         // `held_cost`); nothing is built on this thread.
@@ -1121,7 +1153,9 @@ impl WholeTrackView {
                 painter.line_segment([Pos2::new(lx, y), Pos2::new(lx - 2.0 + if k % 2 == 0 { step } else { -step }, y + 4.0)], Stroke::new(0.8, ink));
             }
             painter.line_segment([Pos2::new(x + 10.0, y - 1.0), Pos2::new(x + 13.0, y - 5.0)], Stroke::new(0.7, ink));
-            ui.ctx().request_repaint();
+            if !self.occluded {
+                ui.ctx().request_repaint();
+            }
             if !self.toys_found.contains(&"ant") {
                 self.toys_found.push("ant");
             }
@@ -1190,12 +1224,12 @@ impl WholeTrackView {
         super::text_inside(&painter, Pos2::new(plot.left(), rect.bottom() - 1.0), egui::Align2::LEFT_BOTTOM,
             self.readout.clone(), egui::FontId::monospace(12.0), Color32::from_gray(215));
         // A picture asked for: this frame's whole-track area, then the reply.
-        if let Some((to, at)) = &mut self.shot {
+        if let Some((to, at, tag)) = &mut self.shot {
             if *at == Rect::NOTHING {
                 *at = rect;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(tag.clone()));
             } else if let Some(img) = ui.input(|i| i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                egui::Event::Screenshot { image, user_data, .. } if user_data == tag => Some(image.clone()),
                 _ => None,
             })) {
                 let ppp = ui.ctx().pixels_per_point();
@@ -1224,7 +1258,7 @@ impl WholeTrackView {
             super::text_inside(&painter, Pos2::new(plot.left(), plot.top() + 2.0), egui::Align2::LEFT_TOP,
                 line, egui::FontId::monospace(10.0), Color32::from_rgb(255, 220, 80));
         }
-        if self.worker.busy() {
+        if self.worker.busy() && !self.occluded {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
         action
@@ -1318,14 +1352,27 @@ impl WholeTrackView {
                 }
             }
         }
-        if self.lanes.is_none() && self.lanes_job.is_none() {
+        // A song still arriving (YouTube) is not read yet: its file is not
+        // there, and the error would be kept for good.
+        if self.lanes.is_none() && self.lanes_job.is_none() && crate::youtube::stream::downloading(&path) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else if self.lanes.is_none() && self.lanes_job.is_none() {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::channel();
             let (p, s) = (path.clone(), stop.clone());
             let _ = std::thread::Builder::new().name("lanes".into()).spawn(move || {
+                crate::background_thread();
                 let _ = tx.send(crate::lanes::analyze_cached(&p, &s));
             });
             self.lanes_job = Some((path, stop, rx));
+        }
+    }
+
+    /// `path` is all in now (a download finished): what was found for it
+    /// before is let go, so it is worked out again from the whole file.
+    pub fn forget_lanes(&mut self, path: &std::path::Path) {
+        if self.lanes.as_ref().is_some_and(|(p, _)| p == path) {
+            self.lanes = None;
         }
     }
 
@@ -1554,6 +1601,21 @@ fn add_stats(a: RingStats, b: RingStats) -> RingStats {
 }
 
 /// Frame and bar position of a screen point.
+/// This frame's zoom from the wheel (and a pinch), as a factor on the span.
+/// Ctrl+wheel arrives in `raw_scroll_delta` and again, smoothed over the
+/// frames after it, in `zoom_delta()`: taking both zoomed twice as far and
+/// kept zooming after the notch. Only the raw wheel counts; a pinch is
+/// taken as its own events (or touches) give it, unsmoothed.
+pub(crate) fn wheel_zoom_factor(i: &egui::InputState) -> f64 {
+    let scroll = i.raw_scroll_delta;
+    let dy = if scroll.y != 0.0 { scroll.y } else { scroll.x };
+    let pinch = i.multi_touch().map_or_else(
+        || i.raw.events.iter().map(|e| if let egui::Event::Zoom(f) = e { *f } else { 1.0 }).product::<f32>(),
+        |t| t.zoom_delta,
+    );
+    (-dy as f64 * 0.003).exp() / pinch as f64
+}
+
 fn to_data(v: &View, r: Rect, p: Pos2) -> (f64, f64) {
     let fx = ((p.x - r.left()) / r.width()) as f64;
     let fy = ((r.bottom() - p.y) / r.height()) as f64;
@@ -1808,6 +1870,28 @@ mod lanes_job_tests {
         assert!(v.lanes_job.is_none(), "still none on the next frame");
         assert!(matches!(&v.lanes, Some((_, Err(e))) if e == "the lanes stopped unexpectedly"));
     }
+
+    #[test]
+    fn lanes_wait_for_a_download_to_finish_and_forget_an_earlier_answer() {
+        let dir = std::env::temp_dir().join(format!("moosik-lanes-dl-{}", std::process::id()));
+        let path = dir.join("song.m4a");
+        let mut v = WholeTrackView::new();
+        v.path = Some(path.clone());
+        let ctx = egui::Context::default();
+        crate::youtube::stream::begin(&path, dir.join("song.m4a.part"), 1000);
+        v.tick_lanes(&ctx);
+        assert!(v.lanes_job.is_none() && v.lanes.is_none(), "nothing read while it arrives");
+        crate::youtube::stream::end(&path, true);
+        // An answer kept from before (say, an error) goes once it is all in.
+        v.lanes = Some((path.clone(), Err("gone".into())));
+        v.forget_lanes(std::path::Path::new("C:/synthetic/other.flac"));
+        assert!(v.lanes.is_some(), "another file's arrival keeps it");
+        v.forget_lanes(&path);
+        assert!(v.lanes.is_none());
+        v.tick_lanes(&ctx);
+        let (_, stop, _) = v.lanes_job.take().expect("started once the download is over");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -1863,4 +1947,24 @@ fn save_png(img: &egui::ColorImage, at: Rect, ppp: f32, to: &std::path::Path) ->
         }
     }
     image::save_buffer(to, &rgba, (x1 - x0) as u32, (y1 - y0) as u32, image::ColorType::Rgba8).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod r7_shot_tests {
+    use super::*;
+
+    /// 9: a picture still pending when the view goes off screen is dropped
+    /// (with a message), not left waiting and repainting when it reopens;
+    /// and another screenshot in the window is not taken for it.
+    #[test]
+    fn a_pending_picture_is_dropped_when_the_view_retires() {
+        let mut v = WholeTrackView::new();
+        let tag = egui::UserData::new("whole-track picture");
+        v.shot = Some(("x.png".into(), Rect::from_min_size(Pos2::ZERO, egui::vec2(10.0, 10.0)), tag.clone()));
+        v.retire();
+        assert!(v.shot.is_none());
+        assert!(v.shot_msg.as_deref().is_some_and(|m| m.contains("not saved")));
+        assert!(egui::UserData::default() != tag, "an untagged screenshot is not this one");
+        assert!(tag.clone() == tag);
+    }
 }

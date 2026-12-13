@@ -115,5 +115,10 @@ skipping regardless of scale, no pass flushing — are each caught.
 
 | file | change |
 |---|---|
-| `src/context.rs` | `update_fonts_mut`: `nested_in_same_fonts` (an outer pass at the same scale and texture cap), and `fonts.begin_pass` skipped only when it holds **and** the shared `Fonts`' actual cap equals the request (marked `MOOSIK PATCH`) |
+| `src/context.rs` | `update_fonts_mut`: `nested_in_same_fonts` (an outer pass at the same scale and texture cap), and `fonts.begin_pass` skipped only when it holds **and** the shared `Fonts`' actual cap equals the request (marked `MOOSIK PATCH`); persistent `Tessellator` + recycled `Mesh` pool (`recycle_primitives`), `Arc<Vec<_>>` plugin lists, `preserve_skipped_ui_pass` (keeps galleys, visible areas, focus, frame caches, and `prev_pass` intact across intentionally skipped occluded/minimized passes) |
+| `src/memory/mod.rs` | `Areas::discard_current_pass` used by `preserve_skipped_ui_pass` to prevent `Area` fade-in and layer reorder on Frame 1 after uncover |
+| `src/layers.rs` | `GraphicLayers::drain`: pre-size `all_shapes` once |
+| `src/util/id_type_map.rs` | `insert_temp` / `insert_persisted`: in-place overwrite when key and `T` match |
+| `src/painter.rs` | `has_color_transform`, `text_str`, `layout_str`, `layout_no_wrap_str` |
+| `src/widget_text.rs`, `src/widgets/label.rs` | route `WidgetText::RichText` through `Fonts::layout_single_section` to avoid `Vec<LayoutSection>` allocation on `GalleyCache` hits |
 | `PATCH.md`, `LICENSE-MIT`, `LICENSE-APACHE` | added |

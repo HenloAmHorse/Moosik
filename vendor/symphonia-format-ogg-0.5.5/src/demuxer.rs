@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom};
 
+use symphonia_core::codecs::CODEC_TYPE_VORBIS;
 use symphonia_core::errors::{reset_error, seek_error, unsupported_error};
 use symphonia_core::errors::{Error, Result, SeekErrorKind};
 use symphonia_core::formats::prelude::*;
@@ -88,13 +89,11 @@ impl OggReader {
         }
     }
 
-    fn discard_logical_packet(&mut self) {
+    fn take_logical_packet(&mut self) -> Option<Packet> {
         let page = self.pages.page();
 
         // Consume a packet from the logical stream belonging to the current page.
-        if let Some(stream) = self.streams.get_mut(&page.header.serial) {
-            stream.consume_packet();
-        }
+        self.streams.get_mut(&page.header.serial).and_then(LogicalStream::next_packet)
     }
 
     fn next_logical_packet(&mut self) -> Result<Packet> {
@@ -128,6 +127,10 @@ impl OggReader {
             }
             return Ok(SeekedTo { track_id: serial, required_ts, actual_ts: 0 });
         }
+        let vorbis = self.streams[&serial].codec_params().codec == CODEC_TYPE_VORBIS;
+        // Leave room for a continued packet and its predecessor when seeking
+        // Vorbis (whose maximum window is 8192 samples).
+        let scan_ts = if vorbis { required_ts.saturating_sub(16_384) } else { required_ts };
         // If the reader is seekable, then use the bisection method to coarsely seek to the nearest
         // page that ends before the required timestamp.
         if self.reader.is_seekable() {
@@ -170,12 +173,12 @@ impl OggReader {
                     start_ts, end_ts, start_byte_pos, mid_byte_pos, end_byte_pos,
                 );
 
-                if required_ts < start_ts {
+                if scan_ts < start_ts {
                     // The required timestamp is less-than the timestamp of the first sample in the
                     // page. Update the upper bound and bisect again.
                     end_byte_pos = mid_byte_pos;
                 }
-                else if required_ts > end_ts {
+                else if scan_ts > end_ts {
                     // The required timestamp is greater-than the timestamp of the final sample in
                     // the in the page. Update the lower bound and bisect again.
                     start_byte_pos = mid_byte_pos;
@@ -213,18 +216,27 @@ impl OggReader {
         }
 
         // Consume packets until reaching the desired timestamp.
+        let mut predecessor = None;
         let actual_ts = loop {
             match self.peek_logical_packet() {
                 Some(packet) => {
-                    if packet.track_id() == serial && packet.ts + packet.dur >= required_ts {
+                    let end = packet.ts.saturating_add(packet.dur);
+                    let contains = if vorbis { end > required_ts } else { end >= required_ts };
+                    if packet.track_id() == serial && contains {
                         break packet.ts;
                     }
 
-                    self.discard_logical_packet();
+                    let packet = self.take_logical_packet().expect("packet was just peeked");
+                    if vorbis && packet.track_id() == serial {
+                        predecessor = Some(packet);
+                    }
                 }
                 _ => self.read_page()?,
             }
         };
+        if let Some(packet) = predecessor {
+            self.streams.get_mut(&serial).unwrap().prepend_packet(packet);
+        }
 
         debug!(
             "seeked track={:#x} to packet_ts={} (delta={})",

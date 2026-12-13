@@ -25,6 +25,9 @@ pub struct Song {
     pub genre: Option<String>,
     #[serde(default)]
     pub track: Option<u32>,
+    /// The disc of a multi-disc album.
+    #[serde(default)]
+    pub disc: Option<u32>,
     #[serde(default)]
     pub seconds: Option<f32>,
     /// When it first appeared in the library (Unix seconds).
@@ -43,26 +46,33 @@ impl Song {
 pub struct Library {
     pub folders: Vec<PathBuf>,
     pub songs: Vec<Song>,
+    /// Which tags its songs were read with (`TAGS`); a library read with
+    /// fewer has every song read again once, keeping its date.
+    #[serde(default)]
+    pub tags: u32,
 }
 
+/// The tags a scan reads now: 1 = the album artist too, 2 = the disc too.
+pub const TAGS: u32 = 2;
+
 /// What a scan reads from a file: (title, artist, album, album artist,
-/// year, genre, track number, seconds).
-pub type Read = fn(&Path) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<f32>);
+/// year, genre, track number, disc number, seconds).
+pub type Read = fn(&Path) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<u32>, Option<f32>);
 
 pub fn file(moosik: &Path) -> PathBuf {
     moosik.join("library.json")
 }
 
 pub fn load(moosik: &Path) -> Library {
-    std::fs::read_to_string(file(moosik)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    crate::load_json(&file(moosik))
 }
 
 pub fn save(moosik: &Path, lib: &Library) -> Result<(), String> {
     let f = file(moosik);
     let _ = std::fs::create_dir_all(moosik);
-    let tmp = f.with_extension("json.part");
     let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &f)).map_err(|e| format!("{}: {e}", f.display()))
+    // Flushed before the rename: a power cut never leaves an empty library.json.
+    crate::write_atomic(&f, text).map_err(|e| format!("{}: {e}", f.display()))
 }
 
 fn stamp(m: &std::fs::Metadata) -> u64 {
@@ -74,6 +84,9 @@ fn stamp(m: &std::fs::Metadata) -> u64 {
 pub struct Progress {
     pub seen: AtomicUsize,
     pub read: AtomicUsize,
+    /// Set before the scan starts: its workers run at background priority
+    /// (CPU and disk), for the automatic rescans that follow the folders.
+    pub background: AtomicBool,
 }
 
 fn is_link_or_reparse(e: &std::fs::DirEntry, m: &std::fs::Metadata) -> bool {
@@ -103,11 +116,13 @@ pub fn scan(old: &Library, accept: fn(&Path) -> bool, read: Read, cancel: &Atomi
         return Err("cancelled".into());
     }
     if old.folders.is_empty() {
-        return Ok(Library { folders: Vec::new(), songs: Vec::new() });
+        return Ok(Library { folders: Vec::new(), songs: Vec::new(), tags: TAGS });
     }
 
     let known: HashMap<&Path, &Song> = old.songs.iter().map(|s| (s.path.as_path(), s)).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // Songs read with fewer tags than a scan reads now are read again.
+    let fresh = old.tags >= TAGS;
 
     struct ScanQueue {
         dirs: Vec<(PathBuf, PathBuf)>,
@@ -117,6 +132,10 @@ pub fn scan(old: &Library, accept: fn(&Path) -> bool, read: Read, cancel: &Atomi
         done: bool,
     }
 
+    // A music folder that cannot be opened (drive unplugged, NAS offline)
+    // keeps its songs as they were: they come back, with their dates, when
+    // it does.
+    let unreachable: Vec<&PathBuf> = old.folders.iter().filter(|d| std::fs::read_dir(d).is_err()).collect();
     let mut init_seen = HashSet::new();
     let mut init_dirs = Vec::new();
     // Root folders come in `old.folders` stack order (`pop()` walked last first).
@@ -154,6 +173,9 @@ pub fn scan(old: &Library, accept: fn(&Path) -> bool, read: Read, cancel: &Atomi
             let known_ref = &known;
             let per_ref = &per_worker;
             s.spawn(move || {
+                if progress.background.load(Ordering::Relaxed) {
+                    crate::background_thread();
+                }
                 let mut local_songs: Vec<Song> = Vec::new();
                 loop {
                     if cancel.load(Ordering::Relaxed) {
@@ -200,7 +222,13 @@ pub fn scan(old: &Library, accept: fn(&Path) -> bool, read: Read, cancel: &Atomi
                             let mut seen_inc = 0usize;
                             if let Ok(rd) = std::fs::read_dir(&dir) {
                                 for e in rd.flatten() {
-                                    let Ok(m) = e.metadata() else { continue };
+                                    let Ok(mut m) = e.metadata() else { continue };
+                                    // A junction or directory link: what it points to
+                                    // (the link's own metadata is never a directory).
+                                    if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                                        let Ok(t) = std::fs::metadata(e.path()) else { continue };
+                                        m = t;
+                                    }
                                     if m.is_dir() {
                                         let path = e.path();
                                         // Only links/reparse points can break out of `canon_dir` and loop.
@@ -219,7 +247,7 @@ pub fn scan(old: &Library, accept: fn(&Path) -> bool, read: Read, cancel: &Atomi
                                     seen_inc += 1;
                                     let (size, mtime) = (m.len(), stamp(&m));
                                     match known_ref.get(path.as_path()) {
-                                        Some(s) if s.size == size && s.mtime == mtime => local_songs.push((*s).clone()),
+                                        Some(s) if fresh && s.size == size && s.mtime == mtime => local_songs.push((*s).clone()),
                                         old_song => {
                                             let added = old_song.map_or(now, |s| s.added);
                                             reads.push((path, size, mtime, added));
@@ -252,7 +280,7 @@ pub fn scan(old: &Library, accept: fn(&Path) -> bool, read: Read, cancel: &Atomi
                                     break;
                                 }
                                 progress.read.fetch_add(1, Ordering::Relaxed);
-                                let (title, artist, album, album_artist, year, genre, track, seconds) = read(&path);
+                                let (title, artist, album, album_artist, year, genre, track, disc, seconds) = read(&path);
                                 local_songs.push(Song {
                                     path,
                                     size,
@@ -264,6 +292,7 @@ pub fn scan(old: &Library, accept: fn(&Path) -> bool, read: Read, cancel: &Atomi
                                     year,
                                     genre,
                                     track,
+                                    disc,
                                     seconds,
                                     added,
                                 });
@@ -295,8 +324,12 @@ pub fn scan(old: &Library, accept: fn(&Path) -> bool, read: Read, cancel: &Atomi
     for p in parts {
         songs.extend(p);
     }
+    if !unreachable.is_empty() {
+        songs.extend(old.songs.iter().filter(|s| unreachable.iter().any(|r| s.path.starts_with(r))).cloned());
+    }
     songs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(Library { folders: old.folders.clone(), songs })
+    songs.dedup_by(|a, b| a.path == b.path);
+    Ok(Library { folders: old.folders.clone(), songs, tags: TAGS })
 }
 
 /// An album: its name, the artist it is filed under, its year, and its songs
@@ -349,11 +382,11 @@ pub fn albums(lib: &Library) -> Vec<Album> {
     buckets
         .into_iter()
         .map(|(_, mut idx)| {
+            // Disc, then track: a song with no disc number is on disc 1.
+            let order = |s: &Song| (s.disc.unwrap_or(1), s.track.unwrap_or(u32::MAX));
             idx.sort_by(|&a, &b| {
-                lib.songs[a]
-                    .track
-                    .unwrap_or(u32::MAX)
-                    .cmp(&lib.songs[b].track.unwrap_or(u32::MAX))
+                order(&lib.songs[a])
+                    .cmp(&order(&lib.songs[b]))
                     .then_with(|| lib.songs[a].path.cmp(&lib.songs[b].path))
             });
             let first = &lib.songs[idx[0]];
@@ -367,11 +400,18 @@ pub fn albums(lib: &Library) -> Vec<Album> {
         .collect()
 }
 
-/// Artists with their song counts, by name.
+/// The same artist or genre name, in any letter case (as `artists` and
+/// `genres` group them: "Beyoncé" and "BEYONCÉ" are one). No allocation.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Artists (the ones albums are filed under) with their song counts, by name.
 pub fn artists(lib: &Library) -> Vec<(String, usize)> {
     let mut map: BTreeMap<String, (String, usize)> = BTreeMap::new();
     for s in &lib.songs {
-        let e = map.entry(s.artist.to_lowercase()).or_insert_with(|| (s.artist.clone(), 0));
+        let a = s.album_artist();
+        let e = map.entry(a.to_lowercase()).or_insert_with(|| (a.to_string(), 0));
         e.1 += 1;
     }
     map.into_values().collect()
@@ -419,7 +459,7 @@ fn contains_ascii_case_insensitive(hay: &[u8], needle_lower: &[u8]) -> bool {
 /// Exact equivalent of `field.to_lowercase().contains(word_lower)` with zero
 /// per-call heap allocations (`scratch` is reused only for non-ASCII fields).
 #[inline]
-fn field_contains_lower(field: &str, word_lower: &str, word_is_ascii: bool, scratch: &mut String) -> bool {
+pub(crate) fn field_contains_lower(field: &str, word_lower: &str, word_is_ascii: bool, scratch: &mut String) -> bool {
     if field.is_ascii() {
         if !word_is_ascii {
             return false;
@@ -486,7 +526,7 @@ impl Smart {
             Smart::RecentlyAdded => "Recently added",
             Smart::NeverPlayed => "Never played",
             Smart::RecentlyPlayed => "Recently played",
-            Smart::Forgotten => "Forgotten favourites",
+            Smart::Forgotten => "Forgotten favorites",
             Smart::OnThisDay => "On this day",
             Smart::MixesWith => "Mixes with this song",
         }
@@ -638,16 +678,39 @@ pub fn similar(lib: &Library, seed: &Song, bpm: impl Fn(&Path) -> Option<f32>, n
 mod tests {
     use super::*;
 
-    fn fake_read(p: &Path) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<f32>) {
+    fn fake_read(p: &Path) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<u32>, Option<f32>) {
         // "Artist - Album - 03 Title.flac"
         let stem = p.file_stem().unwrap().to_string_lossy().to_string();
         let parts: Vec<&str> = stem.split(" - ").collect();
         let (n, t) = parts[2].split_once(' ').unwrap();
-        (t.into(), parts[0].into(), parts[1].into(), None, Some(2020), Some("Synth".into()), n.parse().ok(), Some(90.0))
+        (t.into(), parts[0].into(), parts[1].into(), None, Some(2020), Some("Synth".into()), n.parse().ok(), None, Some(90.0))
     }
 
     fn accept(p: &Path) -> bool {
         p.extension().is_some_and(|e| e == "flac")
+    }
+
+    /// The library is saved through `write_atomic` (flushed, then renamed),
+    /// so it round-trips, leaves no temp file and, like every profile file,
+    /// is never saved over one that could not be read at start-up.
+    #[cfg(windows)]
+    #[test]
+    fn the_library_is_saved_atomically_and_never_over_an_unread_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let ok = crate::spectrum::test_profile::root().join("library-save-ok");
+        let l = Library { folders: vec![PathBuf::from(r"D:\Music")], songs: vec![], ..Default::default() };
+        save(&ok, &l).unwrap();
+        assert_eq!(load(&ok).folders, l.folders);
+        assert_eq!(std::fs::read_dir(&ok).unwrap().count(), 1, "only library.json is left");
+
+        let held_dir = crate::spectrum::test_profile::root().join("library-save-held");
+        std::fs::create_dir_all(&held_dir).unwrap();
+        std::fs::write(file(&held_dir), br#"{"folders":["E:/Mine"],"songs":[]}"#).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(file(&held_dir)).unwrap();
+        assert!(load(&held_dir).folders.is_empty());
+        drop(held);
+        assert!(save(&held_dir, &Library::default()).is_err());
+        assert_eq!(load(&held_dir).folders, vec![PathBuf::from("E:/Mine")]);
     }
 
     #[test]
@@ -658,7 +721,7 @@ mod tests {
         for n in ["Band - First - 02 Two.flac", "Band - First - 01 One.flac", "sub/Solo - Alone - 01 Only.flac", "notes.txt"] {
             std::fs::write(dir.join(n), b"x").unwrap();
         }
-        let lib = Library { folders: vec![dir.clone()], songs: Vec::new() };
+        let lib = Library { folders: vec![dir.clone()], songs: Vec::new(), tags: 0 };
         let (c, p) = (AtomicBool::new(false), Progress::default());
         let lib = scan(&lib, accept, fake_read, &c, &p).unwrap();
         assert_eq!(lib.songs.len(), 3);
@@ -681,6 +744,107 @@ mod tests {
         assert_eq!(artists(&third), [("Band".to_string(), 3)]);
         assert_eq!(search(&third, "band new").len(), 1);
         assert_eq!(search(&third, "BAND").len(), 3);
+        // A library read with fewer tags is read again, once, dates kept.
+        let mut older = third.clone();
+        older.tags = TAGS - 1;
+        older.songs.iter_mut().for_each(|s| s.added = 7);
+        let p4 = Progress::default();
+        let fourth = scan(&older, accept, fake_read, &c, &p4).unwrap();
+        assert_eq!((p4.read.load(Ordering::Relaxed), fourth.tags), (3, TAGS));
+        assert!(fourth.songs.iter().all(|s| s.added == 7));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A linked subfolder (junction or directory symlink) is scanned, and a
+    /// link back up to its own folder does not loop.
+    #[test]
+    fn linked_subfolders_are_scanned_once() {
+        let dir = std::env::temp_dir().join(format!("moosik-lib-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("music")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        std::fs::write(dir.join("elsewhere/Band - Far - 01 Away.flac"), b"x").unwrap();
+        std::fs::write(dir.join("music/Band - Near - 01 Home.flac"), b"x").unwrap();
+        // A junction needs no admin rights (a directory symlink may).
+        #[cfg(windows)]
+        let link = |to: &Path, at: &Path| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to)
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW).status().is_ok_and(|s| s.success())
+        };
+        #[cfg(unix)]
+        let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).is_ok();
+        assert!(link(&dir.join("elsewhere"), &dir.join("music").join("linked")), "make a junction");
+        assert!(link(&dir.join("music"), &dir.join("music").join("loop")), "make a loop");
+        let lib = Library { folders: vec![dir.join("music")], songs: Vec::new(), tags: TAGS };
+        let (c, p) = (AtomicBool::new(false), Progress::default());
+        let lib = scan(&lib, accept, fake_read, &c, &p).unwrap();
+        let mut titles: Vec<&str> = lib.songs.iter().map(|s| s.title.as_str()).collect();
+        titles.sort();
+        assert_eq!(titles, ["Away", "Home"]);
+        // Junctions are removed as directories; the targets stay.
+        for l in ["music/linked", "music/loop"] {
+            let _ = std::fs::remove_dir(dir.join(l));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A compilation is one album under its album artist, and that artist is
+    /// the one listed (its albums are the ones the Artist page shows).
+    #[test]
+    fn a_compilation_is_one_album_under_its_album_artist() {
+        let song = |p: &str, artist: &str| Song {
+            path: p.into(), size: 1, mtime: 1, title: p.into(), artist: artist.into(), album: "Hits".into(),
+            album_artist: Some("Various Artists".into()), year: None, genre: None, disc: None, track: None, seconds: None, added: 0,
+        };
+        let lib = Library { folders: vec![], songs: vec![song("1", "A"), song("2", "B feat. C"), song("3", "D")], tags: TAGS };
+        let al = albums(&lib);
+        assert_eq!((al.len(), al[0].artist.as_str(), al[0].songs.len()), (1, "Various Artists", 3));
+        assert_eq!(artists(&lib), [("Various Artists".to_string(), 3)]);
+    }
+
+    #[test]
+    fn names_match_in_any_case_beyond_ascii() {
+        assert!(same_name("Beyoncé", "BEYONCÉ"));
+        assert!(same_name("Ария", "АРИЯ"));
+        assert!(same_name("abc", "ABC"));
+        assert!(!same_name("Beyoncé", "Beyonce"));
+    }
+
+    /// Two discs, each tracked from 1: disc 1 plays through, then disc 2.
+    #[test]
+    fn a_multi_disc_album_plays_disc_by_disc() {
+        let song = |p: &str, disc: Option<u32>, track: u32| Song {
+            path: p.into(), size: 1, mtime: 1, title: p.into(), artist: "A".into(), album: "Double".into(),
+            album_artist: None, year: None, genre: None, disc, track: Some(track), seconds: None, added: 0,
+        };
+        let lib = Library { folders: vec![], tags: TAGS, songs: vec![
+            song("a", Some(2), 1), song("b", Some(1), 2), song("c", Some(2), 2), song("d", Some(1), 1), song("e", None, 3),
+        ] };
+        let al = albums(&lib);
+        let order: Vec<&str> = al[0].songs.iter().map(|&i| lib.songs[i].title.as_str()).collect();
+        assert_eq!(order, ["d", "b", "e", "a", "c"]);
+    }
+
+    #[test]
+    fn an_unreachable_folder_keeps_its_songs() {
+        let dir = std::env::temp_dir().join(format!("moosik-lib-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("here")).unwrap();
+        std::fs::write(dir.join("here/Band - First - 01 One.flac"), b"x").unwrap();
+        let away = dir.join("unplugged");
+        let kept = Song {
+            path: away.join("Solo - Alone - 01 Only.flac"), size: 9, mtime: 9, title: "Only".into(), artist: "Solo".into(),
+            album: "Alone".into(), album_artist: None, year: None, genre: None, disc: None, track: Some(1), seconds: None, added: 42,
+        };
+        let lib = Library { folders: vec![dir.join("here"), away.clone()], songs: vec![kept.clone()], tags: TAGS };
+        let (c, p) = (AtomicBool::new(false), Progress::default());
+        let lib = scan(&lib, accept, fake_read, &c, &p).unwrap();
+        assert_eq!(lib.songs.len(), 2);
+        assert_eq!(p.read.load(Ordering::Relaxed), 1, "only the new file is read");
+        assert_eq!(lib.songs.iter().find(|s| s.path == kept.path), Some(&kept), "kept as it was, date and all");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -688,9 +852,9 @@ mod tests {
     fn similar_songs_share_genre_era_and_tempo_and_no_artist_takes_over() {
         let song = |p: &str, artist: &str, album: &str, genre: &str, year: u32| Song {
             path: p.into(), size: 1, mtime: 1, title: p.into(), artist: artist.into(), album: album.into(),
-            album_artist: None, year: Some(year), genre: Some(genre.into()), track: None, seconds: None, added: 0,
+            album_artist: None, year: Some(year), genre: Some(genre.into()), disc: None, track: None, seconds: None, added: 0,
         };
-        let lib = Library { folders: vec![], songs: vec![
+        let lib = Library { folders: vec![], tags: TAGS, songs: vec![
             song("seed", "A", "One", "Jazz", 1960),
             song("same_album", "A", "One", "Jazz", 1960),
             song("jazz_near", "B", "Two", "Jazz", 1962),
@@ -717,9 +881,9 @@ mod tests {
     fn smart_lists_follow_plays_and_arrival() {
         let song = |p: &str, added: u64| Song {
             path: p.into(), size: 1, mtime: 1, title: p.into(), artist: "A".into(), album: "B".into(),
-            album_artist: None, year: None, genre: None, track: None, seconds: None, added,
+            album_artist: None, year: None, genre: None, disc: None, track: None, seconds: None, added,
         };
-        let lib = Library { folders: vec![], songs: vec![song("a", 3), song("b", 1), song("c", 2)] };
+        let lib = Library { folders: vec![], songs: vec![song("a", 3), song("b", 1), song("c", 2)], tags: TAGS };
         let now = 1_000 * 86_400;
         // a: 5 plays, last 100 days ago; c: 9 plays, yesterday.
         let stat = |p: &Path| match p.to_str() { Some("a") => (5, now - 100 * 86_400), Some("c") => (9, now - 86_400), _ => (0, 0) };
@@ -742,9 +906,9 @@ mod tests {
             path: PathBuf::from(format!("D:/Music/Artist {}/Album {}/{:02} Song {i}.flac", i / 200, i / 12, i % 12)),
             size: 30_000_000, mtime: 1_700_000_000, title: format!("Song {i}"), artist: format!("Artist {}", i / 200),
             album: format!("Album {}", i / 12), album_artist: None, year: Some(2000), genre: Some("Rock".into()),
-            track: Some(i % 12), seconds: Some(240.0), added: 1_700_000_000,
+            disc: None, track: Some(i % 12), seconds: Some(240.0), added: 1_700_000_000,
         }).collect();
-        save(&dir, &Library { folders: vec![PathBuf::from("D:/Music")], songs }).unwrap();
+        save(&dir, &Library { folders: vec![PathBuf::from("D:/Music")], songs, tags: TAGS }).unwrap();
         let t = std::time::Instant::now();
         let l = load(&dir);
         let a = albums(&l);
@@ -793,15 +957,16 @@ mod tests {
                     Some(s) if s.size == size && s.mtime == mtime => songs.push((*s).clone()),
                     old_song => {
                         progress.read.fetch_add(1, Ordering::Relaxed);
-                        let (title, artist, album, album_artist, year, genre, track, seconds) = read(&path);
+                        let (title, artist, album, album_artist, year, genre, track, disc, seconds) = read(&path);
                         let added = old_song.map_or(now, |s| s.added);
-                        songs.push(Song { path, size, mtime, title, artist, album, album_artist, year, genre, track, seconds, added });
+                        songs.push(Song { path, size, mtime, title, artist, album, album_artist, year, genre, track, disc, seconds, added });
                     }
                 }
             }
         }
         songs.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(Library { folders: old.folders.clone(), songs })
+        // 1.6.4: marked read with today's tags, as `scan` marks it.
+        Ok(Library { folders: old.folders.clone(), songs, tags: TAGS })
     }
 
     fn old_3a03dc0_albums(lib: &Library) -> Vec<Album> {
@@ -996,9 +1161,15 @@ mod tests {
                     rg_track_gain, rg_album_gain, rg_track_peak, rg_album_peak }
     }
 
-    fn old_3a03dc0_shell_read(path: &Path) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<f32>) {
+    fn old_3a03dc0_shell_read(path: &Path) -> (String, String, String, Option<String>, Option<u32>, Option<String>, Option<u32>, Option<u32>, Option<f32>) {
         let m = old_3a03dc0_read_metadata(&path.to_path_buf());
-        (m.title, m.artist, m.album, None, m.year, m.genre, m.track_number, m.duration.map(|d| d.as_secs_f32()))
+        // 1.6.4: the album artist and disc are read too (3a03dc0 never read them).
+        use lofty::file::TaggedFileExt;
+        use lofty::tag::Accessor;
+        let tag = crate::probe_tagged_no_art(path, None);
+        let tag = tag.as_ref().and_then(|t| t.primary_tag().or_else(|| t.first_tag()));
+        let (album_artist, disc) = (tag.and_then(crate::tag_album_artist), tag.and_then(|t| t.disk()));
+        (m.title, m.artist, m.album, album_artist, m.year, m.genre, m.track_number, disc, m.duration.map(|d| d.as_secs_f32()))
     }
 
     fn crc8_flac(data: &[u8]) -> u8 {
@@ -1128,6 +1299,7 @@ mod tests {
             assert_eq!(sa.year, sb.year, "song[{i}] year");
             assert_eq!(sa.genre, sb.genre, "song[{i}] genre");
             assert_eq!(sa.track, sb.track, "song[{i}] track");
+            assert_eq!(sa.disc, sb.disc, "song[{i}] disc");
             assert_eq!(sa.seconds.map(f32::to_bits), sb.seconds.map(f32::to_bits), "song[{i}] seconds bits");
         }
     }
@@ -1263,12 +1435,12 @@ mod tests {
 
             let r_old = old_3a03dc0_shell_read(p);
             let r_new = crate::read_library_song(p);
-            assert_eq!((&r_new.0, &r_new.1, &r_new.2, &r_new.3, r_new.4, &r_new.5, r_new.6, r_new.7.map(f32::to_bits)),
-                       (&r_old.0, &r_old.1, &r_old.2, &r_old.3, r_old.4, &r_old.5, r_old.6, r_old.7.map(f32::to_bits)));
+            assert_eq!((&r_new.0, &r_new.1, &r_new.2, &r_new.3, r_new.4, &r_new.5, r_new.6, r_new.7, r_new.8.map(f32::to_bits)),
+                       (&r_old.0, &r_old.1, &r_old.2, &r_old.3, r_old.4, &r_old.5, r_old.6, r_old.7, r_old.8.map(f32::to_bits)));
         }
 
         // 2. Compare `scan` + rescan against `old_3a03dc0_scan` + `old_3a03dc0_shell_read`
-        let empty = Library { folders: vec![dir.clone()], songs: Vec::new() };
+        let empty = Library { folders: vec![dir.clone()], songs: Vec::new(), tags: TAGS };
         let cancel = AtomicBool::new(false);
         let (p_old, p_new) = (Progress::default(), Progress::default());
         let lib_old = old_3a03dc0_scan(&empty, crate::audio_formats::is_importable, old_3a03dc0_shell_read, &cancel, &p_old).unwrap();
@@ -1302,6 +1474,7 @@ mod tests {
                 artist: if i % 2 == 0 { format!("Artist {}", i % 37) } else { format!("ARTIST {}", i % 37) },
                 album: format!("Album {}", i % 113),
                 album_artist: if i % 9 == 0 { Some(String::new()) } else if i % 5 == 0 { Some(format!("Ensemble {}", i % 19)) } else { None },
+                disc: None,
                 year: (i % 7 != 0).then_some(1975 + (i % 50) as u32),
                 genre: match i % 5 {
                     0 => None,
@@ -1315,7 +1488,7 @@ mod tests {
                 added: 1_700_000_000 + ((i * 7) % 400) as u64,
             });
         }
-        let big = Library { folders: vec![dir.clone()], songs: big_songs };
+        let big = Library { folders: vec![dir.clone()], songs: big_songs, tags: TAGS };
 
         assert_eq!(albums(&big), old_3a03dc0_albums(&big));
         assert_eq!(genres(&big), old_3a03dc0_genres(&big));
@@ -1423,7 +1596,7 @@ mod tests {
                 });
             });
 
-            let empty = Library { folders: vec![lib_root.clone()], songs: Vec::new() };
+            let empty = Library { folders: vec![lib_root.clone()], songs: Vec::new(), tags: TAGS };
             let cancel = AtomicBool::new(false);
 
             let mut old_scan_ms = Vec::new();

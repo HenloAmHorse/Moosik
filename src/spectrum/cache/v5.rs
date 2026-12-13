@@ -1500,11 +1500,19 @@ pub fn encode(codes: &[u16], frames: usize, bars: usize, reference: Option<&[u16
         out.extend_from_slice(&sum.to_le_bytes());
     }
     for (c, (p, _)) in parts.iter().enumerate() {
-        for w in &rans[c] {
-            out.extend_from_slice(&w.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            out.extend_from_slice(bytemuck::cast_slice(&rans[c]));
+            out.extend_from_slice(bytemuck::cast_slice(&p.raw));
         }
-        for w in &p.raw {
-            out.extend_from_slice(&w.to_le_bytes());
+        #[cfg(not(target_endian = "little"))]
+        {
+            for w in &rans[c] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            for w in &p.raw {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
         }
     }
     out
@@ -1514,8 +1522,119 @@ pub fn encode(codes: &[u16], frames: usize, bars: usize, reference: Option<&[u16
 // Decoder
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_chunk_avx2(bars: usize, reference: Option<&[u16]>, t0: usize, ce: &[i32], co: &[i32], t: &Tables, rans: &[u8], raw: &[u8], out: &mut [u16]) {
+    let mut m = Model::new(bars, ce, co, reference.is_some());
+    let mut bits = BitR { acc: 0, n: 0, src: raw, pos: 0 };
+    let pb = t.pb;
+    let mask = (1u32 << pb) - 1;
+    let s2s = &t.s2s[..NCTX << pb];
+    let fs = &t.fs[..NCTX * NSYM];
+    let rans_words = rans.len() / 2;
+    let rans_ptr = rans.as_ptr();
+    #[inline(always)]
+    unsafe fn read_word(ptr: *const u8, words: usize, pos: usize) -> u32 {
+        if pos < words {
+            let p = ptr.add(2 * pos);
+            u16::from_le_bytes([*p, *p.add(1)]) as u32
+        } else {
+            0
+        }
+    }
+    let mut x0 = read_word(rans_ptr, rans_words, 0) << 16 | read_word(rans_ptr, rans_words, 1);
+    let mut x1 = read_word(rans_ptr, rans_words, 2) << 16 | read_word(rans_ptr, rans_words, 3);
+    let mut pos = 4usize;
+    let tt = token_table();
+    for (tl, row) in out.chunks_exact_mut(bars).enumerate() {
+        if let Some(r) = reference {
+            set_ref_avx2(&mut m, r, t0 + tl, tl, bars);
+        }
+        for half in 0..2 {
+            if half == 0 {
+                predict_even_avx2(&mut m.even, &m.odd, m.coef_e, &m.group_e);
+            } else {
+                predict_odd_avx2(&m.even, &mut m.odd, m.coef_o, &m.group_o);
+            }
+            let h = if half == 0 { &mut m.even } else { &mut m.odd };
+            let hn = h.n;
+            let ctxs = &h.ctx[..hn];
+            let preds = &h.pred[..hn];
+            let cur = &mut h.cur[PH..PH + hn];
+            let q_out = &mut h.q[PH..PH + hn];
+            let mut k = 0usize;
+            while k + 2 <= hn {
+                let ctx0 = *ctxs.get_unchecked(k) as usize;
+                let ctx1 = *ctxs.get_unchecked(k + 1) as usize;
+                let slot0 = x0 & mask;
+                let slot1 = x1 & mask;
+                let tok0 = *s2s.get_unchecked((ctx0 << pb) + slot0 as usize) as usize;
+                let tok1 = *s2s.get_unchecked((ctx1 << pb) + slot1 as usize) as usize;
+                let (freq0, start0) = *fs.get_unchecked(ctx0 * NSYM + tok0);
+                let (freq1, start1) = *fs.get_unchecked(ctx1 * NSYM + tok1);
+                x0 = (freq0 as u32).wrapping_mul(x0 >> pb).wrapping_add(slot0).wrapping_sub(start0 as u32);
+                x1 = (freq1 as u32).wrapping_mul(x1 >> pb).wrapping_add(slot1).wrapping_sub(start1 as u32);
+                if x0 < RL {
+                    x0 = (x0 << 16) | read_word(rans_ptr, rans_words, pos);
+                    pos += 1;
+                }
+                if x1 < RL {
+                    x1 = (x1 << 16) | read_word(rans_ptr, rans_words, pos);
+                    pos += 1;
+                }
+                let (base0, n0) = *tt.get_unchecked(tok0);
+                let z0 = base0 | bits.read(n0);
+                let q0 = ((z0 >> 1) as i32) ^ -((z0 & 1) as i32);
+                let v0 = (*preds.get_unchecked(k) + q0).clamp(0, MAX);
+                *cur.get_unchecked_mut(k) = v0;
+                *q_out.get_unchecked_mut(k) = q0;
+                *row.get_unchecked_mut(2 * k + half) = v0 as u16;
+
+                let (base1, n1) = *tt.get_unchecked(tok1);
+                let z1 = base1 | bits.read(n1);
+                let q1 = ((z1 >> 1) as i32) ^ -((z1 & 1) as i32);
+                let v1 = (*preds.get_unchecked(k + 1) + q1).clamp(0, MAX);
+                *cur.get_unchecked_mut(k + 1) = v1;
+                *q_out.get_unchecked_mut(k + 1) = q1;
+                *row.get_unchecked_mut(2 * (k + 1) + half) = v1 as u16;
+                k += 2;
+            }
+            if k < hn {
+                let ctx = *ctxs.get_unchecked(k) as usize;
+                let mut x = x0;
+                x0 = x1;
+                let slot = x & mask;
+                let tok = *s2s.get_unchecked((ctx << pb) + slot as usize) as usize;
+                let (freq, start) = *fs.get_unchecked(ctx * NSYM + tok);
+                x = (freq as u32).wrapping_mul(x >> pb).wrapping_add(slot).wrapping_sub(start as u32);
+                if x < RL {
+                    x = (x << 16) | read_word(rans_ptr, rans_words, pos);
+                    pos += 1;
+                }
+                x1 = x;
+                let (base, n) = *tt.get_unchecked(tok);
+                let z = base | bits.read(n);
+                let q = ((z >> 1) as i32) ^ -((z & 1) as i32);
+                let v = (*preds.get_unchecked(k) + q).clamp(0, MAX);
+                *cur.get_unchecked_mut(k) = v;
+                *q_out.get_unchecked_mut(k) = q;
+                *row.get_unchecked_mut(2 * k + half) = v as u16;
+            }
+        }
+        commit_avx2(&mut m.even);
+        commit_avx2(&mut m.odd);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(bars: usize, reference: Option<&[u16]>, t0: usize, ce: &[i32], co: &[i32], t: &Tables, rans: &[u8], raw: &[u8], out: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked at entry; all slice indices bounded by Model/Tables invariants.
+        unsafe { decode_chunk_avx2(bars, reference, t0, ce, co, t, rans, raw, out) };
+        return;
+    }
     let mut m = Model::new(bars, ce, co, reference.is_some());
     let mut bits = BitR { acc: 0, n: 0, src: raw, pos: 0 };
     let pb = t.pb;
@@ -1609,10 +1728,16 @@ fn u32_at(b: &[u8], at: usize) -> usize {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize
 }
 
-/// The plane a body encodes, `frames × bars` codes, row-major. `reference` is
-/// the plane it was coded against, if any; the caller knows from the header
-/// whether one is needed. The caller has bounded `frames × bars`.
-pub fn decode(body: &[u8], frames: usize, bars: usize, reference: Option<&[u16]>) -> Result<Vec<u16>, Refused> {
+struct ParsedBody {
+    cells: usize,
+    chunk_rows: usize,
+    ce: Vec<i32>,
+    co: Vec<i32>,
+    tables: Tables,
+    spans: Vec<(usize, usize, usize, u64)>,
+}
+
+fn parse_body(body: &[u8], frames: usize, bars: usize, reference: Option<&[u16]>) -> Result<ParsedBody, Refused> {
     let bad = |why| Err(Refused::Malformed(why));
     let cells = frames.checked_mul(bars).filter(|&c| c > 0);
     let Some(cells) = cells else { return bad("an empty plane") };
@@ -1667,21 +1792,49 @@ pub fn decode(body: &[u8], frames: usize, bars: usize, reference: Option<&[u16]>
     if data != body.len() {
         return bad("bytes after the last chunk");
     }
+    Ok(ParsedBody { cells, chunk_rows, ce, co, tables, spans })
+}
 
+/// The plane a body encodes, `frames × bars` codes, row-major. `reference` is
+/// the plane it was coded against, if any; the caller knows from the header
+/// whether one is needed. The caller has bounded `frames × bars`.
+pub fn decode(body: &[u8], frames: usize, bars: usize, reference: Option<&[u16]>) -> Result<Vec<u16>, Refused> {
+    let p = parse_body(body, frames, bars, reference)?;
     let mut out = Vec::new();
-    if out.try_reserve_exact(cells).is_err() {
-        return bad("no memory for the plane");
+    if out.try_reserve_exact(p.cells).is_err() {
+        return Err(Refused::Malformed("no memory for the plane"));
     }
-    out.resize(cells, 0u16);
-    let work: Vec<std::sync::Mutex<&mut [u16]>> = out.chunks_mut(chunk_rows * bars).map(std::sync::Mutex::new).collect();
-    let good = par(n_chunks, |c| {
-        let (a, b, e, sum) = spans[c];
+    out.resize(p.cells, 0u16);
+    let work: Vec<std::sync::Mutex<&mut [u16]>> = out.chunks_mut(p.chunk_rows * bars).map(std::sync::Mutex::new).collect();
+    let good = par(p.spans.len(), |c| {
+        let (a, b, e, sum) = p.spans[c];
         let mut o = work[c].lock().unwrap_or_else(|e| e.into_inner());
-        decode_chunk(bars, reference, c * chunk_rows, &ce, &co, &tables, &body[a..b], &body[b..e], &mut o);
+        decode_chunk(bars, reference, c * p.chunk_rows, &p.ce, &p.co, &p.tables, &body[a..b], &body[b..e], &mut o);
         checksum(&o) == sum
     });
     drop(work);
     if good.iter().all(|&g| g) { Ok(out) } else { Err(Refused::Checksum) }
+}
+
+/// Decode every chunk of `body` whole and verify both its per-chunk checksum
+/// and exact cell-by-cell equality with `expected`, without allocating a full
+/// plane buffer (each worker decodes into a single chunk-sized scratch buffer).
+pub fn verify(body: &[u8], expected: &[u16], frames: usize, bars: usize, reference: Option<&[u16]>) -> bool {
+    let Ok(p) = parse_body(body, frames, bars, reference) else {
+        return false;
+    };
+    if expected.len() != p.cells {
+        return false;
+    }
+    let good = par(p.spans.len(), |c| {
+        let (a, b, e, sum) = p.spans[c];
+        let t0 = c * p.chunk_rows;
+        let rows = (frames - t0).min(p.chunk_rows);
+        let mut chunk = vec![0u16; rows * bars];
+        decode_chunk(bars, reference, t0, &p.ce, &p.co, &p.tables, &body[a..b], &body[b..e], &mut chunk);
+        checksum(&chunk) == sum && chunk[..] == expected[t0 * bars..(t0 + rows) * bars]
+    });
+    good.iter().all(|&g| g)
 }
 
 #[cfg(test)]

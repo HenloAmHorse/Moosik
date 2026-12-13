@@ -74,12 +74,21 @@ pub fn check(path: &Path, cancel: &AtomicBool) -> Row {
             return row;
         }
     }
-    if row.lossless
-        && let Ok(l) = crate::measure::ltas(path, cancel, &progress)
-    {
-        row.cutoff = cutoff_of(&l.bands);
+    if row.lossless {
+        second_pass(&mut row, crate::measure::ltas(path, cancel, &progress), cancel.load(Ordering::Relaxed));
     }
     row
+}
+
+/// The long-term spectrum's answer into `row`. Stopped part way, the row
+/// says so ("cancelled"), so it is neither kept nor taken as done; another
+/// failure only leaves the cutoff unknown.
+fn second_pass(row: &mut Row, r: Result<crate::measure::Ltas, String>, cancelled: bool) {
+    match r {
+        Ok(l) => row.cutoff = cutoff_of(&l.bands),
+        Err(e) if cancelled => row.error = Some(e),
+        Err(_) => {}
+    }
 }
 
 /// What a row says, worst first; empty when nothing stands out.
@@ -166,6 +175,14 @@ fn save(moosik: &Path, rows: &[Row]) {
     }
 }
 
+/// This run's rows, and what was checked before and not seen this time
+/// (kept at every save, so quitting part way loses nothing).
+fn with_unseen(rows: &[Row], before: &[Row], seen: &std::collections::HashSet<PathBuf>) -> Vec<Row> {
+    let mut all = rows.to_vec();
+    all.extend(before.iter().filter(|b| !seen.contains(&b.path)).cloned());
+    all
+}
+
 /// A check of many songs running on its own thread, one song at a time.
 pub struct Job {
     pub rows: Arc<Mutex<Vec<Row>>>,
@@ -186,29 +203,48 @@ impl Job {
         let finished = Arc::new(AtomicBool::new(false));
         let job = Job { rows: rows.clone(), done: done.clone(), total: songs.len(), cancel: cancel.clone(), finished: finished.clone() };
         let _ = std::thread::Builder::new().name("library-check".into()).spawn(move || {
-            for (k, p) in songs.into_iter().enumerate() {
+            let mut prior_index = std::collections::HashMap::<PathBuf, usize>::with_capacity(before.len());
+            for (idx, row) in before.iter().enumerate() {
+                prior_index.entry(row.path.clone()).or_insert(idx);
+            }
+            let mut seen = std::collections::HashSet::<PathBuf>::with_capacity(songs.len());
+            let mut newly_checked = 0usize;
+            for p in songs {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 let (size, mtime) = stamp(&p);
-                let row = before.iter().find(|r| r.path == p && r.size == size && r.mtime == mtime && r.error.is_none()).cloned()
-                    .unwrap_or_else(|| check(&p, &cancel));
+                let reused = prior_index
+                    .get(&p)
+                    .map(|&idx| &before[idx])
+                    .filter(|r| {
+                        r.size == size
+                            && r.mtime == mtime
+                            && r.error.as_deref() != Some("cancelled")
+                            && (r.error.is_none() || size > 0 || mtime > 0)
+                    })
+                    .cloned();
+                let was_reused = reused.is_some();
+                let row = reused.unwrap_or_else(|| check(&p, &cancel));
                 if cancel.load(Ordering::Relaxed) && row.error.as_deref() == Some("cancelled") {
                     break;
                 }
-                if let Ok(mut r) = rows.lock() {
+                seen.insert(row.path.clone());
+                if !was_reused {
+                    newly_checked += 1;
+                }
+                let snap = rows.lock().ok().map(|mut r| {
                     r.push(row);
-                    if k % 20 == 19 {
-                        save(&moosik, &r);
-                    }
+                    (!was_reused && newly_checked % 20 == 0).then(|| with_unseen(&r, &before, &seen))
+                }).flatten();
+                // Written outside the lock: the UI reads `rows` every frame.
+                if let Some(snap) = snap {
+                    save(&moosik, &snap);
                 }
                 done.fetch_add(1, Ordering::Relaxed);
             }
             if let Ok(r) = rows.lock() {
-                // Keep what was checked before and not seen this time, too.
-                let mut all = r.clone();
-                all.extend(before.into_iter().filter(|b| !r.iter().any(|x| x.path == b.path)));
-                save(&moosik, &all);
+                save(&moosik, &with_unseen(&r, &before, &seen));
             }
             finished.store(true, Ordering::Relaxed);
         });
@@ -222,6 +258,27 @@ mod tests {
 
     fn row(seconds: f64, lufs: f64, tp: f64) -> Row {
         Row { seconds, lufs: Some(lufs), true_peak: tp, ..Default::default() }
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_the_rows_of_earlier_checks() {
+        let at = |p: &str| Row { path: PathBuf::from(p), ..Default::default() };
+        let before = vec![at("a"), at("b"), at("c")];
+        let now = vec![at("b"), at("d")];
+        let seen: std::collections::HashSet<PathBuf> = now.iter().map(|r| r.path.clone()).collect();
+        let all = with_unseen(&now, &before, &seen);
+        let names: Vec<_> = all.iter().map(|r| r.path.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["b", "d", "a", "c"]);
+    }
+
+    #[test]
+    fn a_stop_during_the_second_pass_is_not_kept_as_done() {
+        let mut r = Row { lossless: true, ..row(200.0, -8.0, 0.5) };
+        second_pass(&mut r, Err("cancelled".into()), true);
+        assert_eq!(r.error.as_deref(), Some("cancelled"));
+        let mut r = Row { lossless: true, ..row(200.0, -8.0, 0.5) };
+        second_pass(&mut r, Err("bad packet".into()), false);
+        assert_eq!((r.error, r.cutoff), (None, None), "another failure leaves only the cutoff unknown");
     }
 
     #[test]
@@ -254,5 +311,80 @@ mod tests {
         r.path = PathBuf::from("C:/Music/a \"b\", c.flac");
         let s = to_csv(&[r]);
         assert!(s.lines().nth(1).unwrap().starts_with("\"C:/Music/a \"\"b\"\", c.flac\",1.00,-10.00"));
+    }
+
+    #[test]
+    fn r2_10_library_check_reuses_unchanged_failed_file() {
+        let root = std::env::temp_dir().join(format!("moosik-r2-10-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bad = root.join("broken.flac");
+        std::fs::write(&bad, vec![0xDEu8; 64 * 1024]).unwrap();
+        let (size, mtime) = stamp(&bad);
+        assert!(size > 0 && mtime > 0);
+        let cached = Row {
+            path: bad.clone(),
+            size,
+            mtime,
+            lossless: true,
+            error: Some("cached-failure-sentinel".into()),
+            ..Default::default()
+        };
+        save(&root, &[cached]);
+
+        let job = Job::start(root.clone(), vec![bad.clone()]);
+        while !job.finished.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let rows = job.rows.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].error.as_deref(),
+            Some("cached-failure-sentinel"),
+            "unchanged failed file was re-decoded instead of reusing cached failure: {:?}",
+            rows[0].error
+        );
+    }
+
+    #[test]
+    fn r2_10_library_check_lookup_and_merge_is_not_quadratic() {
+        let root = std::env::temp_dir().join(format!("moosik-r2-10-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // 4000 unchanged cached rows: in O(n^2), Vec::find + final merge do ~32M PathBuf compares.
+        // Plus 4000 extra previously-seen rows not in this run so the merge has to filter them too.
+        let n = 4000usize;
+        let songs: Vec<PathBuf> = (0..n).map(|i| root.join(format!("missing_song_{i:05}.flac"))).collect();
+        let mut before: Vec<Row> = songs
+            .iter()
+            .map(|p| Row { path: p.clone(), size: 0, mtime: 0, seconds: 180.0, ..Default::default() })
+            .collect();
+        for i in 0..n {
+            before.push(Row {
+                path: root.join(format!("earlier_only_{i:05}.flac")),
+                size: 1234,
+                mtime: 5678,
+                seconds: 180.0,
+                ..Default::default()
+            });
+        }
+        save(&root, &before);
+
+        let t0 = std::time::Instant::now();
+        let job = Job::start(root.clone(), songs);
+        while !job.finished.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let elapsed = t0.elapsed();
+        let saved = load(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        eprintln!("[r2_10] 4000 cached + 4000 retained finished in {:.1} ms (saved {} rows)", elapsed.as_secs_f64() * 1e3, saved.len());
+        assert_eq!(saved.len(), 2 * n);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "O(n^2) lookup/merge/save took {:.1} ms for {n} cached rows",
+            elapsed.as_secs_f64() * 1e3
+        );
     }
 }

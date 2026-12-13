@@ -110,6 +110,41 @@ no behaviour, are relaxed atomics, and exist only with the
 `moosik_windows_linked_viewport` feature. The wgpu backend is not counted
 (Moosik builds glow).
 
+## No painting for a minimized window (1.6.4)
+
+While another window stays open, a minimized viewport still had its frame
+tessellated, cleared, painted and swapped every pass, into a 0x0 window that
+shows nothing. With the `moosik_windows_linked_viewport` feature the glow
+backend skips exactly those four steps when the window it is about to paint
+reports `is_minimized() == Some(true)`, in `run_ui_and_paint` and in
+`render_immediate_viewport`. Everything else still runs: the app's update
+(and the immediate viewports it shows), the texture changes (`set_texture`
+and `free_texture`, in `paint_and_update_textures`' order, with the window's
+context current, because textures are shared by every viewport), platform
+output, the requested actions, `post_rendering`, the viewport output,
+autosave and the minimized sleep. A pending screenshot still paints, so it
+reads what it always read. Skipped steps leave nothing behind that later
+frames read: tessellation only records debug paint stats, and Moosik's GL
+curve callback refills its buffers whenever its meshes differ. Pacing is
+unchanged: the 10 ms sleep still applies unless a visible immediate child is
+painted (and swapped) in the same pass. On restore, winit's non-zero
+`Resized` repaints the window at once. Skipped frames are not counted as
+presents. The wgpu backend is unchanged (Moosik builds glow).
+
+## Screenshots of immediate viewports (1.6.4)
+
+Upstream `render_immediate_viewport` records a `ViewportCommand::Screenshot`
+sent from an immediate (detached child) viewport in that viewport's
+`actions_requested`, but nothing ever reads it, so the request was silently
+dropped (Moosik's whole-track picture from the Spectrum window). The glow
+backend now handles it as `run_ui_and_paint` does for the root: after
+painting and before the swap it reads the window's pixels and pushes an
+`Event::Screenshot` into that viewport's input, which its next pass sees.
+Only screenshot requests are taken from the set; cut, copy and paste are left
+as they were. A minimized window with a pending screenshot paints that frame,
+as the root path does. With no screenshot pending nothing changes. The wgpu
+backend is unchanged.
+
 ## Accessibility for child windows (1.6.0)
 
 Upstream gives only the root window an AccessKit adapter, so screen readers
@@ -127,12 +162,12 @@ backend is unchanged (Moosik builds glow).
 
 | file | change |
 |---|---|
-| `Cargo.toml` | adds the `moosik_windows_linked_viewport` and `moosik_child_accesskit` features |
+| `Cargo.toml` | adds the `moosik_windows_linked_viewport`, `moosik_child_accesskit`, and `moosik_mesh_recycle` features |
 | `src/lib.rs` | re-exports `moosik_counters` |
 | `src/native/mod.rs` | declares `minimized_policy` and `moosik_counters` |
-| `src/native/moosik_counters.rs` | **new** — event, redraw and present counters |
+| `src/native/moosik_counters.rs` | **new** — event, redraw and present counters, plus root skip-paint / screenshot-pending flags for occluded frames |
 | `src/native/minimized_policy.rs` | **new** — the shared policy and its tests |
-| `src/native/glow_integration.rs` | adapter, one call at the sleep site, adapter tests; counter increments; child-window AccessKit adapters |
+| `src/native/glow_integration.rs` | adapter, one call at the sleep site, adapter tests; counter increments; child-window AccessKit adapters; no painting for a minimized or app-skipped occluded window (deferring clear until post-update); screenshots of immediate viewports; `recycle_primitives` after paint |
 | `src/native/wgpu_integration.rs` | the same, symmetrically |
 | `LICENSE-MIT`, `LICENSE-APACHE` | **added** from upstream at the pinned commit |
 

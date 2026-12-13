@@ -231,6 +231,7 @@ impl Drop for Handle {
 
 /// Open a WASAPI exclusive stream; returns the keep-alive handle and the
 /// format the device actually agreed to.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn open(
     device_name: Option<&str>,
     source: SourceFormat,
@@ -239,6 +240,21 @@ pub fn open(
     shared: Arc<Shared>,
     tap: SpectrumTap,
 ) -> Result<(Handle, OutputFormat), super::OpenError> {
+    open_with_probe(device_name, source, order, dop, shared, tap, true)
+}
+
+/// Like [`open`], but when `probe_rates_on_fail` is `false` (an intermediate
+/// rung in the policy ladder that will immediately try the next rung on
+/// refusal), skips the 55-call `PROBE_RATES × CANDIDATES` diagnostic scan.
+pub fn open_with_probe(
+    device_name: Option<&str>,
+    source: SourceFormat,
+    order: Vec<usize>,
+    dop: bool,
+    shared: Arc<Shared>,
+    tap: SpectrumTap,
+    probe_rates_on_fail: bool,
+) -> Result<(Handle, OutputFormat), super::OpenError> {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let stop_t = Arc::clone(&stop);
@@ -246,7 +262,19 @@ pub fn open(
 
     let join = std::thread::Builder::new()
         .name("bp-wasapi-render".into())
-        .spawn(move || render_thread(dev_name, source, order, dop, shared, tap, stop_t, tx))
+        .spawn(move || {
+            render_thread(
+                dev_name,
+                source,
+                order,
+                dop,
+                shared,
+                tap,
+                stop_t,
+                tx,
+                probe_rates_on_fail,
+            )
+        })
         .map_err(|e| super::OpenError::backend(format!("render thread spawn failed: {e}")))?;
 
     match rx.recv() {
@@ -277,10 +305,11 @@ fn render_thread(
     mut tap: SpectrumTap,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<Result<OutputFormat, super::OpenError>>,
+    probe_rates_on_fail: bool,
 ) {
     let _ = initialize_mta();
 
-    let setup = setup_stream(device_name.as_deref(), source, order, dop);
+    let setup = setup_stream(device_name.as_deref(), source, order, dop, probe_rates_on_fail);
     let (client, render, fmt, writer, output) = match setup {
         Ok(s) => s,
         Err(e) => {
@@ -481,10 +510,7 @@ fn render_thread(
     // A thread that exited on a write error used to leave the handle looking
     // alive, so the next track could be handed to a stream with nobody behind
     // it and would simply play silence.
-    shared.mark_backend_dead();
-    if !stopped_cleanly {
-        shared.fail_now(fault::BACKEND_DEAD);
-    }
+    shared.mark_backend_exited(stopped_cleanly);
 
     if let Some(e) = space_err {
         crate::mlog!("[bit-perfect] wasapi error: {e}");
@@ -662,6 +688,7 @@ fn setup_stream(
     source: SourceFormat,
     order: Vec<usize>,
     dop: bool,
+    probe_rates_on_fail: bool,
 ) -> Result<StreamSetup, super::OpenError> {
     let sample_rate = source.sample_rate;
     let channels = source.channels;
@@ -761,6 +788,27 @@ fn setup_stream(
         }
     }
     let (fmt, idx) = chosen.ok_or_else(|| {
+        let note = if dop {
+            " (DoP requires a ≥24-bit integer format)".to_string()
+        } else {
+            format!(
+                " (a {} source needs one of: {})",
+                source.kind.describe(),
+                format::exact_candidates(source.kind, dop)
+                    .map(|v| v
+                        .iter()
+                        .map(|&i| CANDIDATES[i].label)
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .unwrap_or_else(|e| e)
+            )
+        };
+        if !probe_rates_on_fail {
+            return super::OpenError::device_format(format!(
+                "\"{dev_label}\" rejected {} / {channels}ch{note} in exclusive mode",
+                fmt_khz(sample_rate),
+            ));
+        }
         // Build a helpful error: which standard rates DOES the device take?
         let rates: Vec<String> = PROBE_RATES
             .iter()
@@ -779,21 +827,6 @@ fn setup_stream(
             })
             .map(fmt_khz)
             .collect();
-        let note = if dop {
-            " (DoP requires a ≥24-bit integer format)".to_string()
-        } else {
-            format!(
-                " (a {} source needs one of: {})",
-                source.kind.describe(),
-                format::exact_candidates(source.kind, dop)
-                    .map(|v| v
-                        .iter()
-                        .map(|&i| CANDIDATES[i].label)
-                        .collect::<Vec<_>>()
-                        .join(", "))
-                    .unwrap_or_else(|e| e)
-            )
-        };
         super::OpenError::device_format(format!(
             "\"{dev_label}\" rejected {} / {channels}ch{note} in exclusive mode (accepts: {})",
             fmt_khz(sample_rate),
@@ -1110,4 +1143,124 @@ mod tests {
             assert!(e.contains("is not a device format"), "{bad}: {e}");
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) struct WasapiProbeTimings {
+    pub dev_name: String,
+    pub enum_us: f64,
+    pub get_device_us: f64,
+    pub get_client_us: f64,
+    pub check_i24_us: f64,
+    pub ok_i24: bool,
+    pub check_f32_us: f64,
+    pub ok_f32: bool,
+    pub probe_all_rates_us: f64,
+    pub supported_rates: usize,
+    pub get_period_us: f64,
+    pub period_hns: i64,
+}
+
+/// Read-only WASAPI COM & format-support step timings on an existing endpoint.
+/// Never initializes or starts a stream and never locks any device exclusively.
+#[cfg(test)]
+pub(crate) fn probe_step_timings_readonly(
+    device_name: Option<&str>,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<WasapiProbeTimings, String> {
+    use std::time::Instant;
+    let _ = initialize_mta();
+    let t0 = Instant::now();
+    let enumerator = DeviceEnumerator::new().map_err(|e| format!("enumerator: {e}"))?;
+    let t_enum = t0.elapsed();
+
+    let t1 = Instant::now();
+    let device = match device_name {
+        None => enumerator
+            .get_default_device(&Direction::Render)
+            .map_err(|e| format!("default: {e}"))?,
+        Some(n) => {
+            let col = enumerator
+                .get_device_collection(&Direction::Render)
+                .map_err(|e| format!("col: {e}"))?;
+            let count = col.get_nbr_devices().unwrap_or(0);
+            let mut found = None;
+            for i in 0..count {
+                if let Ok(d) = col.get_device_at_index(i)
+                    && d.get_friendlyname().map(|f| f == n).unwrap_or(false)
+                {
+                    found = Some(d);
+                    break;
+                }
+            }
+            found.ok_or_else(|| format!("device {n} not found"))?
+        }
+    };
+    let dev_name = device.get_friendlyname().unwrap_or_else(|_| "?".into());
+    let t_dev = t1.elapsed();
+
+    let t2 = Instant::now();
+    let client = device
+        .get_iaudioclient()
+        .map_err(|e| format!("iaudioclient: {e}"))?;
+    let t_client = t2.elapsed();
+
+    let t3 = Instant::now();
+    let wf_i24 = wave_format(
+        &CANDIDATES[format::IDX_I24_32],
+        sample_rate,
+        channels,
+        ChannelLayout::UNSPECIFIED,
+    );
+    let ok_i24 = client.is_supported_exclusive_with_quirks(&wf_i24).is_ok();
+    let t_check_i24 = t3.elapsed();
+
+    let t4 = Instant::now();
+    let wf_f32 = wave_format(
+        &CANDIDATES[format::IDX_F32],
+        sample_rate,
+        channels,
+        ChannelLayout::UNSPECIFIED,
+    );
+    let ok_f32 = client.is_supported_exclusive_with_quirks(&wf_f32).is_ok();
+    let t_check_f32 = t4.elapsed();
+
+    // Exact diagnostic rate scan `setup_stream` runs on every rejection.
+    let t5 = Instant::now();
+    let mut supported_rates = 0usize;
+    for &r in &PROBE_RATES {
+        if CANDIDATES.iter().any(|c| {
+            client
+                .is_supported_exclusive_with_quirks(&wave_format(
+                    c,
+                    r,
+                    channels,
+                    ChannelLayout::UNSPECIFIED,
+                ))
+                .is_ok()
+        }) {
+            supported_rates += 1;
+        }
+    }
+    let t_probe_all_rates = t5.elapsed();
+
+    let t6 = Instant::now();
+    let period_hns = client.get_device_period().map(|(d, _)| d).unwrap_or(0);
+    let t_period = t6.elapsed();
+
+    Ok(WasapiProbeTimings {
+        dev_name,
+        enum_us: t_enum.as_secs_f64() * 1e6,
+        get_device_us: t_dev.as_secs_f64() * 1e6,
+        get_client_us: t_client.as_secs_f64() * 1e6,
+        check_i24_us: t_check_i24.as_secs_f64() * 1e6,
+        ok_i24,
+        check_f32_us: t_check_f32.as_secs_f64() * 1e6,
+        ok_f32,
+        probe_all_rates_us: t_probe_all_rates.as_secs_f64() * 1e6,
+        supported_rates,
+        get_period_us: t_period.as_secs_f64() * 1e6,
+        period_hns,
+    })
 }

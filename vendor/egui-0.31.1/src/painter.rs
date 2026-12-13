@@ -239,6 +239,12 @@ impl Painter {
         }
     }
 
+    /// MOOSIK PATCH: Whether this painter would recolor shapes on [`Self::add`].
+    #[inline]
+    pub fn has_color_transform(&self) -> bool {
+        self.fade_to_color.is_some() || self.opacity_factor < 1.0
+    }
+
     /// It is up to the caller to make sure there is room for this.
     /// Can be used for free painting.
     /// NOTE: all coordinates are screen coordinates!
@@ -512,6 +518,21 @@ impl Painter {
         rect
     }
 
+    /// MOOSIK PATCH: Like [`Self::text`], borrowing `&str` so galley cache hits do not allocate.
+    pub fn text_str(
+        &self,
+        pos: Pos2,
+        anchor: Align2,
+        text: &str,
+        font_id: FontId,
+        text_color: Color32,
+    ) -> Rect {
+        let galley = self.layout_no_wrap_str(text, font_id, text_color);
+        let rect = anchor.anchor_size(pos, galley.size());
+        self.galley(rect.min, galley, text_color);
+        rect
+    }
+
     /// Will wrap text at the given width and line break at `\n`.
     ///
     /// Paint the results with [`Self::galley`].
@@ -527,6 +548,19 @@ impl Painter {
         self.fonts(|f| f.layout(text, font_id, color, wrap_width))
     }
 
+    /// MOOSIK PATCH: Like [`Self::layout`], borrowing `&str` so galley cache hits do not allocate.
+    #[inline]
+    #[must_use]
+    pub fn layout_str(
+        &self,
+        text: &str,
+        font_id: FontId,
+        color: crate::Color32,
+        wrap_width: f32,
+    ) -> Arc<Galley> {
+        self.fonts(|f| f.layout_str(text, font_id, color, wrap_width))
+    }
+
     /// Will line break at `\n`.
     ///
     /// Paint the results with [`Self::galley`].
@@ -539,6 +573,18 @@ impl Painter {
         color: crate::Color32,
     ) -> Arc<Galley> {
         self.fonts(|f| f.layout(text, font_id, color, f32::INFINITY))
+    }
+
+    /// MOOSIK PATCH: Like [`Self::layout_no_wrap`], borrowing `&str` so galley cache hits do not allocate.
+    #[inline]
+    #[must_use]
+    pub fn layout_no_wrap_str(
+        &self,
+        text: &str,
+        font_id: FontId,
+        color: crate::Color32,
+    ) -> Arc<Galley> {
+        self.fonts(|f| f.layout_no_wrap_str(text, font_id, color))
     }
 
     /// Lay out this text layut job in a galley.

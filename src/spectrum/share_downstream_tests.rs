@@ -52,7 +52,7 @@ struct Downstream {
 }
 
 fn codes(f: &cache::PreFrames) -> Vec<u16> {
-    (0..f.len()).flat_map(|i| f.row(i).unwrap_or(&[]).to_vec()).collect()
+    (0..f.len()).flat_map(|i| f.row(i).as_deref().unwrap_or(&[]).to_vec()).collect()
 }
 
 fn downstream(wav: &Path, cache_dir: &Path, bars: usize) -> Downstream {

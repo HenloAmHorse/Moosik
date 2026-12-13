@@ -16,6 +16,7 @@ pub mod local_ai;
 pub mod lrclib;
 pub mod matching;
 pub mod miss;
+pub mod hit;
 pub mod netease;
 pub mod qq;
 pub mod korean;
@@ -227,9 +228,10 @@ impl Lyrics {
     /// Index of the line that should be highlighted at `pos`, i.e. the last one
     /// whose timestamp has passed.
     ///
-    /// Untimed lines inherit the highlight state of the timed line above them,
-    /// so a sheet that mixes the two does not flicker back to "nothing active"
-    /// on every untimed line.
+    /// Untimed lines have no time of their own, so they never take the
+    /// highlight: it stays on the timed line above them until the next timed
+    /// line starts. (Taking it would skip that timed line, jumping straight to
+    /// the end of the untimed run below it.)
     pub fn active_index(&self, pos: Duration) -> Option<usize> {
         if !self.is_synced() { return None; }
         let pos_ms = pos.as_millis() as i64 + self.offset_ms;
@@ -238,9 +240,6 @@ impl Lyrics {
             match line.at {
                 Some(t) if (t.as_millis() as i64) <= pos_ms => best = Some(i),
                 Some(_) => break,
-                // Untimed line between timed ones: keep it selectable so the
-                // highlight walks through it rather than jumping over.
-                None if best.is_some() => best = Some(i),
                 None => {}
             }
         }
@@ -336,6 +335,9 @@ pub fn parse(text: &str, source: LyricSource) -> Lyrics {
     let mut lines: Vec<LyricLine> = Vec::new();
     let mut offset_ms = 0i64;
     let (mut title, mut artist) = (None, None);
+    // Windows tools often start a .lrc with a UTF-8 byte-order mark; it is not
+    // whitespace, so left in it would hide the first line's tags.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
 
     for raw in text.lines() {
         let mut rest = raw.trim_start();
@@ -349,7 +351,7 @@ pub fn parse(text: &str, source: LyricSource) -> Lyrics {
             let body = &rest[1..end];
             if let Some(d) = parse_stamp(body) {
                 stamps.push(d);
-            } else if let Some((k, v)) = body.split_once(':') {
+            } else if stamps.is_empty() && let Some((k, v)) = body.split_once(':') {
                 let v = v.trim().to_string();
                 match k.trim().to_ascii_lowercase().as_str() {
                     "offset" => offset_ms = v.replace('+', "").trim().parse().unwrap_or(0),
@@ -357,8 +359,10 @@ pub fn parse(text: &str, source: LyricSource) -> Lyrics {
                     "ar" => artist = Some(v).filter(|s| !s.is_empty()),
                     _ => {}
                 }
-                if stamps.is_empty() { meta_only = true; }
+                meta_only = true;
             } else {
+                // After a timestamp, a bracket that is not one is lyric text:
+                // `[Rap: KZ]`, `[Chorus: all]` are annotations, not tags.
                 break;
             }
             rest = &rest[end + 1..];
@@ -400,18 +404,25 @@ pub fn parse(text: &str, source: LyricSource) -> Lyrics {
         // pile every not-yet-timed line at the top — which is exactly what a
         // half-finished sync looks like. The sort is stable, so equal keys keep
         // their written order.
-        let mut carry: Option<Duration> = None;
-        let keys: Vec<Option<Duration>> = lines.iter()
-            .map(|l| { if l.at.is_some() { carry = l.at; } carry })
-            .collect();
-        let mut idx: Vec<usize> = (0..lines.len()).collect();
-        idx.sort_by_key(|&i| keys[i]);
-        lines = idx.into_iter().map(|i| lines[i].clone()).collect();
+        sort_keeping_untimed(&mut lines);
     } else {
         while lines.last().is_some_and(|l| l.text.is_empty()) { lines.pop(); }
     }
 
     Lyrics { lines, source, offset_ms, title, artist, translation_credit: None }
+}
+
+/// Sort a sheet by time, an untimed line staying with the timed line above
+/// it (lines before the first stamp stay at the front). Stable.
+pub(crate) fn sort_keeping_untimed(lines: &mut Vec<LyricLine>) {
+    let mut carry: Option<Duration> = None;
+    let keys: Vec<Option<Duration>> = lines.iter()
+        .map(|l| { if l.at.is_some() { carry = l.at; } carry })
+        .collect();
+    let mut idx: Vec<usize> = (0..lines.len()).collect();
+    idx.sort_by_key(|&i| keys[i]);
+    let mut old: Vec<Option<LyricLine>> = std::mem::take(lines).into_iter().map(Some).collect();
+    *lines = idx.into_iter().filter_map(|i| old[i].take()).collect();
 }
 
 /// Take enhanced-LRC word timings (`<00:12.34>`) out of a line's text,
@@ -460,7 +471,10 @@ pub fn sidecar_path(track: &Path) -> PathBuf {
 ///
 /// The sidecar wins because it is the one the user can edit, and anything this
 /// app saves lands there — so a saved fix must not be shadowed by a stale tag.
-pub fn load(track: &Path, embedded: Option<&str>) -> Option<Lyrics> {
+/// `embedded` reads the tags' lyrics; it is called at most once, and not at
+/// all when the sidecar has lines, so a track with a `.lrc` never has its tags
+/// read for this.
+pub fn load(track: &Path, embedded: impl FnOnce() -> Option<String>) -> Option<Lyrics> {
     let mut l = load_sheet(track, embedded)?;
     for e in Extra::ALL {
         if let Ok(text) = std::fs::read_to_string(extra_path(track, e)) {
@@ -473,13 +487,20 @@ pub fn load(track: &Path, embedded: Option<&str>) -> Option<Lyrics> {
     Some(l)
 }
 
-fn load_sheet(track: &Path, embedded: Option<&str>) -> Option<Lyrics> {
+/// The track has a sidecar `.lrc` that exists but could not be read as
+/// text — most often one saved in GBK, Big5 or Shift-JIS rather than UTF-8.
+pub fn sidecar_unreadable(track: &Path) -> bool {
+    matches!(std::fs::read_to_string(sidecar_path(track)),
+             Err(e) if e.kind() != std::io::ErrorKind::NotFound)
+}
+
+fn load_sheet(track: &Path, embedded: impl FnOnce() -> Option<String>) -> Option<Lyrics> {
     let sidecar = sidecar_path(track);
     if let Ok(text) = std::fs::read_to_string(&sidecar) {
         let l = parse(&text, LyricSource::Sidecar);
         if !l.is_empty() { return Some(l); }
     }
-    let l = parse(embedded?, LyricSource::Embedded);
+    let l = parse(&embedded()?, LyricSource::Embedded);
     (!l.is_empty()).then_some(l)
 }
 
@@ -541,10 +562,10 @@ pub fn attach(lines: &mut [LyricLine], text: &str, e: Extra) {
 /// lofty normalises ID3's `USLT`, the Vorbis `LYRICS`/`UNSYNCEDLYRICS` comments
 /// and the iTunes `©lyr` atom onto one key, so this covers every container the
 /// player opens — including DSD, whose ID3 blob `probe_tagged` already knows how
-/// to reach.
+/// to reach. The cover picture and audio properties are not read.
 pub fn embedded_text(path: &Path) -> Option<String> {
     use lofty::prelude::{ItemKey, TaggedFileExt as _};
-    let tagged = crate::probe_tagged(path)?;
+    let tagged = crate::probe_tags_only(path)?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
     tag.get_string(&ItemKey::Lyrics)
         .filter(|s| !s.trim().is_empty())
@@ -669,7 +690,7 @@ pub(crate) fn save_changes_with(
     track: &Path, lyrics: &Lyrics, sheet: bool, romaji: bool, translation: bool,
     hook: &mut dyn FnMut(Stage, &Path) -> std::io::Result<()>,
 ) -> SaveOutcome {
-    struct Change { path: PathBuf, new: Option<String>, existed: bool, backup: Option<PathBuf>, extra: bool }
+    struct Change { path: PathBuf, new: Option<String>, existed: bool, backup: Option<PathBuf>, keep_backup: bool }
 
     // One save of a track at a time. A second one would back up files the
     // first is halfway through replacing, and each could roll back over the
@@ -712,7 +733,12 @@ pub(crate) fn save_changes_with(
         if old.as_deref() == new.as_deref().map(str::as_bytes) {
             continue; // already exactly this
         }
-        changes.push(Change { path, new, existed: old.is_some(), backup: None, extra });
+        // Extras may be hand-written, so their old bytes are always kept. So
+        // is a sheet that is not UTF-8 (a GBK, Big5 or Shift-JIS .lrc): it
+        // could not be read, so it was never shown, and what replaces it is
+        // not a version of it.
+        let keep_backup = extra || old.as_deref().is_some_and(|b| std::str::from_utf8(b).is_err());
+        changes.push(Change { path, new, existed: old.is_some(), backup: None, keep_backup });
     }
 
     // Back up everything that will change before touching anything. A failure
@@ -747,11 +773,11 @@ pub(crate) fn save_changes_with(
     }
 
     let backups_of = |changes: &[Change], all: bool| -> Vec<PathBuf> {
-        changes.iter().filter(|c| all || c.extra).filter_map(|c| c.backup.clone()).collect()
+        changes.iter().filter(|c| all || c.keep_backup).filter_map(|c| c.backup.clone()).collect()
     };
     let Some(error) = failure else {
         // The sheet's own backup was only there to roll back with.
-        for c in changes.iter().filter(|c| !c.extra) {
+        for c in changes.iter().filter(|c| !c.keep_backup) {
             if let Some(b) = &c.backup { let _ = std::fs::remove_file(b); }
         }
         let written = changes.iter().filter(|c| c.new.is_some()).map(|c| c.path.clone()).collect();
@@ -1000,6 +1026,17 @@ mod tests {
         assert_eq!(l.active_index(Duration::from_secs(999)), Some(2));
     }
 
+    /// An untimed line never steals the highlight from the timed line
+    /// above it, so that timed line is shown while it is sung.
+    #[test]
+    fn untimed_lines_do_not_take_the_highlight() {
+        let l = parse("[00:01.00]a\nb\n[00:10.00]c\n", LyricSource::Sidecar);
+        assert_eq!(l.active_index(Duration::from_secs(2)), Some(0));
+        assert_eq!(l.active_index(Duration::from_secs(10)), Some(2));
+        let l = parse("[00:05.00]two\nthree\nfour\n", LyricSource::Sidecar);
+        assert_eq!(l.active_index(Duration::from_secs(6)), Some(0));
+    }
+
     #[test]
     fn nothing_is_active_before_the_first_line() {
         let l = parse("[00:05.00]a\n", LyricSource::Sidecar);
@@ -1039,6 +1076,23 @@ mod tests {
         let l = parse("[00:01.00][Miku] sings\n", LyricSource::Sidecar);
         assert_eq!(l.lines.len(), 1);
         assert_eq!(l.lines[0].text, "[Miku] sings");
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_line() {
+        let l = parse("\u{FEFF}[ti:Song]\n[00:01.00]first\n[00:02.00]second\n", LyricSource::Sidecar);
+        assert_eq!(l.title.as_deref(), Some("Song"));
+        assert_eq!(l.lines.len(), 2);
+        assert_eq!((l.lines[0].at, l.lines[0].text.as_str()), (Some(Duration::from_secs(1)), "first"));
+    }
+
+    #[test]
+    fn a_bracketed_note_with_a_colon_after_a_timestamp_is_text() {
+        let l = parse("[ti:Real]\n[00:01.00][Rap: KZ] words\n[00:02.00][Chorus: all]\n[00:03.00][ti:Fake]\n",
+                      LyricSource::Sidecar);
+        let t: Vec<&str> = l.lines.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(t, ["[Rap: KZ] words", "[Chorus: all]", "[ti:Fake]"]);
+        assert_eq!(l.title.as_deref(), Some("Real"));
     }
 
     #[test]
@@ -1177,7 +1231,7 @@ mod tests {
         let old_t = "[00:01.00]old\n[00:02.00]song\n";
         std::fs::write(extra_path(&t, Extra::Romaji), old_r).unwrap();
         std::fs::write(extra_path(&t, Extra::Translation), old_t).unwrap();
-        assert!(load(&t, None).unwrap().lines[0].romaji.is_some(), "precondition");
+        assert!(load(&t, || None).unwrap().lines[0].romaji.is_some(), "precondition");
 
         // Same timestamps, different song, no extras of its own.
         let new = parse("[00:01.00]新しい\n[00:02.00]夢\n", LyricSource::Online);
@@ -1187,7 +1241,7 @@ mod tests {
         assert_eq!(backups.len(), 2);
         assert_eq!(removed.len(), 2, "the new sheet has no extras, so neither file may stay");
 
-        let back = load(&t, None).unwrap();
+        let back = load(&t, || None).unwrap();
         assert_eq!(back.lines[0].text, "新しい");
         assert!(back.lines.iter().all(|l| l.romaji.is_none() && l.translation.is_none()),
                 "{:?}", back.lines);
@@ -1213,7 +1267,7 @@ mod tests {
         assert!(matches!(save_all(&t, &new, true, false), SaveOutcome::Saved { .. }));
         assert_eq!(s.read("song.romaji.lrc.old").as_deref(), Some("[00:01.00]first\n"));
         assert_eq!(s.read("song.romaji.lrc.old.2").as_deref(), Some("[00:01.00]second\n"));
-        assert_eq!(load(&t, None).unwrap().lines[0].romaji.as_deref(), Some("atarashii"));
+        assert_eq!(load(&t, || None).unwrap().lines[0].romaji.as_deref(), Some("atarashii"));
     }
 
     /// If the new sheet cannot be written, nothing is left half-done: the
@@ -1292,7 +1346,7 @@ mod tests {
                 panic!("{tag}: the retry failed")
             };
             assert_eq!(backups.len(), 2, "{tag}: both old extras kept");
-            let back = load(&t, None).unwrap();
+            let back = load(&t, || None).unwrap();
             assert_eq!(back.lines[0].romaji.as_deref(), Some("atarashii"));
             assert_eq!(back.lines[1].translation.as_deref(), Some("dream"));
             assert_eq!(s.read("song.romaji.lrc.old").as_deref(), Some(OLD_R));
@@ -1341,7 +1395,7 @@ mod tests {
 
         // Retry: everything agrees again, and no earlier backup is lost.
         assert!(matches!(save_all(&t, &new, true, false), SaveOutcome::Saved { .. }));
-        let back = load(&t, None).unwrap();
+        let back = load(&t, || None).unwrap();
         assert_eq!(back.to_lrc(), new.to_lrc());
         assert_eq!(back.lines[0].romaji.as_deref(), Some("atarashii"));
         assert_eq!(s.read("song.lrc.old").as_deref(), Some(OLD_SHEET));
@@ -1410,7 +1464,7 @@ mod tests {
         }
         assert!(backups.iter().any(|b| b.file_name().unwrap() == "song.romaji.lrc.old.2"), "{backups:?}");
         assert_eq!(s.read("song.romaji.lrc.old.2").as_deref(), Some(OLD_R));
-        assert_eq!(load(&t, None).unwrap().to_lrc(), new.to_lrc());
+        assert_eq!(load(&t, || None).unwrap().to_lrc(), new.to_lrc());
     }
 
     /// A second save of the same track while one is in progress is refused
@@ -1434,7 +1488,7 @@ mod tests {
         assert!(matches!(out, SaveOutcome::Saved { .. }), "{out:?}");
         let Some(SaveOutcome::RolledBack { error }) = inner else { panic!("{inner:?}") };
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-        assert_eq!(load(&t, None).unwrap().to_lrc(), new.to_lrc());
+        assert_eq!(load(&t, || None).unwrap().to_lrc(), new.to_lrc());
         // Released: a later save goes ahead.
         assert!(matches!(save_all(&t, &other, true, false), SaveOutcome::Saved { .. }));
     }
@@ -1456,7 +1510,7 @@ mod tests {
         std::fs::write(sidecar_path(&t), "[00:01.00]心\n").unwrap();
         let hand = "[00:01.00]kokoro\n[00:09.00]a line with no partner\n";
         std::fs::write(extra_path(&t, Extra::Romaji), hand).unwrap();
-        let mut l = load(&t, None).unwrap();
+        let mut l = load(&t, || None).unwrap();
         l.offset_ms = 100;
         let SaveOutcome::Saved { backups, .. } = save_all(&t, &l, true, false) else { panic!() };
         assert_eq!(backups.len(), 1);
@@ -1471,13 +1525,13 @@ mod tests {
         let t = s.track();
         std::fs::write(sidecar_path(&t), "[00:01.00]心\n").unwrap();
         std::fs::write(extra_path(&t, Extra::Romaji), "[00:01.00]kokoro\n").unwrap();
-        let mut l = load(&t, None).unwrap();
+        let mut l = load(&t, || None).unwrap();
         l.offset_ms = 200;
         let SaveOutcome::Saved { backups, .. } = save_all(&t, &l, true, false) else {
             panic!("save failed")
         };
         assert!(backups.is_empty(), "an extra that already matches is not rewritten or copied");
-        assert_eq!(load(&t, None).unwrap().lines[0].romaji.as_deref(), Some("kokoro"));
+        assert_eq!(load(&t, || None).unwrap().lines[0].romaji.as_deref(), Some("kokoro"));
     }
 
     #[test]

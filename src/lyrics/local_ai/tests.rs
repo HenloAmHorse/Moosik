@@ -2328,3 +2328,129 @@ fn hy30_uses_its_own_template_with_the_hy_body() {
     assert!(HYMT2_30B.gpu_args.contains(&"--cpu-moe"));
     assert_eq!(HYMT2_30B.quality, 0, "the 30B is not judged yet");
 }
+
+// ---------------------------------------------------------------- r8 audit regressions
+
+/// If a `.part` file already has all `f.bytes` (interrupted during SHA-256
+/// verification before rename), resuming verifies and renames it without
+/// issuing an out-of-range HTTP Range request.
+#[test]
+fn completed_part_file_resumes_directly_to_checksum_without_fetch() {
+    let root = private_root("resume_complete_part");
+    let staging = root.join(".staging").join("p");
+    std::fs::create_dir_all(&staging).unwrap();
+    let payload = b"already-downloaded-model-bytes";
+    let part = staging.join("model.gguf.part");
+    std::fs::write(&part, payload).unwrap();
+    let cancel = AtomicBool::new(false);
+    let hash = sha256_file(&part, &cancel).unwrap();
+    let sha_static: &'static str = Box::leak(hash.into_boxed_str());
+    let f = PackFile { name: "model.gguf", url: "https://example.invalid/model.gguf", bytes: payload.len() as u64, sha256: sha_static, kind: Kind::Model };
+    let mut fetch_calls = 0usize;
+    let mut fetch = |_ctx: &FetchCtx, _url: &str, _off: u64, _rem: u64| -> Result<(Box<dyn Read + Send>, bool), String> {
+        fetch_calls += 1;
+        Err("fetch must not be called when .part is already complete".into())
+    };
+    download(&root, &f, &staging, &mut fetch, &cancel, |_| {}).unwrap();
+    assert_eq!(fetch_calls, 0);
+    assert_eq!(std::fs::read(staging.join("model.gguf")).unwrap(), payload);
+    assert!(!part.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// If a mid-download reconnect receives `resumed == false` (server ignored
+/// Range and returned 200 OK from byte 0), `download` fails cleanly instead of
+/// truncating and looping forever.
+#[test]
+fn reconnect_without_range_support_fails_instead_of_looping() {
+    struct HalfThenBreak(bool);
+    impl Read for HalfThenBreak {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                buf[..4].copy_from_slice(b"abcd");
+                Ok(4)
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "window ended"))
+            }
+        }
+    }
+    let root = private_root("reconnect_no_range");
+    let staging = root.join(".staging").join("p");
+    std::fs::create_dir_all(&staging).unwrap();
+    let f = PackFile { name: "model.gguf", url: "https://example.invalid/model.gguf", bytes: 10, sha256: "0", kind: Kind::Model };
+    let mut calls = 0usize;
+    let mut fetch = |_ctx: &FetchCtx, _url: &str, _off: u64, _rem: u64| -> Result<(Box<dyn Read + Send>, bool), String> {
+        calls += 1;
+        assert!(calls <= 2, "must fail on first non-resumed reconnect rather than loop");
+        Ok((Box::new(HalfThenBreak(false)) as Box<dyn Read + Send>, false))
+    };
+    let cancel = AtomicBool::new(false);
+    let err = download(&root, &f, &staging, &mut fetch, &cancel, |_| {}).unwrap_err();
+    assert_eq!(calls, 2);
+    assert!(err.contains("could not resume"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Both Qwen (`parse`) and Hy (`parse_hy`) reject rows over `MAX_ROW_BYTES`.
+#[test]
+fn local_parsers_reject_oversized_translation_rows() {
+    let huge = "a".repeat(MAX_ROW_BYTES + 1);
+    let q_job = job(Source::Japanese, Target::English, &["こんにちは"], &[true]);
+    let q_ans = serde_json::json!({
+        "rows": [{"id": "L001", "source": "こんにちは", "translation": huge, "doubtful": false}]
+    }).to_string();
+    let e1 = parse(&q_ans, &q_job, &[0]).unwrap_err();
+    assert!(e1.contains("length limit"), "{e1}");
+
+    let h_job = hy_job(&["하나"], &[true], Target::English, Style::Faithful);
+    let h_ans = serde_json::json!({"1": "a".repeat(MAX_ROW_BYTES + 1)}).to_string();
+    let e2 = parse_hy(&h_ans, &h_job, &[0], &[0]).unwrap_err();
+    assert!(e2.contains("length limit"), "{e2}");
+}
+
+/// Rapid back-to-back `retire` calls on the same pack never collide in `.trash`.
+#[test]
+fn back_to_back_retire_uses_distinct_trash_names() {
+    let root = private_root("retire_seq");
+    let d1 = root.join("one");
+    let d2 = root.join("two");
+    for d in [&d1, &d2] {
+        own_dir(d, Role::Pack, &QWEN25_7B).unwrap();
+    }
+    retire(&root, &d1, &QWEN25_7B).unwrap();
+    retire(&root, &d2, &QWEN25_7B).unwrap();
+    assert!(!d1.exists() && !d2.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Workbench preferences save atomically without leaving temporary files behind.
+#[test]
+fn workbench_prefs_save_atomically_and_roundtrip() {
+    let root = private_root("wb_atomic");
+    let mut prefs = workbench::Preferences::default();
+    prefs.seed = 42;
+    prefs.save(&root).unwrap();
+    prefs.seed = 99;
+    prefs.save(&root).unwrap();
+    let loaded = workbench::Preferences::load(&root);
+    assert_eq!(loaded.seed, 99);
+    let leftovers: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Non-loopback plaintext HTTP URLs are rejected by `https_fetch`.
+#[test]
+fn https_fetch_rejects_plaintext_http() {
+    let root = private_root("https_only");
+    let cancel = AtomicBool::new(false);
+    let ctx = FetchCtx { root: &root, name: "model.gguf", cancel: &cancel };
+    let err = https_fetch(&ctx, "http://example.invalid/model.gguf", 0, 10).err().expect("must reject http://");
+    assert!(err.contains("https"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -26,6 +26,18 @@ pub struct Sink {
     detached: bool,
 }
 
+/// How long `try_seek` waits for the audio thread (Moosik patch, 1.6.4).
+const SEEK_TIMEOUT: Duration = Duration::from_millis(1000);
+
+#[cfg(not(feature = "crossbeam-channel"))]
+fn is_timeout(e: &std::sync::mpsc::RecvTimeoutError) -> bool {
+    matches!(e, std::sync::mpsc::RecvTimeoutError::Timeout)
+}
+#[cfg(feature = "crossbeam-channel")]
+fn is_timeout(e: &crossbeam_channel::RecvTimeoutError) -> bool {
+    e.is_timeout()
+}
+
 struct SeekOrder {
     pos: Duration,
     feedback: Sender<Result<(), SeekError>>,
@@ -107,6 +119,25 @@ impl Sink {
         f32: FromSample<S::Item>,
         S::Item: Sample + Send,
     {
+        self.append_inner(source, None);
+    }
+
+    /// Appends a source with its own linear ReplayGain factor.
+    pub fn append_with_replay_gain<S>(&self, source: S, gain: Arc<std::sync::atomic::AtomicU32>)
+    where
+        S: Source + Send + 'static,
+        f32: FromSample<S::Item>,
+        S::Item: Sample + Send,
+    {
+        self.append_inner(source, Some(gain));
+    }
+
+    fn append_inner<S>(&self, source: S, replay_gain: Option<Arc<std::sync::atomic::AtomicU32>>)
+    where
+        S: Source + Send + 'static,
+        f32: FromSample<S::Item>,
+        S::Item: Sample + Send,
+    {
         // Wait for queue to flush then resume stopped playback
         if self.controls.stopped.load(Ordering::SeqCst) {
             if self.sound_count.load(Ordering::SeqCst) > 0 {
@@ -145,6 +176,9 @@ impl Sink {
                 }
                 let amp = src.inner_mut().inner_mut();
                 amp.set_factor(*controls.volume.lock().unwrap());
+                if let Some(gain) = &replay_gain {
+                    amp.set_replay_gain(f32::from_bits(gain.load(Ordering::Relaxed)));
+                }
                 amp.inner_mut()
                     .set_paused(controls.pause.load(Ordering::SeqCst));
                 amp.inner_mut()
@@ -255,10 +289,22 @@ impl Sink {
             return Ok(());
         }
 
-        match feedback.recv() {
+        // Moosik patch, 1.6.4: bounded. The seek runs on the audio thread
+        // inside `periodic_access`; if nothing pulls the mixer (a dead output)
+        // or the source blocks (a stream still downloading), `recv()` waited
+        // forever on the caller's thread — the UI.
+        match feedback.recv_timeout(SEEK_TIMEOUT) {
             Ok(seek_res) => {
                 *self.controls.position.lock().unwrap() = pos;
                 seek_res
+            }
+            Err(e) if is_timeout(&e) => {
+                // Withdraw the order if the audio thread has not taken it.
+                *self.controls.seek.lock().unwrap() = None;
+                Err(SeekError::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the output did not perform the seek in time",
+                ))))
             }
             // The feedback channel closed. Probably another SeekOrder was set
             // invalidating this one and closing the feedback channel
